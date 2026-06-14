@@ -113,11 +113,25 @@ def _run_register(task_id: str, req: RegisterTaskRequest):
             from core.config_store import config_store
             merged_extra = config_store.get_all().copy()
             merged_extra.update({k: v for k, v in req.extra.items() if v is not None and v != ""})
-            return create_mailbox(
+            # 确保 luckmail_project_code 传递到 mailbox
+            if merged_extra.get("mail_provider") == "luckmail" and not merged_extra.get("luckmail_project_code"):
+                mapping = {"chatgpt": "openai", "trae": "trae", "cursor": "cursor", "grok": "grok", "kiro": "kiro"}
+                merged_extra["luckmail_project_code"] = mapping.get(req.platform, req.platform)
+            mailbox = create_mailbox(
                 provider=merged_extra.get("mail_provider", "laoudo"),
                 extra=merged_extra,
                 proxy=proxy,
             )
+            # 如果传入了已购邮箱 token，预设到 mailbox 上
+            purchased_token = merged_extra.get("luckmail_purchased_token", "")
+            if purchased_token and hasattr(mailbox, '_token'):
+                mailbox._token = purchased_token
+                if req.email:
+                    mailbox._email = req.email
+            # 确保 chatgpt 使用正确的注册模式
+            if req.platform == "chatgpt" and not merged_extra.get("chatgpt_registration_mode"):
+                merged_extra["chatgpt_registration_mode"] = "access_token_only"
+            return mailbox
 
         def _do_one(i: int):
             nonlocal next_start_time
@@ -150,6 +164,9 @@ def _run_register(task_id: str, req: RegisterTaskRequest):
                 from core.config_store import config_store
                 merged_extra = config_store.get_all().copy()
                 merged_extra.update({k: v for k, v in req.extra.items() if v is not None and v != ""})
+                # 确保 chatgpt 使用正确的注册模式
+                if req.platform == "chatgpt" and not merged_extra.get("chatgpt_registration_mode"):
+                    merged_extra["chatgpt_registration_mode"] = "access_token_only"
                 
                 _config = RegisterConfig(
                     executor_type=req.executor_type,

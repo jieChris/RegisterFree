@@ -3,6 +3,25 @@ from pydantic import BaseModel
 from core.config_store import config_store
 
 router = APIRouter(prefix="/config", tags=["config"])
+class EmailDeleteRequest(BaseModel):
+    email: str
+
+@router.post("/delete-email")
+def delete_email(req: EmailDeleteRequest):
+    """从已购邮箱列表中删除指定邮箱"""
+    from core.config_store import config_store
+    
+    email_list = config_store.get("purchased_email_token_list", "")
+    if not email_list:
+        return {"success": False, "message": "邮箱列表为空"}
+    
+    lines = email_list.split("\n")
+    new_lines = [line for line in lines if not line.startswith(req.email + "----")]
+    new_email_list = "\n".join(new_lines)
+    
+    config_store.set("purchased_email_token_list", new_email_list)
+    return {"success": True, "message": f"已删除邮箱: {req.email}"}
+
 
 CONFIG_KEYS = [
     "laoudo_auth",
@@ -79,6 +98,7 @@ CONFIG_KEYS = [
     "grok2api_quota",
     "kiro_manager_path",
     "kiro_manager_exe",
+    "purchased_email_token_list",
 ]
 
 

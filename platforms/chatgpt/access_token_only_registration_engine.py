@@ -109,14 +109,16 @@ class AccessTokenOnlyRegistrationEngine:
                         self._log(f"整流程重试 {attempt + 1}/{self.max_retries} ...")
                         time.sleep(1)
 
-                    # 1. 创建邮箱
-                    email_data = self.email_service.create_email()
-                    email_addr = self.email or (email_data.get('email') if email_data else None)
-                    if not email_addr:
-                        result.error_message = "创建邮箱失败"
-                        return result
-
-                    result.email = email_addr
+                    # 1. 创建邮箱（重试时复用，不重复购买）
+                    if attempt == 0 or not email_addr:
+                        email_data = self.email_service.create_email()
+                        email_addr = self.email or (email_data.get('email') if email_data else None)
+                        if not email_addr:
+                            result.error_message = "创建邮箱失败"
+                            return result
+                        result.email = email_addr
+                    else:
+                        self._log(f"重试复用邮箱: {email_addr}")
 
                     pwd = self.password or "AAb1234567890!"
                     result.password = pwd

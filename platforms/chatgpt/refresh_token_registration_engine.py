@@ -838,6 +838,9 @@ class RefreshTokenRegistrationEngine:
             # 提交前添加自然延迟
             time.sleep(random.uniform(1.0, 2.5))
 
+            self._log(f"请求头: {json.dumps({k: v for k, v in headers.items()}, ensure_ascii=False)}")
+            self._log(f"请求体: {register_body}")
+
             response = self.session.post(
                 OPENAI_API_ENDPOINTS["register"],
                 headers=headers,
@@ -845,6 +848,7 @@ class RefreshTokenRegistrationEngine:
             )
 
             self._log(f"提交密码状态: {response.status_code}")
+            self._log(f"响应头: {json.dumps(dict(response.headers), ensure_ascii=False)}")
 
             if response.status_code != 200:
                 error_text = response.text[:500]

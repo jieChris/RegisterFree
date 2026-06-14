@@ -51,6 +51,16 @@ def bulk_add_proxies(body: ProxyBulkCreate, session: Session = Depends(get_sessi
     return {"added": added}
 
 
+@router.post("/bulk-toggle")
+def bulk_toggle_proxies(enable: bool = True, session: Session = Depends(get_session)):
+    proxies = session.exec(select(ProxyModel)).all()
+    for p in proxies:
+        p.is_active = enable
+        session.add(p)
+    session.commit()
+    return {"updated": len(proxies), "is_active": enable}
+
+
 @router.delete("/{proxy_id}")
 def delete_proxy(proxy_id: int, session: Session = Depends(get_session)):
     p = session.get(ProxyModel, proxy_id)
@@ -59,6 +69,19 @@ def delete_proxy(proxy_id: int, session: Session = Depends(get_session)):
     session.delete(p)
     session.commit()
     return {"ok": True}
+
+
+@router.patch("/{proxy_id}")
+def update_proxy(proxy_id: int, body: dict, session: Session = Depends(get_session)):
+    p = session.get(ProxyModel, proxy_id)
+    if not p:
+        raise HTTPException(404, "代理不存在")
+    if "region" in body:
+        p.region = body["region"]
+    session.add(p)
+    session.commit()
+    session.refresh(p)
+    return p
 
 
 @router.patch("/{proxy_id}/toggle")
@@ -72,7 +95,13 @@ def toggle_proxy(proxy_id: int, session: Session = Depends(get_session)):
     return {"is_active": p.is_active}
 
 
+
 @router.post("/check")
-def check_proxies(background_tasks: BackgroundTasks):
-    background_tasks.add_task(proxy_pool.check_all)
-    return {"message": "检测任务已启动"}
+def check_proxies(background_tasks: BackgroundTasks, test_chatgpt: bool = False):
+    background_tasks.add_task(proxy_pool.check_all, test_chatgpt=test_chatgpt)
+    return {"message": "检测任务已启动", "test_chatgpt": test_chatgpt}
+
+
+@router.get("/check/result")
+def get_check_result():
+    return proxy_pool.last_check_result or {"message": "尚未检测"}

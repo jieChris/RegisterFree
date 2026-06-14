@@ -15,9 +15,11 @@ import {
 } from '@ant-design/icons'
 import { parseBooleanConfigValue } from '@/lib/configValueParsers'
 import { apiFetch } from '@/lib/utils'
+import EmailList from '@/components/EmailList'
 
 const SELECT_FIELDS: Record<string, { label: string; value: string }[]> = {
   mail_provider: [
+    { label: '已购邮箱导入（LuckMail 已购）', value: 'purchased' },
     { label: 'LuckMail（订单接码 / 已购邮箱）', value: 'luckmail' },
     { label: 'Laoudo（固定邮箱）', value: 'laoudo' },
     { label: 'TempMail.lol（自动生成）', value: 'tempmail_lol' },
@@ -179,6 +181,21 @@ const TAB_ITEMS = [
           { key: 'cfworker_random_subdomain', label: '随机子域名', type: 'boolean' },
           { key: 'cfworker_fingerprint', label: 'Fingerprint', placeholder: '6703363b...' },
         ],
+      },
+      {
+        title: '已购邮箱导入',
+        provider: 'purchased',
+        desc: '导入已购的 LuckMail 邮箱+Token 列表，注册时按顺序取用',
+        fields: [
+          { key: 'purchased_email_token_list', label: '邮箱列表（每行一个：邮箱----token）', type: 'textarea', rows: 4 },
+        ],
+      },
+      {
+        title: '已购邮箱列表',
+        provider: 'purchased',
+        desc: '当前已导入的邮箱，注册成功后会自动删除',
+        type: 'custom',
+        component: <EmailList configKey="purchased_email_token_list" />,
       },
       {
         title: 'LuckMail',
@@ -345,8 +362,9 @@ interface FieldConfig {
   key: string
   label: string
   placeholder?: string
-  type?: 'select' | 'input' | 'boolean'
+  type?: 'select' | 'input' | 'boolean' | 'textarea'
   secret?: boolean
+  rows?: number
 }
 
 interface SectionConfig {
@@ -354,6 +372,8 @@ interface SectionConfig {
   desc?: string
   fields: FieldConfig[]
   provider?: string
+  type?: string
+  component?: React.ReactNode
 }
 
 interface TabConfig {
@@ -436,6 +456,8 @@ function ConfigField({ field }: { field: FieldConfig }) {
           }}
           iconRender={(visible) => (visible ? <EyeOutlined /> : <EyeInvisibleOutlined />)}
         />
+      ) : field.type === 'textarea' ? (
+        <Input.TextArea placeholder={field.placeholder} rows={field.rows || 6} />
       ) : (
         <Input placeholder={field.placeholder} />
       )}
@@ -446,9 +468,13 @@ function ConfigField({ field }: { field: FieldConfig }) {
 function ConfigSection({ section }: { section: SectionConfig }) {
   return (
     <Card title={section.title} extra={section.desc && <span style={{ fontSize: 12, color: '#7a8ba3' }}>{section.desc}</span>} style={{ marginBottom: 16 }}>
-      {section.fields.map((field) => (
-        <ConfigField key={field.key} field={field} />
-      ))}
+      {section.type === 'custom' && section.component ? (
+        section.component
+      ) : (
+        section.fields.map((field) => (
+          <ConfigField key={field.key} field={field} />
+        ))
+      )}
     </Card>
   )
 }
@@ -479,6 +505,10 @@ function MailboxSections({ form, sections }: { form: any; sections: SectionConfi
           )}
         </Card>
       ) : null}
+
+      {providerSections.filter((section) => section.type === 'custom' && section.provider === selectedProvider).map((section) => (
+        <ConfigSection key={section.title} section={section} />
+      ))}
     </>
   )
 }
@@ -1146,6 +1176,7 @@ export default function Settings() {
         cfworker_enabled_domains: enabledDomains,
         cfworker_domain: domains.length > 0 ? '' : values.cfworker_domain,
         cfworker_random_subdomain: values.cfworker_random_subdomain,
+        purchased_email_token_list: '',  // 清空邮箱列表 textarea
       })
       message.success('保存成功')
       setSaved(true)

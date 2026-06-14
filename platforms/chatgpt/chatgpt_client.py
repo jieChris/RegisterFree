@@ -408,7 +408,7 @@ class ChatGPTClient:
         self._log("步骤 2/4: 检查 __Secure-next-auth.session-token ...")
         session_cookie = self.get_next_auth_session_token()
         if not session_cookie:
-            return False, "缺少 __Secure-next-auth.session-token，注册回调可能未落地"
+            self._log("未找到 session-token cookie，尝试直接请求 /api/auth/session ...")
 
         self._log("步骤 3/4: 请求 ChatGPT /api/auth/session ...")
         ok, session_or_error = self.fetch_chatgpt_session()
@@ -649,8 +649,9 @@ class ChatGPTClient:
 
         payload = {
             "username": email,
-            "password": password,
         }
+        if password:
+            payload["password"] = password
 
         try:
             self._browser_pause()
@@ -901,12 +902,13 @@ class ChatGPTClient:
                 return True, "注册成功"
 
             if self._state_is_password_registration(state):
-                self._log("全新注册流程")
-                if register_submitted:
-                    return False, "注册密码阶段重复进入"
-                success, msg = self.register_user(email, password)
-                if not success:
-                    return False, f"注册失败: {msg}"
+                self._log("命中密码注册状态，切换为邮箱验证码注册")
+                if password:
+                    if register_submitted:
+                        return False, "注册密码阶段重复进入"
+                    success, msg = self.register_user(email, password)
+                    if not success:
+                        return False, f"注册失败: {msg}"
                 register_submitted = True
                 if not self.send_email_otp():
                     self._log("发送验证码接口返回失败，继续等待邮箱中的验证码...")

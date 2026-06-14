@@ -12,6 +12,7 @@ class ProxyPool:
     def __init__(self):
         self._index = 0
         self._lock = threading.Lock()
+        self.last_check_result = None
 
     def get_next(self, region: str = "") -> Optional[str]:
         """加权轮询取一个可用代理，在高成功率代理间轮换"""
@@ -52,28 +53,66 @@ class ProxyPool:
                 s.add(p)
                 s.commit()
 
-    def check_all(self) -> dict:
-        """检测所有代理可用性"""
+    def check_all(self, test_chatgpt: bool = False) -> dict:
+        """检测所有代理可用性（并发，10线程）"""
         import requests
+        import re
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
         with Session(engine) as s:
             proxies = s.exec(select(ProxyModel)).all()
-        results = {"ok": 0, "fail": 0}
-        for p in proxies:
+        results = {"ok": 0, "fail": 0, "chatgpt_ok": 0, "chatgpt_fail": 0, "regions_updated": 0}
+
+        def _check_one(proxy_model):
+            proxy_cfg = build_requests_proxy_config(proxy_model.url)
+            region = ""
+            alive = False
+            chatgpt_ok = False
             try:
-                r = requests.get(
-                    "https://httpbin.org/ip",
-                    proxies=build_requests_proxy_config(p.url),
-                    timeout=8,
-                )
+                r = requests.get("https://cloudflare.com/cdn-cgi/trace", proxies=proxy_cfg, timeout=8)
                 if r.status_code == 200:
-                    self.report_success(p.url)
-                    results["ok"] += 1
-                    continue
+                    alive = True
+                    m = re.search(r"loc=([A-Z]+)", r.text)
+                    if m:
+                        region = m.group(1)
             except Exception:
                 pass
-            self.report_fail(p.url)
-            results["fail"] += 1
+            if test_chatgpt:
+                try:
+                    r = requests.get("https://chatgpt.com", proxies=proxy_cfg, timeout=12)
+                    chatgpt_ok = r.status_code == 200
+                except Exception:
+                    pass
+            return proxy_model, alive, region, chatgpt_ok
+
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            futures = {executor.submit(_check_one, p): p for p in proxies}
+            for future in as_completed(futures):
+                try:
+                    pm, alive, region, chatgpt_ok = future.result()
+                    if alive:
+                        self.report_success(pm.url)
+                        results["ok"] += 1
+                    else:
+                        self.report_fail(pm.url)
+                        results["fail"] += 1
+                    if region and region != pm.region:
+                        with Session(engine) as s2:
+                            obj = s2.get(ProxyModel, pm.id)
+                            if obj:
+                                obj.region = region
+                                s2.add(obj)
+                                s2.commit()
+                        results["regions_updated"] += 1
+                    if test_chatgpt:
+                        if chatgpt_ok:
+                            results["chatgpt_ok"] += 1
+                        else:
+                            results["chatgpt_fail"] += 1
+                except Exception:
+                    results["fail"] += 1
+
+        self.last_check_result = results
         return results
 
 

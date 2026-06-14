@@ -50,19 +50,21 @@ class GrokRegister:
 
     def _launch_browser(self):
         from patchright.sync_api import sync_playwright
+        from core.proxy_utils import build_playwright_proxy_config
 
         playwright = sync_playwright().start()
+        ext_path = r"C:\Users\58499\yes_captcha_ext"
         launch_kwargs = {
             "headless": False,
-            "channel": "msedge",
+            "executable_path": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "args": [
+                f"--disable-extensions-except={ext_path}",
+                f"--load-extension={ext_path}",
+            ],
         }
         if self.proxy:
-            launch_kwargs["proxy"] = {"server": self.proxy}
-        try:
-            browser = playwright.chromium.launch(**launch_kwargs)
-        except Exception:
-            launch_kwargs.pop("channel", None)
-            browser = playwright.chromium.launch(**launch_kwargs)
+            launch_kwargs["proxy"] = build_playwright_proxy_config(self.proxy)
+        browser = playwright.chromium.launch(**launch_kwargs)
         return playwright, browser
 
     def _goto_email_signup(self, page) -> None:
@@ -311,58 +313,49 @@ class GrokRegister:
         return ""
 
     def _solve_turnstile_on_page(self, page) -> str:
-        self.log("Step5: 点击页面内 Turnstile 复选框...")
-        last_error = None
-        for attempt in range(8):
-            frame, box = self._find_turnstile_widget(page)
-            if not box:
-                page.wait_for_timeout(1000)
-                if last_error is None:
-                    last_error = "未找到可点击的 Turnstile iframe"
-                continue
+        self.log("Step5: 使用 YesCaptcha 解 Turnstile...")
 
-            click_x = box["x"] + min(28, max(18, box["width"] * 0.08))
-            click_y = box["y"] + box["height"] / 2
-            self.log(f"  Turnstile click #{attempt + 1}: ({click_x:.1f}, {click_y:.1f})")
-            try:
-                if frame:
-                    frame.locator("body").click(
-                        position={"x": min(28, max(18, box["width"] * 0.08)), "y": box["height"] / 2},
-                        timeout=2500,
-                    )
-                    page.wait_for_timeout(120)
-                page.mouse.move(click_x, click_y)
-                page.mouse.down()
-                page.wait_for_timeout(120)
-                page.mouse.up()
-                token = self._wait_turnstile_token(page, wait_rounds=28, wait_ms=450)
-                if token:
-                    self.log(f"  Turnstile token: {token[:40]}...")
-                    return token
-            except Exception as e:
-                last_error = str(e)
+        # 等待 Turnstile iframe 加载
+        for wait in range(6):
+            sitekey = self._read_turnstile_sitekey(page)
+            if sitekey:
+                break
+            # 也尝试从 iframe URL 提取
+            for frame in page.frames:
+                if "challenges.cloudflare.com" in frame.url or "turnstile" in frame.url.lower():
+                    try:
+                        from urllib.parse import parse_qs, urlparse
+                        parsed = urlparse(frame.url)
+                        params = parse_qs(parsed.query)
+                        k = params.get('k', [''])[0]
+                        if k:
+                            sitekey = k
+                            break
+                    except Exception:
+                        pass
+            if sitekey:
+                break
+            self.log(f"  等待 Turnstile 加载... ({wait+1}/6)")
+            page.wait_for_timeout(2000)
 
-            try:
-                token = self._native_click_turnstile(page, box, min(28, max(18, box["width"] * 0.08)))
-                if token:
-                    self.log(f"  Turnstile token: {token[:40]}...")
-                    return token
-            except Exception as e:
-                last_error = str(e)
-
-            if self._has_turnstile_error(page):
-                self.log("  检测到 Turnstile 验证失败提示，准备重试...")
-            page.wait_for_timeout(900 + attempt * 120)
-
-        try:
-            token = self._solve_turnstile_by_solver(page)
-            if token:
-                self.log(f"  Turnstile token(兜底): {token[:40]}...")
-                return token
-        except Exception as e:
-            last_error = str(e)
-
-        raise RuntimeError(last_error or "Turnstile 求解失败")
+        if not sitekey:
+            self.log("  未提取到 Turnstile sitekey，跳过")
+            return ""
+        if not self.captcha_solver:
+            self.log("  未配置验证码服务")
+            return ""
+        self.log(f"  调用 YesCaptcha (sitekey={sitekey[:8]}...)")
+        token = self.captcha_solver.solve_turnstile(page.url, sitekey)
+        if not token:
+            self.log("  YesCaptcha 返回空 token")
+            return ""
+        if self._inject_turnstile_token(page, token):
+            page.wait_for_timeout(400)
+            result = self._read_turnstile_token(page) or token
+            self.log(f"  Turnstile token: {result[:40]}...")
+            return result
+        self.log("  注入 token 失败")
+        return ""
 
     def _submit_register(self, page) -> None:
         self.log("Step6: 提交完成注册...")

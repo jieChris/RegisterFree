@@ -163,6 +163,8 @@ class ChatGPTPlatform(BasePlatform):
 
             email_service = TempMailEmailService()
 
+        # Force access_token_only for ChatGPT (password registration no longer supported)
+        extra_config['chatgpt_registration_mode'] = 'access_token_only'
         adapter = build_chatgpt_registration_mode_adapter(extra_config)
         context = ChatGPTRegistrationContext(
             email_service=email_service,
@@ -178,6 +180,19 @@ class ChatGPTPlatform(BasePlatform):
         if not result or not result.success:
             raise RuntimeError(result.error_message if result else "注册失败")
 
+        # 注册成功后，从已购邮箱列表中删除该邮箱
+        try:
+            from core.config_store import config_store
+            email_list = config_store.get("purchased_email_token_list", "")
+            if email_list and self._email:
+                lines = email_list.split("\n")
+                new_lines = [line for line in lines if not line.startswith(self._email + "----")]
+                new_email_list = "\n".join(new_lines)
+                config_store.set("purchased_email_token_list", new_email_list)
+                self._log(f"[注册成功] 已从邮箱列表删除: {self._email}")
+        except Exception as e:
+            self._log(f"[警告] 删除邮箱失败: {e}")
+        
         return adapter.build_account(result, password)
 
     def get_platform_actions(self) -> list:

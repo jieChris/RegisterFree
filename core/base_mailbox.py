@@ -284,6 +284,11 @@ def create_mailbox(
             custom_auth=extra.get("cfworker_custom_auth", ""),
             proxy=proxy,
         )
+    elif provider == "purchased":
+        return PurchasedMailbox(
+            email_token_list=extra.get("purchased_email_token_list", ""),
+            proxy=proxy,
+        )
     elif provider == "luckmail":
         return LuckMailMailbox(
             base_url=extra.get("luckmail_base_url") or "https://mails.luckyous.com/",
@@ -2076,6 +2081,115 @@ class MoeMailMailbox(BaseMailbox):
         )
 
 
+
+class PurchasedMailbox(BaseMailbox):
+    """使用已购邮箱列表（邮箱+token），按顺序取用"""
+
+    def __init__(self, email_token_list: str = "", proxy=None):
+        super().__init__()
+        self._proxy = proxy
+        self._entries = []
+        self._index = 0
+        self._used = set()
+        self._parse_list(email_token_list)
+
+    def _parse_list(self, raw: str):
+        for line in str(raw or "").strip().splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            # Support formats: email----token or email----token
+            parts = line.split('----')
+            if len(parts) >= 2:
+                email = parts[0].strip()
+                token = parts[1].strip()
+                if email and token:
+                    self._entries.append({"email": email, "token": token})
+        self._log(f"[Purchased] 已加载 {len(self._entries)} 个已购邮箱")
+
+    def get_email(self) -> MailboxAccount:
+        # 获取数据库中已注册的邮箱
+        try:
+            import sqlite3
+            from pathlib import Path
+            db_path = Path(r"C:\Users\58499\auto_reg\account_manager.db")
+            conn = sqlite3.connect(db_path)
+            cursor = conn.cursor()
+            cursor.execute("SELECT email FROM accounts")
+            registered_emails = {row[0] for row in cursor.fetchall()}
+            conn.close()
+        except Exception:
+            registered_emails = set()
+        
+        for entry in self._entries:
+            key = entry['email']
+            # 跳过已注册的邮箱和已使用的邮箱
+            if key not in self._used and key not in registered_emails:
+                self._used.add(key)
+                self._email = entry['email']
+                self._token = entry['token']
+                self._log(f"[Purchased] 使用邮箱: {self._email}")
+                return MailboxAccount(
+                    email=entry['email'],
+                    account_id=entry['token'],
+                    extra={"provider": "purchased", "token": entry['token']},
+                )
+        raise RuntimeError(f"Purchased 邮箱已用完（共 {len(self._entries)} 个）")
+    def get_current_ids(self, account: MailboxAccount) -> set:
+        try:
+            from .luckmail import LuckMailClient
+            from core.config_store import config_store
+            cfg = config_store.get_all()
+            client = LuckMailClient(
+                base_url=cfg.get('luckmail_base_url', 'https://mails.luckyous.com/'),
+                api_key=cfg.get('luckmail_api_key', ''),
+            )
+            token = account.account_id or self._token
+            if token:
+                mail_list = client.user.get_token_mails(token)
+                return {str(m.message_id) for m in (mail_list.mails or []) if m.message_id}
+        except Exception:
+            pass
+        return set()
+
+    def wait_for_code(self, account: MailboxAccount, keyword="", timeout=120,
+                      before_ids=None, code_pattern=None, **kwargs) -> str:
+        from .luckmail import LuckMailClient
+        from core.config_store import config_store
+
+        cfg = config_store.get_all()
+        client = LuckMailClient(
+            base_url=cfg.get('luckmail_base_url', 'https://mails.luckyous.com/'),
+            api_key=cfg.get('luckmail_api_key', ''),
+        )
+        token = account.account_id or self._token
+        if not token:
+            raise RuntimeError("Purchased 邮箱缺少 token")
+
+        self._log(f"[Purchased] 等验证码: {account.email}")
+        exclude_codes = {str(c) for c in (kwargs.get('exclude_codes') or set()) if c}
+        seen_ids = {str(mid) for mid in (before_ids or set()) if mid}
+
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                result = client.user.get_token_code(token)
+                if result.has_new_mail and result.verification_code:
+                    code = str(result.verification_code).strip()
+                    if code and code not in exclude_codes:
+                        self._log(f"[Purchased] 收到验证码: {code}")
+                        return code
+            except Exception as e:
+                self._log(f"[Purchased] 轮询异常: {e}")
+            time.sleep(3)
+
+        raise TimeoutError(f"Purchased 等待验证码超时 ({timeout}s)")
+
+    def _resolve_token(self, account=None):
+        return (account.account_id if account else "") or self._token or ''
+
+
 class LuckMailMailbox(BaseMailbox):
     """LuckMail 混合模式：ChatGPT 走购买邮箱，其他平台走订单接码"""
 
@@ -2328,45 +2442,21 @@ class LuckMailMailbox(BaseMailbox):
 
         def poll_once() -> Optional[str]:
             nonlocal saw_new_mail
-            found_new_mail = False
             try:
-                mail_list = self._client.user.get_token_mails(token)
+                result = self._client.user.get_token_code(token)
             except Exception as e:
                 raise TimeoutError(f"LuckMail 等待验证码失败: {e}") from e
 
-            for mail in mail_list.mails:
-                message_id = str(mail.message_id or "").strip()
-                if message_id and message_id in seen_message_ids:
-                    continue
-
-                found_new_mail = True
-                saw_new_mail = True
-                if message_id:
-                    seen_message_ids.add(message_id)
-
-                body = " ".join(
-                    [
-                        str(mail.subject or ""),
-                        str(mail.body or ""),
-                        str(mail.html_body or ""),
-                    ]
-                )
-                code = self._safe_extract(body, code_pattern)
-                if code and code in exclude_codes:
-                    self._log(
-                        f"[LuckMail] 跳过已使用验证码 message_id={message_id or '-'} code={code}"
-                    )
-                    continue
-                if code:
+            if result.has_new_mail and result.verification_code:
+                code = str(result.verification_code).strip()
+                if code and code not in exclude_codes:
                     self._log(f"[LuckMail] 收到验证码: {code}")
+                    saw_new_mail = True
                     return code
-
-            self._log(
-                f"[LuckMail] 轮询中... 新邮件: {'是' if found_new_mail else '否'}"
-            )
-
-            if found_new_mail:
-                self._log("[LuckMail] 新邮件还不是可用验证码，继续等下一封...")
+                if code:
+                    self._log(f"[LuckMail] 跳过已使用验证码 code={code}")
+            else:
+                self._log("[LuckMail] 轮询中... 新邮件: 否")
             return None
 
         return self._run_polling_wait(

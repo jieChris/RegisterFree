@@ -16,6 +16,21 @@ export default function Proxies() {
   const [newProxy, setNewProxy] = useState('')
   const [region, setRegion] = useState('')
   const [checking, setChecking] = useState(false)
+  const [checkingChatgpt, setCheckingChatgpt] = useState(false)
+  const [bulkLoading, setBulkLoading] = useState(false)
+
+  const bulkToggle = async (enable: boolean) => {
+    setBulkLoading(true)
+    try {
+      await apiFetch(`/proxies/bulk-toggle?enable=${enable}`, { method: 'POST' })
+      message.success(enable ? '已全部启用' : '已全部禁用')
+      load()
+    } catch (e: any) {
+      message.error(e.message)
+    } finally {
+      setBulkLoading(false)
+    }
+  }
   const [loading, setLoading] = useState(false)
 
   const load = async () => {
@@ -74,6 +89,34 @@ export default function Proxies() {
       load()
       setChecking(false)
     }, 3000)
+  }
+
+  const checkChatgpt = async () => {
+    setCheckingChatgpt(true)
+    message.info('已启动 ChatGPT 检测，约 1-4 分钟完成，页面会自动刷新')
+    try {
+      await apiFetch('/proxies/check?test_chatgpt=true', { method: 'POST' })
+      // Poll for result
+      const poll = setInterval(async () => {
+        try {
+          const res = await apiFetch('/proxies/check/result')
+          if (res && res.chatgpt_ok !== undefined) {
+            clearInterval(poll)
+            load()
+            setCheckingChatgpt(false)
+            const ok = res.chatgpt_ok ?? 0
+            const fail = res.chatgpt_fail ?? 0
+            const regions = res.regions_updated ?? 0
+            message.success(`检测完成: ChatGPT 可用 ${ok} 个, 不可用 ${fail} 个, 更新地区 ${regions} 个`)
+          }
+        } catch {}
+      }, 5000)
+      // Timeout after 5 min
+      setTimeout(() => { clearInterval(poll); setCheckingChatgpt(false) }, 300000)
+    } catch (e: any) {
+      setCheckingChatgpt(false)
+      message.error(`检测失败: ${e.message}`)
+    }
   }
 
   const columns: any[] = [
@@ -136,9 +179,20 @@ export default function Proxies() {
           <h1 style={{ fontSize: 24, fontWeight: 'bold', margin: 0 }}>代理管理</h1>
           <p style={{ color: '#7a8ba3', marginTop: 4 }}>共 {proxies.length} 个代理</p>
         </div>
-        <Button icon={<ReloadOutlined spin={checking} />} onClick={check} loading={checking}>
-          检测全部
-        </Button>
+        <Space wrap>
+          <Button icon={<ReloadOutlined spin={checking} />} onClick={check} loading={checking}>
+            检测全部
+          </Button>
+          <Button icon={<ReloadOutlined spin={checkingChatgpt} />} onClick={checkChatgpt} loading={checkingChatgpt} danger>
+            检测 ChatGPT
+          </Button>
+          <Button onClick={() => bulkToggle(true)} loading={bulkLoading}>
+            一键启用全部
+          </Button>
+          <Button onClick={() => bulkToggle(false)} loading={bulkLoading} danger>
+            一键禁用全部
+          </Button>
+        </Space>
       </div>
 
       <Card title="添加代理（每行一个）">
