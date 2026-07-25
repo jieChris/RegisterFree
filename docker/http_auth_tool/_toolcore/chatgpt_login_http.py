@@ -458,6 +458,65 @@ def _is_http_passwordless_login_allowed(payload: Any) -> bool:
     return isinstance(passwordless_disabled, bool) and not passwordless_disabled
 
 
+def _extract_login_method_types(payload: Any) -> set[str]:
+    page_payload = _extract_auth_page_payload(payload)
+    login_methods = page_payload.get("login_methods")
+    if not isinstance(login_methods, list):
+        return set()
+    return {
+        str(item.get("type") or item.get("method") or "").strip().lower()
+        for item in login_methods
+        if isinstance(item, dict)
+    }
+
+
+def _payload_offers_login_password_from_email_otp(payload: Any) -> bool:
+    return bool(_is_email_otp_verification_step(payload) and "password" in _extract_login_method_types(payload))
+
+
+def _http_login_passwordless_fallback_enabled() -> bool:
+    raw = str(os.getenv("AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK") or "").strip().lower()
+    return raw in {"1", "true", "yes", "y", "on"}
+
+
+def _extract_http_email_verification_mode(payload: Any) -> str:
+    candidates: list[dict[str, Any]] = []
+    if isinstance(payload, dict):
+        candidates.append(payload)
+        auth_session = payload.get("oai-client-auth-session")
+        if isinstance(auth_session, dict):
+            candidates.append(auth_session)
+        page_obj = payload.get("page")
+        if isinstance(page_obj, dict):
+            page_payload = page_obj.get("payload")
+            if isinstance(page_payload, dict):
+                candidates.append(page_payload)
+    for item in candidates:
+        mode = str(item.get("email_verification_mode") or "").strip().lower()
+        if mode:
+            return mode
+        if bool(item.get("passwordless_otp_from_password_redirect")):
+            return "passwordless_login"
+    return ""
+
+
+def _is_http_passwordless_email_otp_step(payload: Any) -> bool:
+    if not _is_email_otp_verification_step(payload):
+        return False
+    # 有些账号返回 page.type=email_otp_verification + email_verification_mode=passwordless_login，
+    # 但 login_methods 同时包含 password。这不是“只能 OTP 登录”，页面上有
+    # “Use password / 使用密码继续”，必须优先切到密码页，否则密码核验会误走 OTP。
+    types = _extract_login_method_types(payload)
+    if "password" in types:
+        return False
+    mode = _extract_http_email_verification_mode(payload)
+    if mode == "passwordless_login":
+        return True
+    if types and any("passwordless" in item or item == "email_otp" for item in types):
+        return True
+    return False
+
+
 def _is_workspace_completion_continue_url(continue_url: str) -> bool:
     normalized = str(continue_url or "").strip().lower()
     if not normalized:
@@ -484,6 +543,8 @@ def _build_http_otp_follow_up(
     handled: bool,
     payload: Any,
     continue_url: str = "",
+    mfa_challenge_seen: bool = False,
+    mfa_challenge_passed: bool = False,
 ) -> dict[str, Any]:
     resolved_continue_url = str(continue_url or _extract_continue_url(payload) or "").strip()
     page_type = _extract_auth_page_type(payload)
@@ -496,6 +557,8 @@ def _build_http_otp_follow_up(
         "continue_url": resolved_continue_url,
         "page_type": page_type,
         "login_completed": bool(login_completed),
+        "mfa_challenge_seen": bool(mfa_challenge_seen),
+        "mfa_challenge_passed": bool(mfa_challenge_passed),
     }
 
 
@@ -2576,6 +2639,153 @@ async def _repair_session_access_token_after_login(
     return current_request_ctx, current_snapshot
 
 
+def _is_mfa_challenge_step(payload: Any) -> bool:
+    """Auth 登录密码通过后的 TOTP MFA challenge。
+
+    codex_oauth._is_email_otp_verification_step 兼容旧流程时把 /mfa-challenge
+    也归成 OTP。这里先拆出来，避免把 authenticator TOTP 错投到
+    /email-otp/validate。
+    """
+    continue_url = str(_extract_continue_url(payload) or "").strip().lower()
+    if "/mfa-challenge/email-otp" in continue_url:
+        return False
+    page_type = _extract_auth_page_type(payload)
+    if page_type == "mfa_challenge":
+        return True
+    return "/mfa-challenge" in continue_url
+
+
+def _extract_mfa_totp_factor_id(payload: Any) -> str:
+    page_payload = _extract_auth_page_payload(payload)
+    factor_id = str(page_payload.get("factor_id") or "").strip()
+    factors = page_payload.get("factors")
+    if isinstance(factors, list):
+        for factor in factors:
+            if not isinstance(factor, dict):
+                continue
+            factor_type = str(factor.get("factor_type") or factor.get("type") or "").strip().lower()
+            candidate_id = str(factor.get("id") or factor.get("factor_id") or "").strip()
+            if factor_type == "totp" and candidate_id:
+                return candidate_id
+    if factor_id and factor_id.lower() != "email-otp":
+        return factor_id
+    continue_url = str(_extract_continue_url(payload) or "").strip()
+    try:
+        path = str(urlsplit(continue_url).path or "").strip("/")
+        parts = [part for part in path.split("/") if part]
+        if len(parts) >= 2 and parts[0].lower() == "mfa-challenge" and parts[1].lower() != "email-otp":
+            return parts[1]
+    except Exception:
+        pass
+    return ""
+
+
+async def _submit_http_mfa_challenge_if_required(
+    *,
+    request_ctx: Any,
+    payload: Any,
+    trace: _TraceWriter,
+    log: _LogSink,
+    timeout_sec: float,
+    normalized_totp_secret: str,
+    authorize_url: str = "",
+) -> dict[str, Any]:
+    if not _is_mfa_challenge_step(payload):
+        return _build_http_otp_follow_up(handled=False, payload=payload)
+    if not str(normalized_totp_secret or "").strip():
+        raise RuntimeError("http_auth_mfa_required: 当前登录链路要求 Authenticator MFA，但未提供 mfaTotpSecret。")
+
+    mfa_factor_id = _extract_mfa_totp_factor_id(payload)
+    if not mfa_factor_id:
+        raise RuntimeError("http_auth_otp_failed: MFA challenge 缺少 totp factor_id。")
+
+    mfa_continue_url = str(_extract_continue_url(payload) or "").strip()
+    referer_url = mfa_continue_url or f"https://auth.openai.com/mfa-challenge/{mfa_factor_id}"
+    timeout_ms = int(max(15_000, float(timeout_sec) * 1000.0 / 3.0))
+
+    log.info("【ChatGPT HTTP 登录】检测到 Authenticator MFA challenge，准备提交 TOTP。")
+    issue_res = await _request_auth_api_with_context(
+        request_ctx,
+        stage="http_login_mfa_issue_challenge",
+        path="/mfa/issue_challenge",
+        method="POST",
+        timeout_ms=timeout_ms,
+        trace=trace,
+        referer_url=referer_url,
+        json_body={"id": mfa_factor_id, "type": "totp", "force_fresh_challenge": False},
+    )
+    issue_status = int(issue_res.get("status") or 0)
+    if issue_status not in {200, 201, 202, 204}:
+        err_code, err_msg = _extract_error(issue_res.get("payload"), str(issue_res.get("text") or ""))
+        raise RuntimeError(f"http_auth_otp_failed: MFA issue_challenge 失败：{err_msg or err_code or f'HTTP {issue_status}'}")
+
+    last_error = ""
+    for attempt in range(1, 4):
+        try:
+            remaining_seconds = totp_seconds_remaining()
+            code_value = generate_totp_code(normalized_totp_secret)
+        except Exception as error:
+            raise RuntimeError(f"http_auth_otp_failed: 生成 MFA TOTP 验证码失败：{error}") from error
+        log.info(
+            f"【ChatGPT HTTP 登录】使用 TOTP 提交 MFA challenge（attempt={attempt}/3, 剩余 {remaining_seconds}s）。"
+        )
+        verify_res = await _request_auth_api_with_context(
+            request_ctx,
+            stage=f"http_login_mfa_verify_totp_{attempt}",
+            path="/mfa/verify",
+            method="POST",
+            timeout_ms=timeout_ms,
+            trace=trace,
+            referer_url=referer_url,
+            json_body={"id": mfa_factor_id, "type": "totp", "code": str(code_value)},
+        )
+        verify_status = int(verify_res.get("status") or 0)
+        verify_text = str(verify_res.get("text") or "")
+        verify_payload = verify_res.get("payload")
+        verify_continue_url = str(_extract_continue_url(verify_payload) or "").strip()
+        if verify_continue_url:
+            await _open_continue_url(
+                request_ctx=request_ctx,
+                continue_url=verify_continue_url,
+                trace=trace,
+                timeout_ms=timeout_ms,
+                stage_name=f"http_login_mfa_verify_continue_{attempt}",
+            )
+            if _http_login_direct_token_exchange_enabled():
+                direct_token_result = await _try_http_login_direct_token_exchange_from_continue_url(
+                    request_ctx=request_ctx,
+                    authorize_url=authorize_url,
+                    continue_url=verify_continue_url,
+                    trace=trace,
+                    timeout_ms=timeout_ms,
+                )
+                if str(direct_token_result.get("accessToken") or "").strip():
+                    return _build_http_otp_follow_up(
+                        handled=True,
+                        payload=direct_token_result.get("sessionPayload") or {},
+                        continue_url=verify_continue_url,
+                        mfa_challenge_seen=True,
+                        mfa_challenge_passed=True,
+                    )
+        if verify_status in {200, 201, 202, 204}:
+            return _build_http_otp_follow_up(
+                handled=True,
+                payload=verify_payload,
+                continue_url=verify_continue_url,
+                mfa_challenge_seen=True,
+                mfa_challenge_passed=True,
+            )
+        err_code, err_msg = _extract_error(verify_payload, verify_text)
+        last_error = str(err_code or err_msg or f"HTTP {verify_status}")
+        low = f"{err_code}\n{err_msg}\n{verify_text}".lower()
+        if (verify_status in {400, 401}) or any(marker in low for marker in _OTP_INVALID_MARKERS):
+            wait_seconds = 1.0 if remaining_seconds > 3 else float(max(1, remaining_seconds + 1))
+            await asyncio.sleep(wait_seconds)
+            continue
+        break
+    raise RuntimeError(f"http_auth_otp_failed: MFA TOTP 提交失败：{last_error or 'unknown'}")
+
+
 async def _submit_http_otp_if_required(
     *,
     request_ctx: Any,
@@ -2603,71 +2813,23 @@ async def _submit_http_otp_if_required(
     preferred_send_path: str = "",
     authorize_url: str = "",
 ) -> dict[str, Any]:
+    mfa_result = await _submit_http_mfa_challenge_if_required(
+        request_ctx=request_ctx,
+        payload=payload,
+        trace=trace,
+        log=log,
+        timeout_sec=timeout_sec,
+        normalized_totp_secret=normalized_totp_secret,
+        authorize_url=authorize_url,
+    )
+    if bool(mfa_result.get("handled")):
+        return mfa_result
+
     if not _is_email_otp_verification_step(payload):
         return _build_http_otp_follow_up(handled=False, payload=payload)
 
     blocked_otp_codes: set[str] = set()
-    log.info("【ChatGPT HTTP 登录】检测到 OTP/TOTP 验证，准备自动提交验证码。")
-    if normalized_totp_secret:
-        last_error = ""
-        for attempt in range(1, 4):
-            try:
-                remaining_seconds = totp_seconds_remaining()
-                code_value = generate_totp_code(normalized_totp_secret)
-            except Exception as error:
-                raise RuntimeError(f"http_auth_otp_failed: 生成 TOTP 验证码失败：{error}") from error
-            log.info(
-                f"【ChatGPT HTTP 登录】使用 TOTP 提交验证码（attempt={attempt}/3, 剩余 {remaining_seconds}s）。"
-            )
-            submit_res = await _request_email_otp_validate_with_context(
-                request_ctx,
-                stage=f"http_login_otp_submit_totp_{attempt}",
-                timeout_ms=int(max(15_000, float(timeout_sec) * 1000.0 / 3.0)),
-                trace=trace,
-                referer_url=_extract_continue_url(payload) or "https://auth.openai.com/email-verification",
-                code_value=str(code_value),
-            )
-            submit_status = int(submit_res.get("status") or 0)
-            submit_text = str(submit_res.get("text") or "")
-            submit_payload = submit_res.get("payload")
-            submit_continue_url = _extract_continue_url(submit_payload)
-            if _http_login_direct_token_exchange_enabled():
-                direct_token_result = await _try_http_login_direct_token_exchange_from_continue_url(
-                    request_ctx=request_ctx,
-                    authorize_url=authorize_url,
-                    continue_url=submit_continue_url,
-                    trace=trace,
-                    timeout_ms=int(max(15_000, float(timeout_sec) * 1000.0 / 3.0)),
-                )
-                if str(direct_token_result.get("accessToken") or "").strip():
-                    return _build_http_otp_follow_up(
-                        handled=True,
-                        payload=direct_token_result.get("sessionPayload") or {},
-                        continue_url=submit_continue_url,
-                    )
-            if submit_continue_url:
-                await _open_continue_url(
-                    request_ctx=request_ctx,
-                    continue_url=submit_continue_url,
-                    trace=trace,
-                    timeout_ms=int(max(15_000, float(timeout_sec) * 1000.0 / 3.0)),
-                    stage_name=f"http_login_otp_submit_totp_continue_{attempt}",
-                )
-            if submit_status in {200, 201, 202, 204}:
-                return _build_http_otp_follow_up(
-                    handled=True,
-                    payload=submit_payload,
-                    continue_url=submit_continue_url,
-                )
-            err_code, err_msg = _extract_error(submit_payload, submit_text)
-            last_error = str(err_code or err_msg or f"HTTP {submit_status}")
-            low = f"{err_code}\n{err_msg}\n{submit_text}".lower()
-            if (submit_status == 401) or any(marker in low for marker in _OTP_INVALID_MARKERS):
-                wait_seconds = 1.0 if remaining_seconds > 3 else float(max(1, remaining_seconds + 1))
-                await asyncio.sleep(wait_seconds)
-                continue
-            break
-        raise RuntimeError(f"http_auth_otp_failed: TOTP 提交失败：{last_error or 'unknown'}")
+    log.info("【ChatGPT HTTP 登录】检测到邮箱 OTP 验证，准备自动提交邮箱验证码。")
 
     managed_mail_enabled = bool(use_managed_mail_otp) and bool(str(managed_mail_jwt or "").strip()) and bool(
         str(managed_mail_api_base or "").strip()
@@ -2809,6 +2971,18 @@ async def _submit_http_otp_if_required(
                 stage_name=f"http_login_otp_submit_imap_continue_{attempt}",
             )
         if submit_status in {200, 201, 202, 204}:
+            if _is_mfa_challenge_step(submit_payload):
+                mfa_after_email_otp = await _submit_http_mfa_challenge_if_required(
+                    request_ctx=request_ctx,
+                    payload=submit_payload,
+                    trace=trace,
+                    log=log,
+                    timeout_sec=timeout_sec,
+                    normalized_totp_secret=normalized_totp_secret,
+                    authorize_url=authorize_url,
+                )
+                if bool(mfa_after_email_otp.get("handled")):
+                    return mfa_after_email_otp
             return _build_http_otp_follow_up(
                 handled=True,
                 payload=submit_payload,
@@ -2875,6 +3049,11 @@ async def run_chatgpt_http_login(
     normalized_totp_secret = normalize_totp_secret(str(profile.mfaTotpSecret or "").strip())
     request_ctx = None
     last_known_url = ""
+    mfa_challenge_seen = False
+    mfa_challenge_passed = False
+    password_step_seen = False
+    password_verified = False
+    passwordless_email_otp_seen = False
 
     try:
         log.info(f"【ChatGPT HTTP 登录】开始纯 HTTP 登录：{safe_email}")
@@ -2991,6 +3170,22 @@ async def run_chatgpt_http_login(
                     "hints": _collect_auth_step_hints(login_hint_payload),
                 }
             )
+            if _is_http_passwordless_email_otp_step(login_hint_payload):
+                passwordless_email_otp_seen = True
+                if (not passwordless_only) and (not _http_login_passwordless_fallback_enabled()):
+                    return _build_result(
+                        success=False,
+                        stage="submit_email",
+                        error_code="password_login_not_available",
+                        message="HTTP 登录失败：账号当前只返回邮箱验证码登录，未出现密码登录步骤。",
+                        trace_path=trace.path,
+                        extra={
+                            "storageStatePath": output_path,
+                            "passwordlessEmailOtpSeen": True,
+                            "passwordStepSeen": False,
+                            "passwordVerified": False,
+                        },
+                    )
             last_known_url = login_continue_url or interactive_url or last_known_url
             await _report_http_stage(
                 stageReporter,
@@ -3015,6 +3210,96 @@ async def run_chatgpt_http_login(
         submit_password_error_code = ""
         invalid_password_error_code = ""
         invalid_password_error_message = ""
+
+        if (not passwordless_only) and _payload_offers_login_password_from_email_otp(login_hint_payload):
+            password_option_url = "https://auth.openai.com/log-in/password"
+            trace.write(
+                {
+                    "ts": _iso_now(),
+                    "stage": "http_login_password_option_selected",
+                    "continueUrl": _sanitize_url_for_log(login_continue_url),
+                    "passwordPageUrl": password_option_url,
+                    "loginMethodTypes": sorted(_extract_login_method_types(login_hint_payload)),
+                    "emailVerificationMode": _extract_http_email_verification_mode(login_hint_payload),
+                }
+            )
+            await _report_http_stage(
+                stageReporter,
+                stage="submit_password",
+                step_name="使用密码继续",
+                current_url=password_option_url,
+            )
+            try:
+                loaded_password_url, loaded_password_text = await _open_continue_url(
+                    request_ctx=request_ctx,
+                    continue_url=password_option_url,
+                    trace=trace,
+                    timeout_ms=int(max(15_000, float(timeout_sec) * 1000.0 / 3.0)),
+                    stage_name="http_login_password_option_page",
+                )
+            except Exception as error:
+                trace.write(
+                    {
+                        "ts": _iso_now(),
+                        "stage": "http_login_password_option_failed",
+                        "reason": str(error or "").strip()[:500],
+                        "passwordPageUrl": password_option_url,
+                    }
+                )
+                if not _http_login_passwordless_fallback_enabled():
+                    return _build_result(
+                        success=False,
+                        stage="submit_password",
+                        error_code="password_option_page_failed",
+                        message=f"HTTP 登录失败：使用密码继续页面不可用：{str(error or '').strip()[:200]}",
+                        trace_path=trace.path,
+                        extra={
+                            "storageStatePath": output_path,
+                            "passwordlessEmailOtpSeen": True,
+                            "passwordStepSeen": False,
+                            "passwordVerified": False,
+                        },
+                    )
+            else:
+                lowered_password_text = str(loaded_password_text or "").lower()
+                loaded_password_url_text = str(loaded_password_url or password_option_url).strip()
+                if "session has ended" in lowered_password_text or "your session has ended" in lowered_password_text:
+                    trace.write(
+                        {
+                            "ts": _iso_now(),
+                            "stage": "http_login_password_option_failed",
+                            "reason": "session_ended",
+                            "passwordPageUrl": _sanitize_url_for_log(loaded_password_url_text),
+                        }
+                    )
+                    if not _http_login_passwordless_fallback_enabled():
+                        return _build_result(
+                            success=False,
+                            stage="submit_password",
+                            error_code="password_option_session_ended",
+                            message="HTTP 登录失败：使用密码继续页面提示 session ended。",
+                            trace_path=trace.path,
+                            extra={
+                                "storageStatePath": output_path,
+                                "passwordlessEmailOtpSeen": True,
+                                "passwordStepSeen": False,
+                                "passwordVerified": False,
+                            },
+                        )
+                else:
+                    login_continue_url = loaded_password_url_text or password_option_url
+                    login_hint_payload = {
+                        "continue_url": login_continue_url,
+                        "page": {"type": "login_password", "payload": {}},
+                    }
+                    last_known_url = login_continue_url or last_known_url
+                    trace.write(
+                        {
+                            "ts": _iso_now(),
+                            "stage": "http_login_password_option_ready",
+                            "continueUrl": _sanitize_url_for_log(login_continue_url),
+                        }
+                    )
 
         login_hint_otp_result = await _submit_http_otp_if_required(
             request_ctx=request_ctx,
@@ -3042,6 +3327,10 @@ async def run_chatgpt_http_login(
             authorize_url=bootstrap_authorize_url,
         )
         if bool(login_hint_otp_result.get("handled")):
+            if bool(login_hint_otp_result.get("mfa_challenge_seen")):
+                mfa_challenge_seen = True
+            if bool(login_hint_otp_result.get("mfa_challenge_passed")):
+                mfa_challenge_passed = True
             resolved_login_hint_payload = login_hint_otp_result.get("payload")
             login_continue_url = str(login_hint_otp_result.get("continue_url") or "").strip()
             if isinstance(resolved_login_hint_payload, dict):
@@ -3152,6 +3441,7 @@ async def run_chatgpt_http_login(
                 for candidate_name, candidate_headers in password_verify_header_candidates
             ]
             for stage_name, path, body, extra_headers in password_attempts:
+                password_step_seen = True
                 submit_res = await _request_auth_api_with_context(
                     request_ctx,
                     stage=stage_name,
@@ -3176,6 +3466,7 @@ async def run_chatgpt_http_login(
                         stage_name=f"{stage_name}_continue_page",
                     )
                 if submit_status in {200, 201, 202, 204}:
+                    password_verified = True
                     final_payload = submit_payload
                     final_continue_url = submit_continue_url
                     last_known_url = final_continue_url or last_known_url
@@ -3301,6 +3592,10 @@ async def run_chatgpt_http_login(
             authorize_url=bootstrap_authorize_url,
         )
         if bool(final_otp_result.get("handled")):
+            if bool(final_otp_result.get("mfa_challenge_seen")):
+                mfa_challenge_seen = True
+            if bool(final_otp_result.get("mfa_challenge_passed")):
+                mfa_challenge_passed = True
             resolved_final_otp_payload = final_otp_result.get("payload")
             resolved_final_otp_continue_url = str(final_otp_result.get("continue_url") or "").strip()
             if isinstance(resolved_final_otp_payload, dict):
@@ -3480,6 +3775,11 @@ async def run_chatgpt_http_login(
                 "sessionStatus": int(session_status),
                 "sessionSummary": dict(summary),
                 "accessTokenPresent": bool(access_token),
+                "mfaChallengeSeen": bool(mfa_challenge_seen),
+                "mfaChallengePassed": bool(mfa_challenge_passed),
+                "passwordStepSeen": bool(password_step_seen),
+                "passwordVerified": bool(password_verified),
+                "passwordlessEmailOtpSeen": bool(passwordless_email_otp_seen),
                 **(checkout_token_details if isinstance(checkout_token_details, dict) else {}),
             },
         )

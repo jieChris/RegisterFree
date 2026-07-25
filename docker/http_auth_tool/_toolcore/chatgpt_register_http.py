@@ -113,7 +113,10 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 def _prefer_direct_create_account() -> bool:
-    return _env_flag("AIO_HTTP_REGISTER_DIRECT_CREATE_ACCOUNT", True)
+    # about-you 页面现在有稳定的 HTML form；默认先走真实页面表单，
+    # 再回退 create_account API。直接 API 优先容易在部分会话触发
+    # registration_disallowed，并可能污染后续表单提交状态。
+    return _env_flag("AIO_HTTP_REGISTER_DIRECT_CREATE_ACCOUNT", False)
 
 
 def _prefer_direct_register_token_exchange() -> bool:
@@ -260,11 +263,31 @@ def _payload_points_to_about_you(payload: Any) -> bool:
     return page_type == "about_you" or "/about-you" in continue_url
 
 
+def _extract_register_email_verification_mode(payload: Any) -> str:
+    candidates: list[dict[str, Any]] = []
+    if isinstance(payload, dict):
+        candidates.append(payload)
+        auth_session = payload.get("oai-client-auth-session")
+        if isinstance(auth_session, dict):
+            candidates.append(auth_session)
+        page_obj = payload.get("page")
+        if isinstance(page_obj, dict):
+            page_payload = page_obj.get("payload")
+            if isinstance(page_payload, dict):
+                candidates.append(page_payload)
+    for item in candidates:
+        mode = str(item.get("email_verification_mode") or "").strip().lower()
+        if mode:
+            return mode
+        if bool(item.get("passwordless_otp_from_password_redirect")):
+            return "passwordless_login"
+    return ""
+
+
 def _payload_points_to_password_step(payload: Any) -> bool:
     continue_url = str(_extract_continue_url(payload) or "").strip().lower()
     page_type = _extract_auth_page_type(payload)
-    page_payload = _extract_auth_page_payload(payload)
-    verification_mode = str(page_payload.get("email_verification_mode") or "").strip().lower()
+    verification_mode = _extract_register_email_verification_mode(payload)
     if page_type == "email_otp_verification" and verification_mode == "passwordless_login":
         return False
     return page_type in {"signup_password", "login_password"} or any(
@@ -275,6 +298,23 @@ def _payload_points_to_password_step(payload: Any) -> bool:
             "/password",
         )
     )
+
+
+def _prefer_register_password_before_email_otp() -> bool:
+    value = str(os.environ.get("PPLUS_REGISTER_PASSWORD_BEFORE_EMAIL_OTP", "1") or "").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def _payload_allows_register_password_before_email_otp(payload: Any) -> bool:
+    if not _prefer_register_password_before_email_otp():
+        return False
+    page_type = _extract_auth_page_type(payload)
+    continue_url = str(_extract_continue_url(payload) or "").strip().lower()
+    # 这是注册模块；只要提交邮箱后进入 email-verification，就优先按页面上的
+    # “Continue with password / 使用密码继续”路径尝试设置密码，然后再提交 OTP。
+    # 实测有些注册会话 payload 会标成 passwordless_login，但页面路径仍可进入
+    # /create-account/password；因此不能只限定 passwordless_signup。
+    return bool(page_type == "email_otp_verification" and ("email-verification" in continue_url or not continue_url))
 
 
 def _build_after_page_payload(*, url: str) -> dict[str, Any]:
@@ -1273,62 +1313,226 @@ async def run_chatgpt_http_register(
             step_name="提交邮箱",
             current_url=email_continue_url or last_known_url,
         )
-        email_otp_result = await _submit_http_otp_if_required(
-            request_ctx=request_ctx,
-            payload=email_payload,
-            safe_email=email,
-            trace=trace,
-            log=log,
-            timeout_sec=timeout_sec,
-            otp_timeout_sec=float(config.otpTimeoutSeconds or 300.0),
-            otp_interval_sec=float(config.otpIntervalSeconds or 3.0),
-            normalized_totp_secret="",
-            use_managed_mail_otp=bool(config.useManagedMailOtp),
-            managed_mail_provider=str(config.managedMailProvider or "").strip(),
-            managed_mail_jwt=str(config.managedMailJwt or "").strip(),
-            managed_mail_api_base=str(config.managedMailApiBase or "").strip(),
-            managed_mail_frontend_base=str(config.managedMailFrontendBase or "").strip(),
-            managed_mail_latest_n=int(config.managedMailLatestN or 20),
-            use_imap_otp=bool(config.useImapOtp),
-            imap_host=str(config.imapHost or "imap.2925.com").strip() or "imap.2925.com",
-            imap_port=int(config.imapPort or 993),
-            imap_user=str(config.imapUser or "").strip(),
-            imap_pass=str(config.imapPass or ""),
-            imap_folder=str(config.imapFolder or "Inbox").strip() or "Inbox",
-            imap_latest_n=int(config.imapLatestN or 10),
-        )
-        if bool(email_otp_result.get("handled")):
-            resolved_email_payload = email_otp_result.get("payload")
-            email_continue_url = str(email_otp_result.get("continue_url") or "").strip()
-            if isinstance(resolved_email_payload, dict):
-                email_payload = resolved_email_payload
-            elif email_continue_url:
-                email_payload = {"continue_url": email_continue_url}
-            else:
-                email_payload = {}
-            last_known_url = email_continue_url or last_known_url
+        email_page_type = _extract_auth_page_type(email_payload)
+        email_verification_mode = _extract_register_email_verification_mode(email_payload)
+        if email_page_type == "email_otp_verification" and email_verification_mode == "passwordless_login":
+            trace.write(
+                {
+                    "ts": _iso_now(),
+                    "stage": "http_register_email_passwordless_login_fallback_candidate",
+                    "reason": "password_option_may_be_unavailable",
+                    "continueUrl": _sanitize_url_for_log(email_continue_url),
+                    "pageType": email_page_type,
+                    "emailVerificationMode": email_verification_mode,
+                    "hints": _collect_auth_step_hints(email_payload),
+                }
+            )
+
+        password_before_email_otp_completed = False
+        password_before_email_otp_fallback_reason = ""
+        original_email_payload = email_payload if isinstance(email_payload, dict) else {}
+        original_email_continue_url = email_continue_url
+        password_before_email_otp_enabled = _payload_allows_register_password_before_email_otp(email_payload)
+        if password_before_email_otp_enabled:
+            password_page_url = "https://auth.openai.com/create-account/password"
+            trace.write(
+                {
+                    "ts": _iso_now(),
+                    "stage": "http_register_password_before_otp_selected",
+                    "continueUrl": _sanitize_url_for_log(email_continue_url),
+                    "passwordPageUrl": password_page_url,
+                    "pageType": _extract_auth_page_type(email_payload),
+                    "emailVerificationMode": _extract_register_email_verification_mode(email_payload),
+                }
+            )
             await _report_http_stage(
                 stageReporter,
-                stage="email_otp_completed",
-                step_name="邮箱 OTP 验证完成",
-                current_url=email_continue_url,
-        )
+                stage="submit_password",
+                step_name="使用密码继续",
+                current_url=password_page_url,
+                detail="before_email_otp",
+            )
+            password_page_res = await _request_html_page(
+                request_ctx=request_ctx,
+                stage="http_register_password_before_otp_page",
+                url=password_page_url,
+                trace=trace,
+                timeout_ms=int(max(15_000, float(timeout_sec) * 1000.0 / 3.0)),
+                method="GET",
+                referer_url=email_continue_url or last_known_url or "https://auth.openai.com/email-verification",
+                max_redirects=6,
+            )
+            loaded_password_page_url = str(password_page_res.get("url") or password_page_url).strip()
+            loaded_password_page_text = str(password_page_res.get("text") or "")
+            password_page_status = int(password_page_res.get("status") or 0)
+            if _response_looks_blocked(
+                status=password_page_status,
+                response_url=loaded_password_page_url,
+                text=loaded_password_page_text,
+            ):
+                password_before_email_otp_fallback_reason = "password_page_challenge_blocked"
+            elif password_page_status not in _SUCCESS_STATUS:
+                password_before_email_otp_fallback_reason = f"password_page_http_{password_page_status or 0}"
+            else:
+                lowered_password_page_text = loaded_password_page_text.lower()
+                if "your session has ended" in lowered_password_page_text or "session has ended" in lowered_password_page_text:
+                    password_before_email_otp_fallback_reason = "session_ended"
+                    trace.write(
+                        {
+                            "ts": _iso_now(),
+                            "stage": "http_register_password_before_otp_page_invalid",
+                            "reason": password_before_email_otp_fallback_reason,
+                            "passwordPageUrl": _sanitize_url_for_log(loaded_password_page_url),
+                        }
+                    )
+                else:
+                    password_res = await _submit_register_password_http(
+                        request_ctx=request_ctx,
+                        email=email,
+                        password=password,
+                        referer_url=loaded_password_page_url or password_page_url,
+                        sentinel_header_candidates=sentinel_header_candidates,
+                        trace=trace,
+                        timeout_ms=int(max(15_000, float(timeout_sec) * 1000.0 / 3.0)),
+                    )
+                    if int(password_res.get("status") or 0) not in _SUCCESS_STATUS:
+                        password_status = int(password_res.get("status") or 0)
+                        password_error_message = str(password_res.get("errorMessage") or "").strip()
+                        password_before_email_otp_fallback_reason = str(password_res.get("errorCode") or "submit_password_failed").strip() or "submit_password_failed"
+                        trace.write(
+                            {
+                                "ts": _iso_now(),
+                                "stage": "http_register_password_before_otp_submit_failed",
+                                "reason": password_before_email_otp_fallback_reason,
+                                "status": password_status,
+                                "errorMessage": password_error_message,
+                                "passwordPageUrl": _sanitize_url_for_log(loaded_password_page_url),
+                            }
+                        )
+                    else:
+                        candidate_email_payload = password_res.get("payload") if isinstance(password_res.get("payload"), dict) else {}
+                        candidate_email_continue_url = str(password_res.get("continueUrl") or _extract_continue_url(candidate_email_payload) or "").strip()
+                        password_after_page_type = _extract_auth_page_type(candidate_email_payload)
+                        password_after_mode = _extract_register_email_verification_mode(candidate_email_payload)
+                        if password_after_page_type == "email_otp_verification" and password_after_mode == "passwordless_login":
+                            password_before_email_otp_fallback_reason = "still_passwordless_login"
+                            trace.write(
+                                {
+                                    "ts": _iso_now(),
+                                    "stage": "http_register_password_before_otp_not_applied",
+                                    "reason": password_before_email_otp_fallback_reason,
+                                    "continueUrl": _sanitize_url_for_log(candidate_email_continue_url),
+                                    "pageType": password_after_page_type,
+                                    "emailVerificationMode": password_after_mode,
+                                    "hints": _collect_auth_step_hints(candidate_email_payload),
+                                }
+                            )
+                            if candidate_email_payload:
+                                email_payload = candidate_email_payload
+                                email_continue_url = candidate_email_continue_url or email_continue_url
+                        else:
+                            email_payload = candidate_email_payload
+                            email_continue_url = candidate_email_continue_url
+                            last_known_url = email_continue_url or loaded_password_page_url or last_known_url
+                            password_before_email_otp_completed = True
+                            trace.write(
+                                {
+                                    "ts": _iso_now(),
+                                    "stage": "http_register_password_before_otp_completed",
+                                    "continueUrl": _sanitize_url_for_log(email_continue_url),
+                                    "pageType": password_after_page_type,
+                                    "emailVerificationMode": password_after_mode,
+                                    "hints": _collect_auth_step_hints(email_payload),
+                                }
+                            )
+                            await _report_http_stage(
+                                stageReporter,
+                                stage="password_submitted",
+                                step_name="密码设置完成，等待邮箱 OTP",
+                                current_url=email_continue_url or last_known_url,
+                                detail="before_email_otp",
+                            )
+
+        if password_before_email_otp_enabled and (not password_before_email_otp_completed):
+            if not password_before_email_otp_fallback_reason:
+                password_before_email_otp_fallback_reason = "password_before_email_otp_not_completed"
+            trace.write(
+                {
+                    "ts": _iso_now(),
+                    "stage": "http_register_password_before_otp_fallback_to_otp",
+                    "reason": password_before_email_otp_fallback_reason,
+                    "continueUrl": _sanitize_url_for_log(email_continue_url or original_email_continue_url),
+                    "pageType": _extract_auth_page_type(email_payload),
+                    "emailVerificationMode": _extract_register_email_verification_mode(email_payload),
+                    "hints": _collect_auth_step_hints(email_payload),
+                }
+            )
+            if not isinstance(email_payload, dict) or not email_payload:
+                email_payload = original_email_payload
+            if not email_continue_url:
+                email_continue_url = original_email_continue_url
+            last_known_url = email_continue_url or last_known_url
+
+        if not password_before_email_otp_completed:
+            email_otp_result = await _submit_http_otp_if_required(
+                request_ctx=request_ctx,
+                payload=email_payload,
+                safe_email=email,
+                trace=trace,
+                log=log,
+                timeout_sec=timeout_sec,
+                otp_timeout_sec=float(config.otpTimeoutSeconds or 300.0),
+                otp_interval_sec=float(config.otpIntervalSeconds or 3.0),
+                normalized_totp_secret="",
+                use_managed_mail_otp=bool(config.useManagedMailOtp),
+                managed_mail_provider=str(config.managedMailProvider or "").strip(),
+                managed_mail_jwt=str(config.managedMailJwt or "").strip(),
+                managed_mail_api_base=str(config.managedMailApiBase or "").strip(),
+                managed_mail_frontend_base=str(config.managedMailFrontendBase or "").strip(),
+                managed_mail_latest_n=int(config.managedMailLatestN or 20),
+                use_imap_otp=bool(config.useImapOtp),
+                imap_host=str(config.imapHost or "imap.2925.com").strip() or "imap.2925.com",
+                imap_port=int(config.imapPort or 993),
+                imap_user=str(config.imapUser or "").strip(),
+                imap_pass=str(config.imapPass or ""),
+                imap_folder=str(config.imapFolder or "Inbox").strip() or "Inbox",
+                imap_latest_n=int(config.imapLatestN or 10),
+            )
+            if bool(email_otp_result.get("handled")):
+                resolved_email_payload = email_otp_result.get("payload")
+                email_continue_url = str(email_otp_result.get("continue_url") or "").strip()
+                if isinstance(resolved_email_payload, dict):
+                    email_payload = resolved_email_payload
+                elif email_continue_url:
+                    email_payload = {"continue_url": email_continue_url}
+                else:
+                    email_payload = {}
+                last_known_url = email_continue_url or last_known_url
+                await _report_http_stage(
+                    stageReporter,
+                    stage="email_otp_completed",
+                    step_name="邮箱 OTP 验证完成",
+                    current_url=email_continue_url,
+                )
 
         final_payload = email_payload if isinstance(email_payload, dict) else {}
         final_continue_url = str(email_continue_url or _extract_continue_url(final_payload) or "").strip()
         needs_password_step = _payload_points_to_password_step(final_payload)
+        if password_before_email_otp_completed:
+            needs_password_step = False
         if _payload_points_to_about_you(final_payload) or (final_continue_url and "/about-you" in final_continue_url.lower()):
             needs_password_step = False
-            trace.write(
-                {
-                    "ts": _iso_now(),
-                    "stage": "http_register_password_step_skipped",
-                    "reason": "about_you_after_email_otp",
-                    "continueUrl": _sanitize_url_for_log(final_continue_url),
-                    "pageType": _extract_auth_page_type(final_payload),
-                }
-            )
-        elif not needs_password_step:
+            if not password_before_email_otp_completed:
+                trace.write(
+                    {
+                        "ts": _iso_now(),
+                        "stage": "http_register_password_step_skipped",
+                        "reason": "about_you_after_email_otp",
+                        "continueUrl": _sanitize_url_for_log(final_continue_url),
+                        "pageType": _extract_auth_page_type(final_payload),
+                    }
+                )
+        elif not needs_password_step and not password_before_email_otp_completed:
             trace.write(
                 {
                     "ts": _iso_now(),
@@ -1338,12 +1542,13 @@ async def run_chatgpt_http_register(
                 }
             )
 
-        await _report_http_stage(
-            stageReporter,
-            stage="submit_password",
-            step_name="设置密码",
-            current_url=email_continue_url or last_known_url,
-        )
+        if not password_before_email_otp_completed:
+            await _report_http_stage(
+                stageReporter,
+                stage="submit_password",
+                step_name="设置密码",
+                current_url=email_continue_url or last_known_url,
+            )
         password_res = (
             await _submit_register_password_http(
                 request_ctx=request_ctx,
@@ -1378,12 +1583,21 @@ async def run_chatgpt_http_register(
         final_payload = password_res.get("payload") if isinstance(password_res.get("payload"), dict) else {}
         final_continue_url = str(password_res.get("continueUrl") or _extract_continue_url(final_payload) or "").strip()
         last_known_url = final_continue_url or last_known_url
-        await _report_http_stage(
-            stageReporter,
-            stage="password_submitted",
-            step_name="密码设置完成",
-            current_url=final_continue_url,
-        )
+        if needs_password_step:
+            await _report_http_stage(
+                stageReporter,
+                stage="password_submitted",
+                step_name="密码设置完成",
+                current_url=final_continue_url,
+            )
+        elif not password_before_email_otp_completed:
+            await _report_http_stage(
+                stageReporter,
+                stage="password_step_skipped",
+                step_name="注册阶段未出现密码页",
+                current_url=final_continue_url,
+                detail="passwordless_signup_about_you",
+            )
         final_otp_result = (
             await _submit_http_otp_if_required(
                 request_ctx=request_ctx,
@@ -1410,7 +1624,7 @@ async def run_chatgpt_http_register(
                 imap_latest_n=int(config.imapLatestN or 10),
                 preferred_send_path="/email-otp/send",
             )
-            if needs_password_step
+            if (needs_password_step or password_before_email_otp_completed)
             else {"handled": False}
         )
         if bool(final_otp_result.get("handled")):

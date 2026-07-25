@@ -6,12 +6,17 @@
 """
 import argparse
 import asyncio
+import base64
+import hmac
+import hashlib
+import html
 import json
 import os
 import random
 import re
 import socket
 import string
+import struct
 import subprocess
 import sys
 import time
@@ -272,11 +277,12 @@ def write_json(path, payload):
 
 
 def get_register_password_step_status(trace_path):
-    """返回注册阶段是否真实完成密码步骤；passwordless signup 需要后续 Security 补密码。"""
+    """返回注册阶段是否真实完成密码步骤；未完成时才后续 Security 补密码。"""
     path = Path(trace_path)
     if not path.exists():
         return {'completed': False, 'detail': 'trace_missing'}
     password_ok = False
+    password_request_seen = False
     skipped_reason = ''
     last_password_error = ''
     for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
@@ -287,18 +293,151 @@ def get_register_password_step_status(trace_path):
         stage = str(item.get('stage') or '')
         if stage == 'http_register_password_step_skipped':
             skipped_reason = str(item.get('reason') or '')
-        if stage.startswith('http_register_password'):
-            status = int(item.get('status') or 0)
-            if 200 <= status < 300:
+        if stage == 'http_register_password_before_otp_fallback_to_otp':
+            skipped_reason = str(item.get('reason') or 'password_before_otp_fallback_to_otp')
+        if stage == 'http_register_password_before_otp_page_invalid':
+            last_password_error = str(item.get('reason') or 'password_before_otp_page_invalid')
+        if stage == 'http_register_password_before_otp_submit_failed':
+            last_password_error = str(item.get('reason') or 'password_before_otp_submit_failed')
+        if stage.startswith('http_register_password') and stage != 'http_register_password_step_skipped':
+            if 'status' in item:
+                password_request_seen = True
+                status = int(item.get('status') or 0)
+                continue_url = str(item.get('continueUrl') or '').strip().lower()
+                page_type = str(item.get('pageType') or '').strip().lower()
+                # OpenAI 有时在提交邮箱后直接返回 /create-account/password，
+                # 该分支不会出现 password_before_otp_completed 标记；
+                # 只要密码提交后的下一步是 email-otp/send，就说明密码已在注册阶段创建。
+                if 200 <= status < 300 and ('/email-otp/send' in continue_url or page_type == 'email_otp_send'):
+                    password_ok = True
+                elif status and not (200 <= status < 300):
+                    last_password_error = f'{stage}:HTTP {status}'
+            if stage == 'http_register_password_before_otp_completed':
                 password_ok = True
-            elif status:
-                last_password_error = f'{stage}:HTTP {status}'
-        if stage == 'password_submitted':
+            if stage == 'http_register_password_before_otp_not_applied':
+                last_password_error = str(item.get('reason') or 'password_before_otp_not_applied')
+        if stage == 'password_submitted' and not skipped_reason:
             password_ok = True
+    if skipped_reason and not password_request_seen:
+        return {'completed': False, 'detail': skipped_reason}
     if not password_ok:
         detail = skipped_reason or last_password_error or 'password_submit_not_observed'
         return {'completed': False, 'detail': detail}
     return {'completed': True, 'detail': 'password_submit_observed'}
+
+
+def get_mfa_login_step_status(trace_path):
+    status = {'seen': False, 'success': False, 'detail': ''}
+    path = Path(trace_path)
+    if not path.exists():
+        status['detail'] = 'trace_missing'
+        return status
+    last_error = ''
+    for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+        try:
+            item = json.loads(line)
+        except Exception:
+            continue
+        stage = str(item.get('stage') or '')
+        if 'mfa' not in stage.lower():
+            continue
+        status['seen'] = True
+        code = int(item.get('status') or 0)
+        if stage.startswith('http_login_mfa_verify_totp') and 200 <= code < 300:
+            status['success'] = True
+        elif code >= 400:
+            last_error = f'{stage}:HTTP {code}'
+    status['detail'] = 'mfa_verify_observed' if status['success'] else (last_error or ('mfa_seen_not_verified' if status['seen'] else 'mfa_not_seen'))
+    return status
+
+
+def get_password_login_step_status(trace_path):
+    status = {'seen': False, 'success': False, 'detail': ''}
+    path = Path(trace_path)
+    if not path.exists():
+        status['detail'] = 'trace_missing'
+        return status
+    last_error = ''
+    passwordless_seen = False
+    for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+        try:
+            item = json.loads(line)
+        except Exception:
+            continue
+        stage = str(item.get('stage') or '')
+        if stage == 'http_login_hint_parsed':
+            merged = json.dumps(item, ensure_ascii=False).lower()
+            if 'passwordless_login' in merged or 'passwordless_otp' in merged:
+                passwordless_seen = True
+        if not stage.startswith('http_login_password_verify'):
+            continue
+        if not stage.endswith('_failed'):
+            status['seen'] = True
+        code = int(item.get('status') or 0)
+        if 200 <= code < 300:
+            status['success'] = True
+        elif code >= 400:
+            last_error = f'{stage}:HTTP {code}'
+    if status['success']:
+        status['detail'] = 'password_verify_observed'
+    elif last_error:
+        status['detail'] = last_error
+    elif passwordless_seen:
+        status['detail'] = 'passwordless_email_otp_without_password'
+    else:
+        status['detail'] = 'password_verify_not_observed'
+    return status
+
+
+def strip_noise_for_code_search(text):
+    value = str(text or '')
+    value = re.sub(r'<style\b[^>]*>[\s\S]*?</style>', ' ', value, flags=re.I)
+    value = re.sub(r'<script\b[^>]*>[\s\S]*?</script>', ' ', value, flags=re.I)
+    value = re.sub(r'<svg\b[^>]*>[\s\S]*?</svg>', ' ', value, flags=re.I)
+    value = re.sub(r'<!--[\s\S]*?-->', ' ', value)
+    return value
+
+
+def collect_six_codes_from_text(text):
+    value = str(text or '')
+    out = []
+    for pat in (
+        r'验证码候选[^0-9]{0,80}(\d{6})',
+        r'(?i)(?:temporary|verification|login|security)\s+(?:code|otp)[^0-9]{0,120}(\d{6})',
+        r'(?i)enter\s+(?:this\s+)?(?:temporary\s+)?(?:verification\s+)?code[^0-9]{0,120}(\d{6})',
+        r'(?<![#A-Za-z0-9])(\d{6})(?![A-Za-z0-9])',
+    ):
+        for match in re.finditer(pat, value):
+            code = str(match.group(1) or '').strip()
+            if code and code not in out:
+                out.append(code)
+    return out
+
+
+def extract_six_codes_from_html(text):
+    raw = str(text or '')
+    if not re.search(r'<(?:html|body|pre|code|style|script)\b', raw, re.I):
+        return []
+    without_noise = strip_noise_for_code_search(raw)
+    out = []
+    for match in re.finditer(r'<pre\b[^>]*>([\s\S]*?)</pre>', without_noise, re.I):
+        block = html.unescape(re.sub(r'<[^>]+>', ' ', match.group(1) or ''))
+        for code in collect_six_codes_from_text(block):
+            if code not in out:
+                out.append(code)
+    for match in re.finditer(r'验证码候选[\s\S]{0,240}?<code\b[^>]*>([\s\S]*?)</code>', without_noise, re.I):
+        block = html.unescape(re.sub(r'<[^>]+>', ' ', match.group(1) or ''))
+        for code in collect_six_codes_from_text(block):
+            if code not in out:
+                out.append(code)
+    if not out:
+        body_match = re.search(r'<body\b[^>]*>([\s\S]*?)</body>', without_noise, re.I)
+        body = body_match.group(1) if body_match else without_noise
+        plain = html.unescape(re.sub(r'<[^>]+>', ' ', body))
+        for code in collect_six_codes_from_text(plain):
+            if code not in out:
+                out.append(code)
+    return out
 
 
 def extract_six(payload):
@@ -309,9 +448,12 @@ def extract_six(payload):
             payload = json.dumps(payload, ensure_ascii=False)
         except Exception:
             payload = str(payload)
+    html_codes = extract_six_codes_from_html(payload)
+    if html_codes:
+        return html_codes[0]
     for pat in (
         r'(?i)"(?:code|otp|verification_code|verifyCode|email_code|data)"\s*:\s*"?(\d{6})"?',
-        r'(?<!\d)(\d{6})(?!\d)',
+        r'(?<![#A-Za-z0-9])(\d{6})(?![A-Za-z0-9])',
     ):
         m = re.search(pat, payload)
         if m:
@@ -333,7 +475,13 @@ def extract_received_ts(payload):
         return 0.0
     raw = str(data.get('received_at') or data.get('receivedAt') or data.get('date') or data.get('created_at') or data.get('createdAt') or '').strip()
     if not raw:
-        return 0.0
+        if isinstance(payload, str):
+            text = strip_noise_for_code_search(payload)
+            match = re.search(r'(?:时间|Time|Date)[^0-9]{0,80}(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)', text, re.I)
+            if match:
+                raw = match.group(1)
+        if not raw:
+            return 0.0
     try:
         from datetime import datetime, timezone
         text = raw.replace('Z', '+00:00')
@@ -584,21 +732,35 @@ def find_session_id(obj):
     return ''
 
 
+def normalize_totp_secret_local(secret):
+    return re.sub(r'[^A-Z2-7=]', '', str(secret or '').upper()).rstrip('=')
+
+
+def generate_totp_code_local(secret, interval=30, digits=6):
+    normalized = normalize_totp_secret_local(secret)
+    if not normalized:
+        raise RuntimeError('MFA_TOTP_SECRET_EMPTY')
+    remaining = int(interval) - (int(time.time()) % int(interval))
+    if remaining <= 2:
+        time.sleep(max(1, remaining + 1))
+    padded = normalized + ('=' * ((8 - len(normalized) % 8) % 8))
+    key = base64.b32decode(padded, casefold=True)
+    counter = int(time.time() // int(interval))
+    digest = hmac.new(key, struct.pack('>Q', counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack('>I', digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % (10 ** int(digits))).zfill(int(digits))
+
+
 def token_from_2fa(secret):
-    url = 'https://2fa.live/tok/' + secret
-    text = fetch_url_text(url, timeout=30)
-    code = ''
-    try:
-        j = json.loads(text)
-        code = str(j.get('token') or j.get('code') or j.get('otp') or '')
-    except Exception:
-        pass
-    if not re.fullmatch(r'\d{6}', code or ''):
-        m = re.search(r'\b(\d{6})\b', text)
-        code = m.group(1) if m else ''
-    if not re.fullmatch(r'\d{6}', code or ''):
-        raise RuntimeError('2fa.live 未返回 6 位验证码: ' + text[:200])
-    return code, url
+    """本地生成 TOTP，同时保留 2fa.live 链接作为导出 MFA 链接。
+
+    手动跑通时已确认后台 enroll/activate 不需要访问 2fa.live；继续把链接落库只是为了
+    保持“邮箱--密码--MFA链接”的导出格式兼容。
+    """
+    normalized = normalize_totp_secret_local(secret)
+    code = generate_totp_code_local(normalized)
+    return code, 'https://2fa.live/tok/' + normalized
 
 
 def limit_type_from_usage(payload):
@@ -702,6 +864,7 @@ async def run_register_bridge(args, paths):
         'PPLUS_HTTP_REGISTER_OTP_TIMEOUT_SECONDS': str(args.otp_timeout_seconds),
         'PPLUS_HTTP_REGISTER_OTP_INTERVAL_SECONDS': str(args.otp_interval_seconds),
         'AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE': env.get('AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE', 'chrome136') or 'chrome136',
+        'AIO_HTTP_REGISTER_DIRECT_CREATE_ACCOUNT': env.get('AIO_HTTP_REGISTER_DIRECT_CREATE_ACCOUNT', '0') or '0',
         'OPENAI_HTTP_REGISTER_PROXY_URL': pxy,
         'OAI_HTTP_REGISTER_PROXY_URL': pxy,
         'MOTHER_BATCH_REGISTER_PROXY': pxy,
@@ -762,6 +925,108 @@ async def run_register_bridge(args, paths):
     return result
 
 
+def cf_ares_warmup_enabled():
+    # Add password 分支当前最容易卡在 Auth/CF 风控；默认启用预热。
+    # 如果运行环境缺少依赖，run_cf_ares_warmup 会记录失败并继续走原 Playwright 流程。
+    return str(os.environ.get('PPLUS_CF_ARES_WARMUP', '1') or '').strip().lower() in {'1', 'true', 'yes', 'y', 'on'}
+
+
+async def run_cf_ares_warmup(args, paths, *, input_state_path=None):
+    """在进入 Security/Add password 前用同一代理预热 Cloudflare cookies。"""
+    if not cf_ares_warmup_enabled():
+        return None
+    script = Path.cwd() / 'cf_ares_warmup.py'
+    if not script.exists():
+        log('CF-Ares 预热脚本不存在，跳过。')
+        return None
+    source_state = Path(input_state_path or paths.get('storage_state') or '')
+    if not source_state.exists():
+        log('CF-Ares 预热缺少输入 storageState，跳过。')
+        return None
+    output_state = Path(paths.get('cf_ares_warmup_state') or source_state)
+    result_path = Path(paths.get('cf_ares_warmup_result') or (Path.cwd() / 'logs' / 'mother_batch_register' / f'cf-ares-warmup-{int(time.time())}.json'))
+    pxy = proxy_url(args)
+    log('CF-Ares 预热：使用当前账号同一代理打开 chatgpt.com，尝试获取/刷新 Cloudflare cookies。')
+    nodebug = str(os.environ.get('PPLUS_CF_ARES_DEBUG', '1')).strip().lower() in {'0', 'false', 'no', 'off'}
+    cf_python = str(os.environ.get('PPLUS_CF_ARES_PYTHON') or '').strip()
+    if not cf_python:
+        venv_python = Path.cwd() / '.venv-cf-ares' / 'bin' / 'python'
+        cf_python = str(venv_python) if venv_python.exists() else sys.executable
+    cmd = [
+        cf_python,
+        str(script),
+        '--url', 'https://chatgpt.com/',
+        '--input-storage-state', str(source_state),
+        '--output-storage-state', str(output_state),
+        '--result-path', str(result_path),
+        '--timeout', str(int(float(os.environ.get('PPLUS_CF_ARES_TIMEOUT', '75') or '75'))),
+        '--dwell-seconds', str(float(os.environ.get('PPLUS_CF_ARES_DWELL_SECONDS', '8') or '8')),
+        '--engine', str(os.environ.get('PPLUS_CF_ARES_ENGINE', 'seleniumbase_uc') or 'seleniumbase_uc'),
+    ]
+    if pxy:
+        cmd += ['--proxy', pxy]
+    if str(os.environ.get('PPLUS_CF_ARES_HEADFUL', '1')).strip().lower() in {'1', 'true', 'yes', 'on'}:
+        cmd += ['--headful']
+    else:
+        cmd += ['--headless']
+    env = {
+        **os.environ,
+        'PYTHONUTF8': '1',
+        'PYTHONIOENCODING': 'utf-8',
+        'LANG': os.environ.get('LANG', 'C.UTF-8'),
+    }
+    if not env.get('PPLUS_CF_ARES_PATH'):
+        local_cf_ares_src = Path.cwd() / '.cf-ares-src'
+        if local_cf_ares_src.exists():
+            env['PPLUS_CF_ARES_PATH'] = str(local_cf_ares_src)
+    if env.get('BROWSER_VIEW_DISPLAY') and not env.get('DISPLAY'):
+        env['DISPLAY'] = env.get('BROWSER_VIEW_DISPLAY') or ':99'
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=str(Path.cwd()), env=env)
+    assert proc.stdout
+    public_result = None
+    async for raw in proc.stdout:
+        line = raw.decode('utf-8', 'replace').rstrip('\n')
+        if line.startswith('__CF_ARES_WARMUP_RESULT__'):
+            try:
+                public_result = json.loads(line[len('__CF_ARES_WARMUP_RESULT__'):])
+            except Exception:
+                public_result = {'success': False, 'error': 'parse_failed'}
+            continue
+        if not nodebug:
+            log('[CF-Ares] ' + redact(line))
+    rc = await proc.wait()
+    result = load_json(result_path)
+    if not isinstance(result, dict) or not result:
+        result = public_result if isinstance(public_result, dict) else {'success': False, 'error': f'cf_ares_exit_{rc}'}
+    log('CF-Ares 预热结果: ' + json.dumps({
+        'success': bool(result.get('success')),
+        'exitIp': result.get('exitIp') or '',
+        'cfCookieNames': result.get('cfCookieNames') or [],
+        'mergedCookieNames': result.get('mergedCookieNames') or [],
+        'challengeStillVisible': bool(result.get('challengeStillVisible')),
+        'error': redact(result.get('error') or ''),
+        'hasUserAgent': bool(result.get('userAgent')),
+        'state': str(output_state),
+        'result': str(result_path),
+    }, ensure_ascii=False))
+    if result.get('userAgent'):
+        setattr(args, 'cf_ares_user_agent', str(result.get('userAgent') or ''))
+    use_partial = str(os.environ.get('PPLUS_CF_ARES_USE_PARTIAL_COOKIES', '1') or '').strip().lower() not in {'0', 'false', 'no', 'off'}
+    usable_partial = (
+        use_partial
+        and output_state.exists()
+        and bool(result.get('mergedCookieNames') or result.get('cfCookieNames'))
+        and not bool(result.get('challengeStillVisible'))
+    )
+    if (result.get('success') or usable_partial) and output_state.exists():
+        paths['storage_state'] = output_state
+        paths['cf_ares_effective_state'] = output_state
+        if usable_partial and not result.get('success'):
+            paths['cf_ares_partial_state'] = output_state
+        return result
+    return result
+
+
 async def run_recent_login(args, paths):
     log('步骤3/6：密码 recent-auth 登录。')
     sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool'))
@@ -775,6 +1040,7 @@ async def run_recent_login(args, paths):
 
     login_mod._poll_imap_code_sync = poller
     os.environ.pop('PPLUS_HTTP_LOGIN_PASSWORDLESS_ONLY', None)
+    os.environ['AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK'] = '0'
     os.environ['AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE'] = os.environ.get('AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE') or 'chrome136'
     pxy = proxy_url(args)
     res = await run_chatgpt_http_login(
@@ -806,15 +1072,31 @@ async def run_recent_login(args, paths):
     }, ensure_ascii=False))
     if not res.success:
         raise RuntimeError('RECENT_LOGIN_FAILED ' + redact(res.message))
+    details = res.details if isinstance(getattr(res, 'details', None), dict) else {}
+    password_step = get_password_login_step_status(paths['recent_trace'])
+    password_verified = bool(details.get('passwordVerified')) or bool(password_step.get('success'))
+    log('密码登录密码步骤核验: ' + json.dumps({
+        'passwordVerified': password_verified,
+        'passwordStepSeen': bool(details.get('passwordStepSeen')) or bool(password_step.get('seen')),
+        'passwordlessEmailOtpSeen': bool(details.get('passwordlessEmailOtpSeen')),
+        'detail': password_step.get('detail') or '',
+    }, ensure_ascii=False))
+    if not password_verified:
+        raise RuntimeError('RECENT_LOGIN_PASSWORD_NOT_VERIFIED ' + str(password_step.get('detail') or 'password_verify_not_observed'))
     return load_json(paths['recent_state'])
 
 
 def is_add_password_proxy_timeout_error(text):
     value = str(text or '').lower()
-    return 'add_password_proxy_timeout' in value or (
+    return 'add_password_proxy_timeout' in value or 'add_password_timeout' in value or (
         'operation timed out' in value
         and ('add_password' in value or '添加密码' in value or 'reset-password/new-password' in value)
     )
+
+
+def is_existing_password_without_current_error(text):
+    value = str(text or '').lower()
+    return 'existing_password_current_password_missing' in value
 
 
 async def verify_password_after_add_password_timeout(args, paths, last_error):
@@ -852,6 +1134,55 @@ async def verify_password_after_add_password_timeout(args, paths, last_error):
         log('添加密码超时后密码登录未拿到 accessToken，不能判定密码已设置。')
     except Exception as error:
         log('添加密码超时后密码登录验证失败: ' + redact(error))
+        try:
+            password_step = get_password_login_step_status(paths['recent_trace'])
+            if password_step.get('success'):
+                fallback_state = paths.get('password_set_state') or paths.get('storage_state')
+                log('添加密码超时后 recent-login 虽未完成登录态，但已观察到目标密码校验 200；判定密码已设置，沿用当前登录态继续 MFA。')
+                return {
+                    'success': True,
+                    'alreadySet': False,
+                    'storageStatePath': str(fallback_state),
+                    'verifiedByPasswordLoginAfterTimeout': True,
+                    'passwordVerifyObservedWithoutToken': True,
+                    'originalError': str(last_error or '')[:500],
+                }
+        except Exception as parse_error:
+            log('解析 recent-login 密码校验 trace 失败: ' + redact(parse_error))
+    return None
+
+
+async def verify_existing_target_password(args, paths, last_error):
+    """Security 已显示 Password ****** 但没有 currentPassword 时，用目标密码登录核验。
+
+    新版注册/添加密码链路有时在 UI 结果落地前页面就显示已有密码；此时不能盲目标记成功，
+    但如果全新密码登录能拿到 accessToken，就可以确认保存的 12 位随机密码就是当前密码。
+    """
+    if not is_existing_password_without_current_error(last_error):
+        return None
+    log('Security 页面显示已有密码但缺少 currentPassword，改用目标密码做一次 fresh recent-auth 验证。')
+    try:
+        state = await run_recent_login(args, paths)
+        token = dig_token(state)
+        if not token:
+            refreshed = await session_token_from_state(paths['recent_state'], proxy_url(args))
+            if refreshed:
+                if not isinstance(state, dict):
+                    state = {}
+                state['_pplus_accessToken'] = refreshed
+                write_json(paths['recent_state'], state)
+                token = refreshed
+        if token:
+            log('目标密码登录验证成功：判定该账号已存在目标密码，继续 MFA。')
+            return {
+                'success': True,
+                'alreadySet': True,
+                'storageStatePath': str(paths['recent_state']),
+                'verifiedByPasswordLoginExistingPassword': True,
+                'originalError': str(last_error or '')[:500],
+            }
+    except Exception as error:
+        log('目标密码登录验证失败，不能判定已有密码属于本轮目标密码: ' + redact(error))
     return None
 
 
@@ -879,6 +1210,8 @@ async def run_security_add_password(args, paths):
             'otpIntervalMs': int(float(args.otp_interval_seconds or 2) * 1000),
             'proxyUrl': proxy_url(args),
         }
+        if str(getattr(args, 'cf_ares_user_agent', '') or '').strip():
+            config['userAgent'] = str(getattr(args, 'cf_ares_user_agent', '') or '').strip()
         write_json(paths['password_set_config'], config)
         proc = await asyncio.create_subprocess_exec(
             node_bin,
@@ -891,6 +1224,12 @@ async def run_security_add_password(args, paths):
             env={
                 **os.environ,
                 'NODE_ENV': os.environ.get('NODE_ENV', 'production'),
+                # Add password 页面容易触发 Cloudflare；容器已提供 Browser View/Xvfb 时优先 headful。
+                # 若无可用 DISPLAY，chatgpt_security_password.js 会自动回退 headless。
+                'HEADFUL': os.environ.get(
+                    'PPLUS_MOTHER_BATCH_ADD_PASSWORD_HEADFUL',
+                    '1' if (os.environ.get('DISPLAY') or os.environ.get('BROWSER_VIEW_DISPLAY')) else '0',
+                ),
             },
         )
         final = None
@@ -922,6 +1261,9 @@ async def run_security_add_password(args, paths):
         recovered = await verify_password_after_add_password_timeout(args, paths, last_error)
         if recovered and recovered.get('success'):
             return recovered
+        recovered_existing = await verify_existing_target_password(args, paths, last_error)
+        if recovered_existing and recovered_existing.get('success'):
+            return recovered_existing
         if is_add_password_proxy_timeout_error(last_error):
             last_error = 'ADD_PASSWORD_UNCONFIRMED_AFTER_TIMEOUT ' + str(last_error or '')[:900]
             break
@@ -946,116 +1288,13 @@ async def run_fresh_mfa_login(args, paths, mfa_secret):
         print('全新登录验证需要邮箱验证码，正在通过取码 URL 自动获取。', flush=True)
         return fetch_email_code(args.code_url, blocked=blocked_codes, timeout=float(otp_timeout_sec or args.otp_timeout_seconds), interval=float(otp_interval_sec or args.otp_interval_seconds), not_before_ts=not_before_ts)
 
-    # 登录工具默认会把所有 OTP 页面都优先用 TOTP 提交。
-    # 这里做混合验证：登录前置邮箱 OTP 用邮箱取码；密码后的 OTP 必须使用 MFA TOTP。
-    original_submit = getattr(login_mod, '__pplus_original_submit_http_otp_if_required', None)
-    if original_submit is None:
-        original_submit = login_mod._submit_http_otp_if_required
-        setattr(login_mod, '__pplus_original_submit_http_otp_if_required', original_submit)
+    # chatgpt_login_http 已按真实浏览器路径区分：登录前置邮箱 OTP 走邮箱取码，
+    # 密码后的 /mfa-challenge 走 /mfa/issue_challenge + /mfa/verify 提交 TOTP。
     mfa_submit_state = {'seen': False, 'success': False}
 
-    async def mixed_submit_http_otp_if_required(**kwargs):
-        preferred_send_path = str(kwargs.get('preferred_send_path') or '').strip()
-        payload = kwargs.get('payload')
-        is_otp = False
-        is_mfa_challenge = False
-        mfa_continue_url = ''
-        mfa_factor_id = ''
-        try:
-            is_otp = bool(login_mod._is_email_otp_verification_step(payload))
-        except Exception:
-            is_otp = False
-        try:
-            if isinstance(payload, dict):
-                page = payload.get('page')
-                if isinstance(page, dict):
-                    is_mfa_challenge = str(page.get('type') or '').strip().lower() == 'mfa_challenge'
-                    page_payload = page.get('payload')
-                    if isinstance(page_payload, dict):
-                        mfa_factor_id = str(page_payload.get('factor_id') or '').strip()
-                        factors = page_payload.get('factors')
-                        if not mfa_factor_id and isinstance(factors, list):
-                            for factor in factors:
-                                if isinstance(factor, dict) and str(factor.get('factor_type') or '').lower() == 'totp':
-                                    mfa_factor_id = str(factor.get('id') or '').strip()
-                                    break
-                mfa_continue_url = str(payload.get('continue_url') or payload.get('redirect_url') or '')
-            is_mfa_challenge = is_mfa_challenge or '/mfa-challenge' in mfa_continue_url.lower()
-        except Exception:
-            is_mfa_challenge = False
-        if is_mfa_challenge and str(kwargs.get('normalized_totp_secret') or '').strip():
-            mfa_submit_state['seen'] = True
-            request_ctx = kwargs.get('request_ctx')
-            trace = kwargs.get('trace')
-            timeout_sec = float(kwargs.get('timeout_sec') or args.timeout_seconds or 420)
-            if not mfa_factor_id:
-                raise RuntimeError('http_auth_otp_failed: MFA challenge 缺少 factor_id')
-            issue = await login_mod._request_auth_api_with_context(
-                request_ctx,
-                stage='http_login_mfa_issue_challenge',
-                path='/mfa/issue_challenge',
-                method='POST',
-                timeout_ms=int(max(15_000, timeout_sec * 1000.0 / 3.0)),
-                trace=trace,
-                referer_url=mfa_continue_url or 'https://auth.openai.com/mfa-challenge',
-                json_body={'id': mfa_factor_id, 'type': 'totp', 'force_fresh_challenge': False},
-            )
-            issue_status = int(issue.get('status') or 0)
-            if not (200 <= issue_status < 300):
-                err_code, err_msg = login_mod._extract_error(issue.get('payload'), str(issue.get('text') or ''))
-                raise RuntimeError(f'http_auth_otp_failed: MFA issue_challenge 失败：{err_msg or err_code or issue_status}')
-            last_error = ''
-            for attempt in range(1, 4):
-                remaining_seconds = login_mod.totp_seconds_remaining()
-                code_value = login_mod.generate_totp_code(str(kwargs.get('normalized_totp_secret') or '').strip())
-                print(f'【ChatGPT HTTP 登录】使用 TOTP 提交 MFA challenge（attempt={attempt}/3, 剩余 {remaining_seconds}s）。', flush=True)
-                verify = await login_mod._request_auth_api_with_context(
-                    request_ctx,
-                    stage=f'http_login_mfa_verify_totp_{attempt}',
-                    path='/mfa/verify',
-                    method='POST',
-                    timeout_ms=int(max(15_000, timeout_sec * 1000.0 / 3.0)),
-                    trace=trace,
-                    referer_url=mfa_continue_url or 'https://auth.openai.com/mfa-challenge',
-                    json_body={'id': mfa_factor_id, 'type': 'totp', 'code': str(code_value)},
-                )
-                verify_status = int(verify.get('status') or 0)
-                verify_payload = verify.get('payload')
-                verify_text = str(verify.get('text') or '')
-                verify_continue_url = str(login_mod._extract_continue_url(verify_payload) or '').strip()
-                if verify_continue_url:
-                    await login_mod._open_continue_url(
-                        request_ctx=request_ctx,
-                        continue_url=verify_continue_url,
-                        trace=trace,
-                        timeout_ms=int(max(15_000, timeout_sec * 1000.0 / 3.0)),
-                        stage_name=f'http_login_mfa_verify_continue_{attempt}',
-                    )
-                if 200 <= verify_status < 300:
-                    mfa_submit_state['success'] = True
-                    return {'handled': True, 'payload': verify_payload, 'continue_url': verify_continue_url}
-                err_code, err_msg = login_mod._extract_error(verify_payload, verify_text)
-                last_error = str(err_code or err_msg or f'HTTP {verify_status}')
-                if verify_status in (400, 401) and any(marker in (last_error + '\n' + verify_text).lower() for marker in ('wrong', 'invalid', 'expired')):
-                    wait_seconds = 1.0 if remaining_seconds > 3 else float(max(1, remaining_seconds + 1))
-                    await asyncio.sleep(wait_seconds)
-                    continue
-                break
-            raise RuntimeError(f'http_auth_otp_failed: MFA TOTP 提交失败：{last_error or "unknown"}')
-        if not preferred_send_path and not is_mfa_challenge:
-            # 登录 hint 阶段：如果遇到 OTP，只能是邮箱验证码，不能把 MFA TOTP 投过去。
-            kwargs['normalized_totp_secret'] = ''
-            return await original_submit(**kwargs)
-        if (is_otp or is_mfa_challenge) and str(kwargs.get('normalized_totp_secret') or '').strip():
-            mfa_submit_state['seen'] = True
-        result = await original_submit(**kwargs)
-        if mfa_submit_state['seen'] and bool(result.get('handled')):
-            mfa_submit_state['success'] = True
-        return result
-
-    login_mod._submit_http_otp_if_required = mixed_submit_http_otp_if_required
     login_mod._poll_imap_code_sync = poller
     os.environ.pop('PPLUS_HTTP_LOGIN_PASSWORDLESS_ONLY', None)
+    os.environ['AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK'] = '0'
     os.environ['AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE'] = os.environ.get('AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE') or 'chrome136'
     pxy = proxy_url(args)
     for key in ('fresh_verify_state', 'fresh_verify_trace'):
@@ -1082,6 +1321,13 @@ async def run_fresh_mfa_login(args, paths, mfa_secret):
         logWarn=lambda m: print(redact(m), flush=True),
         logError=lambda m: print(redact(m), flush=True),
     )
+    details = res.details if isinstance(getattr(res, 'details', None), dict) else {}
+    mfa_submit_state['seen'] = bool(details.get('mfaChallengeSeen'))
+    mfa_submit_state['success'] = bool(details.get('mfaChallengePassed'))
+    if not mfa_submit_state['success']:
+        trace_mfa = get_mfa_login_step_status(paths['fresh_verify_trace'])
+        mfa_submit_state['seen'] = mfa_submit_state['seen'] or bool(trace_mfa.get('seen'))
+        mfa_submit_state['success'] = mfa_submit_state['success'] or bool(trace_mfa.get('success'))
     log('全新密码+MFA登录验证结果: ' + json.dumps({
         'success': res.success,
         'stage': res.stage,
@@ -1094,6 +1340,16 @@ async def run_fresh_mfa_login(args, paths, mfa_secret):
     }, ensure_ascii=False))
     if not res.success:
         raise RuntimeError('FRESH_MFA_LOGIN_FAILED ' + redact(res.message))
+    password_step = get_password_login_step_status(paths['fresh_verify_trace'])
+    password_verified = bool(details.get('passwordVerified')) or bool(password_step.get('success'))
+    log('全新登录密码步骤核验: ' + json.dumps({
+        'passwordVerified': password_verified,
+        'passwordStepSeen': bool(details.get('passwordStepSeen')) or bool(password_step.get('seen')),
+        'passwordlessEmailOtpSeen': bool(details.get('passwordlessEmailOtpSeen')),
+        'detail': password_step.get('detail') or '',
+    }, ensure_ascii=False))
+    if not password_verified:
+        raise RuntimeError('FRESH_MFA_LOGIN_FAILED password_not_verified ' + str(password_step.get('detail') or 'password_verify_not_observed'))
     if not mfa_submit_state['success']:
         raise RuntimeError('FRESH_MFA_LOGIN_FAILED mfa_challenge_not_verified')
     verified_state = load_json(paths['fresh_verify_state'])
@@ -1301,6 +1557,8 @@ async def main():
         'password_set_config': manual_dir / f'password-set-{args.email}-{stamp}.config.json',
         'password_set_result': manual_dir / f'password-set-{args.email}-{stamp}.json',
         'password_set_state': manual_dir / f'password-set-{args.email}-{stamp}.state.json',
+        'cf_ares_warmup_result': manual_dir / f'cf-ares-warmup-{args.email}-{stamp}.json',
+        'cf_ares_warmup_state': manual_dir / f'cf-ares-warmup-{args.email}-{stamp}.state.json',
         'recent_state': manual_dir / f'recent-login-{args.email}.json',
         'recent_trace': manual_dir / f'recent-login-{args.email}-{int(time.time())}.jsonl',
         'fresh_verify_state': manual_dir / f'fresh-mfa-login-{args.email}-{stamp}.json',
@@ -1320,6 +1578,8 @@ async def main():
         'sessionArtifactPath': str(paths['session_artifact']),
         'passwordSetResultPath': str(paths['password_set_result']),
         'passwordSetStatePath': str(paths['password_set_state']),
+        'cfAresWarmupResultPath': str(paths['cf_ares_warmup_result']),
+        'cfAresWarmupStatePath': str(paths['cf_ares_warmup_state']),
         'recentLoginStatePath': str(paths['recent_state']),
         'recentLoginTracePath': str(paths['recent_trace']),
         'freshMfaLoginStatePath': str(paths['fresh_verify_state']),
@@ -1353,6 +1613,18 @@ async def main():
         else:
             args.current_password = ''
             log('注册阶段未完成真实密码步骤：' + str(password_status.get('detail') or '') + '，先进入 Security 设置 12 位随机密码。')
+            cf_warmup = await run_cf_ares_warmup(args, paths, input_state_path=paths['storage_state'])
+            if isinstance(cf_warmup, dict):
+                result['cfAresWarmup'] = {
+                    'success': bool(cf_warmup.get('success')),
+                    'exitIp': cf_warmup.get('exitIp') or '',
+                    'cfCookieNames': cf_warmup.get('cfCookieNames') or [],
+                    'mergedCookieNames': cf_warmup.get('mergedCookieNames') or [],
+                    'challengeStillVisible': bool(cf_warmup.get('challengeStillVisible')),
+                    'error': redact(cf_warmup.get('error') or ''),
+                }
+                if cf_warmup.get('success') and paths.get('cf_ares_effective_state'):
+                    result['storageStatePath'] = str(paths['storage_state'])
             password_set = await run_security_add_password(args, paths)
             result['passwordAddedViaSecurity'] = True
             result['passwordSetBeforeMfa'] = True

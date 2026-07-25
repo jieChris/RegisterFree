@@ -132,10 +132,20 @@ function isMfaTotpChallenge(page, text = '') {
     return looksLikeMfaPrompt(text);
 }
 
-function fetchText(url, timeoutMs = 25000) {
+function fetchText(url, timeoutMs = 25000, redirectCount = 0) {
+    const target = String(url || '').trim();
+    if (!target) return Promise.reject(new Error('empty url'));
+    if (redirectCount > 8) return Promise.reject(new Error('too many redirects'));
     return new Promise((resolve, reject) => {
-        const lib = String(url).startsWith('https:') ? https : http;
-        const req = lib.request(url, {
+        let parsed;
+        try {
+            parsed = new URL(target);
+        } catch (error) {
+            reject(new Error(`invalid url: ${target}`));
+            return;
+        }
+        const lib = parsed.protocol === 'https:' ? https : http;
+        const req = lib.request(parsed, {
             method: 'GET',
             headers: {
                 accept: 'application/json,text/plain,*/*',
@@ -143,13 +153,28 @@ function fetchText(url, timeoutMs = 25000) {
             },
             timeout: timeoutMs,
         }, (res) => {
+            const statusCode = Number(res.statusCode || 0);
+            const location = String(res.headers.location || '').trim();
+            if ([301, 302, 303, 307, 308].includes(statusCode) && location) {
+                // hidemail / 部分邮箱网关会把 http 地址 301 到 https；不跟随会把 nginx HTML 当“暂无验证码”。
+                res.resume();
+                let nextUrl = '';
+                try {
+                    nextUrl = new URL(location, parsed).toString();
+                } catch (_) {
+                    reject(new Error(`bad redirect location: ${location}`));
+                    return;
+                }
+                fetchText(nextUrl, timeoutMs, redirectCount + 1).then(resolve, reject);
+                return;
+            }
             const chunks = [];
             res.on('data', (chunk) => chunks.push(chunk));
             res.on('end', () => {
                 const body = Buffer.concat(chunks).toString('utf8');
-                if (res.statusCode && res.statusCode >= 400) {
-                    const err = new Error(`HTTP ${res.statusCode}: ${body.slice(0, 180)}`);
-                    err.statusCode = res.statusCode;
+                if (statusCode >= 400) {
+                    const err = new Error(`HTTP ${statusCode}: ${body.slice(0, 180)}`);
+                    err.statusCode = statusCode;
                     err.body = body;
                     reject(err);
                     return;
@@ -162,6 +187,188 @@ function fetchText(url, timeoutMs = 25000) {
         });
         req.on('error', reject);
         req.end();
+    });
+}
+
+function fetchBufferDirect(url, options = {}, redirectCount = 0) {
+    const target = String(url || '').trim();
+    if (!target) return Promise.reject(new Error('empty url'));
+    if (redirectCount > 8) return Promise.reject(new Error('too many redirects'));
+    return new Promise((resolve, reject) => {
+        let parsed;
+        try {
+            parsed = new URL(target);
+        } catch (error) {
+            reject(new Error(`invalid url: ${target}`));
+            return;
+        }
+        const lib = parsed.protocol === 'https:' ? https : http;
+        const req = lib.request(parsed, {
+            method: 'GET',
+            headers: {
+                accept: String(options.accept || '*/*'),
+                'accept-encoding': 'identity',
+                'user-agent': String(options.userAgent || 'Mozilla/5.0'),
+                referer: String(options.referer || `${parsed.protocol}//${parsed.host}/`),
+            },
+            timeout: Number(options.timeoutMs || 60000),
+        }, (res) => {
+            const statusCode = Number(res.statusCode || 0);
+            const location = String(res.headers.location || '').trim();
+            if ([301, 302, 303, 307, 308].includes(statusCode) && location) {
+                res.resume();
+                let nextUrl = '';
+                try {
+                    nextUrl = new URL(location, parsed).toString();
+                } catch (_) {
+                    reject(new Error(`bad redirect location: ${location}`));
+                    return;
+                }
+                fetchBufferDirect(nextUrl, options, redirectCount + 1).then(resolve, reject);
+                return;
+            }
+            const chunks = [];
+            res.on('data', (chunk) => chunks.push(chunk));
+            res.on('end', () => {
+                resolve({
+                    status: statusCode || 200,
+                    headers: res.headers || {},
+                    body: Buffer.concat(chunks),
+                    url: target,
+                });
+            });
+        });
+        req.on('timeout', () => req.destroy(new Error('asset fetch timeout')));
+        req.on('error', reject);
+        req.end();
+    });
+}
+
+function shouldDirectFetchStaticAsset(request) {
+    let parsed;
+    try {
+        parsed = new URL(request.url());
+    } catch (_) {
+        return false;
+    }
+    const host = String(parsed.hostname || '').toLowerCase();
+    const pathname = String(parsed.pathname || '');
+    const type = String(request.resourceType?.() || '').toLowerCase();
+    if (host === 'chatgpt.com' && pathname.startsWith('/cdn/assets/')) {
+        return ['script', 'stylesheet', 'font', 'image'].includes(type) || /\.(?:js|css|woff2?|png|svg|ico)(?:$|\?)/i.test(pathname);
+    }
+    if (host === 'auth.openai.com' && !pathname.startsWith('/api/')) {
+        return ['script', 'stylesheet', 'font', 'image'].includes(type) || /\.(?:js|css|woff2?|png|svg|ico)(?:$|\?)/i.test(pathname);
+    }
+    if (host === 'auth-cdn.oaistatic.com' || host === 'cdn.oaistatic.com') {
+        return ['script', 'stylesheet', 'font', 'image'].includes(type) || /\.(?:js|css|woff2?|png|svg|ico)(?:$|\?)/i.test(pathname);
+    }
+    return false;
+}
+
+async function installDirectStaticAssetRoutes(context, cfg = {}) {
+    if (/^(0|false|no|off)$/i.test(String(process.env.PPLUS_DIRECT_STATIC_ASSETS || '1').trim())) {
+        return;
+    }
+    await context.route('**/*', async (route) => {
+        const request = route.request();
+        if (!shouldDirectFetchStaticAsset(request)) {
+            await route.continue();
+            return;
+        }
+        const url = request.url();
+        let referer = 'https://chatgpt.com/';
+        try {
+            const host = new URL(url).hostname;
+            referer = host === 'auth.openai.com' || /oaistatic\.com$/i.test(host) ? 'https://auth.openai.com/' : 'https://chatgpt.com/';
+        } catch (_) { /* keep default */ }
+        try {
+            const asset = await fetchBufferDirect(url, { referer, timeoutMs: 60000, userAgent: cfg.userAgent || 'Mozilla/5.0' });
+            if (Number(asset.status || 0) >= 400) {
+                throw new Error(`asset HTTP ${asset.status}`);
+            }
+            const headers = {
+                'access-control-allow-origin': '*',
+                'cache-control': String(asset.headers['cache-control'] || 'public, max-age=31536000'),
+            };
+            if (asset.headers['content-type']) headers['content-type'] = String(asset.headers['content-type']);
+            await route.fulfill({ status: asset.status, headers, body: asset.body });
+        } catch (error) {
+            log(`静态资源直连失败，回退代理加载：${url} ${error.message || error}`, cfg);
+            await route.continue();
+        }
+    });
+    log('已启用 ChatGPT/Auth 静态资源直连加载；主站/API 仍使用当前账号代理。', cfg);
+}
+
+function authNetworkLogUrl(raw = '') {
+    try {
+        const parsed = new URL(String(raw || ''));
+        return `${parsed.origin}${parsed.pathname}`;
+    } catch (_) {
+        return String(raw || '').split('?')[0];
+    }
+}
+
+function shouldLogAuthNetwork(raw = '', method = '') {
+    let parsed;
+    try {
+        parsed = new URL(String(raw || ''));
+    } catch (_) {
+        return false;
+    }
+    const host = String(parsed.hostname || '').toLowerCase();
+    const pathname = String(parsed.pathname || '');
+    if (host !== 'auth.openai.com') return false;
+    if (/\/api\/accounts\//i.test(pathname)) return true;
+    if (/\/reset-password\//i.test(pathname)) return true;
+    if (/\/email-verification\b/i.test(pathname)) return true;
+    if (/\/mfa-challenge\b/i.test(pathname)) return true;
+    return String(method || '').toUpperCase() !== 'GET' && /\/(password|mfa|email-otp|authorize)\b/i.test(pathname);
+}
+
+function installPageNetworkDebug(page, cfg = {}) {
+    if (/^(0|false|no|off)$/i.test(String(process.env.PPLUS_AUTH_NETWORK_DEBUG || '1').trim())) return;
+    page.on('request', (request) => {
+        try {
+            const method = String(request.method?.() || 'GET').toUpperCase();
+            const url = request.url();
+            if (!shouldLogAuthNetwork(url, method)) return;
+            if (String(new URL(url).pathname || '').toLowerCase().includes('/api/accounts/password/add') && method === 'POST') {
+                cfg.passwordAddRequestSeen = true;
+                cfg.passwordAddRequestCount = Number(cfg.passwordAddRequestCount || 0) + 1;
+                cfg.passwordAddRequestAt = Date.now();
+                cfg.passwordAddLastError = '';
+            }
+            if (method === 'GET' && !/reset-password|email-verification|mfa-challenge/i.test(url)) return;
+            log(`[Auth网络] --> ${method} ${authNetworkLogUrl(url)}`, cfg);
+        } catch (_) { /* ignore debug */ }
+    });
+    page.on('response', (response) => {
+        try {
+            const request = response.request();
+            const method = String(request.method?.() || 'GET').toUpperCase();
+            const url = response.url();
+            if (!shouldLogAuthNetwork(url, method)) return;
+            if (String(new URL(url).pathname || '').toLowerCase().includes('/api/accounts/password/add') && method === 'POST') {
+                cfg.passwordAddLastStatus = Number(response.status() || 0);
+                cfg.passwordAddLastAt = Date.now();
+            }
+            log(`[Auth网络] <-- ${response.status()} ${method} ${authNetworkLogUrl(url)}`, cfg);
+        } catch (_) { /* ignore debug */ }
+    });
+    page.on('requestfailed', (request) => {
+        try {
+            const method = String(request.method?.() || 'GET').toUpperCase();
+            const url = request.url();
+            if (!shouldLogAuthNetwork(url, method)) return;
+            const failure = request.failure?.();
+            if (String(new URL(url).pathname || '').toLowerCase().includes('/api/accounts/password/add') && method === 'POST') {
+                cfg.passwordAddLastError = failure?.errorText || 'requestfailed';
+                cfg.passwordAddLastAt = Date.now();
+            }
+            log(`[Auth网络] xx ${method} ${authNetworkLogUrl(url)} ${failure?.errorText || 'requestfailed'}`, cfg);
+        } catch (_) { /* ignore debug */ }
     });
 }
 
@@ -263,13 +470,71 @@ function collectSixCodes(value, out = []) {
 }
 
 function extractCodes(raw) {
+    const text = String(raw || '');
+    const htmlCodes = extractCodesFromHtml(text);
+    if (htmlCodes.length) return htmlCodes;
     const codes = [];
     try {
-        collectSixCodes(JSON.parse(raw), codes);
+        collectSixCodes(JSON.parse(text), codes);
     } catch (_) {
-        collectSixCodes(raw, codes);
+        collectSixCodes(stripNoiseForCodeSearch(text), codes);
     }
     return Array.from(new Set(codes));
+}
+
+function stripNoiseForCodeSearch(raw = '') {
+    return String(raw || '')
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, ' ')
+        .replace(/<!--[\s\S]*?-->/g, ' ');
+}
+
+function decodeHtmlEntities(raw = '') {
+    return String(raw || '')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+        .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)));
+}
+
+function collectCodeRegex(text = '', out = []) {
+    const value = String(text || '');
+    for (const pattern of [
+        /验证码候选[^0-9]{0,80}(\d{6})/gi,
+        /(?:temporary|verification|login|security)\s+(?:code|otp)[^0-9]{0,120}(\d{6})/gi,
+        /enter\s+(?:this\s+)?(?:temporary\s+)?(?:verification\s+)?code[^0-9]{0,120}(\d{6})/gi,
+        /(?<![#A-Za-z0-9])(\d{6})(?![A-Za-z0-9])/g,
+    ]) {
+        let match;
+        while ((match = pattern.exec(value))) {
+            if (match[1]) out.push(match[1]);
+        }
+    }
+    return out;
+}
+
+function extractCodesFromHtml(raw = '') {
+    const text = String(raw || '');
+    if (!/<(?:html|body|pre|code|style|script)\b/i.test(text)) return [];
+    const out = [];
+    const withoutNoise = stripNoiseForCodeSearch(text);
+    for (const match of withoutNoise.matchAll(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi)) {
+        collectCodeRegex(decodeHtmlEntities(match[1].replace(/<[^>]+>/g, ' ')), out);
+    }
+    for (const match of withoutNoise.matchAll(/验证码候选[\s\S]{0,240}?<code\b[^>]*>([\s\S]*?)<\/code>/gi)) {
+        collectCodeRegex(decodeHtmlEntities(match[1].replace(/<[^>]+>/g, ' ')), out);
+    }
+    if (!out.length) {
+        const bodyMatch = withoutNoise.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+        const body = bodyMatch ? bodyMatch[1] : withoutNoise;
+        collectCodeRegex(decodeHtmlEntities(body.replace(/<[^>]+>/g, ' ')), out);
+    }
+    return Array.from(new Set(out));
 }
 
 async function fetchLatestCodes(codeUrl, cfg) {
@@ -385,6 +650,34 @@ async function visibleText(page) {
     } catch (_) {
         return '';
     }
+}
+
+async function blockedPageReason(page, text = '') {
+    let title = '';
+    let url = '';
+    let html = '';
+    try { title = await page.title(); } catch (_) { }
+    try { url = page.url(); } catch (_) { }
+    try { html = await page.locator('body').evaluate((el) => String(el && (el.innerText || el.textContent || el.outerHTML) || '').slice(0, 2000), { timeout: 1200 }); } catch (_) { }
+    const merged = `${url}
+${title}
+${text || ''}
+${html}`;
+    if (/__cf_chl|cf_chl|challenge-error-text|enable javascript and cookies to continue|verification successful\.\s*waiting for chatgpt\.com to respond|just a moment|cloudflare/i.test(merged)) {
+        const compact = merged.replace(/\s+/g, ' ').trim().slice(0, 320);
+        return compact || 'cloudflare_or_security_challenge';
+    }
+    return '';
+}
+
+async function throwIfBlockedPage(page, cfg, stage = 'page') {
+    const text = await visibleText(page).catch(() => '');
+    const reason = await blockedPageReason(page, text);
+    if (reason) {
+        log(`添加密码阶段命中 Cloudflare/安全验证页面（${stage}）：${reason}`, cfg);
+        throw new Error(`ADD_PASSWORD_CHALLENGE_BLOCKED ${stage} ${reason}`);
+    }
+    return text;
 }
 
 async function hardTimeout(promise, timeoutMs, label = 'timeout') {
@@ -673,13 +966,17 @@ async function waitForSecurityReady(page, cfg) {
     for (let i = 0; i < 24; i += 1) {
         const url = page.url();
         const text = await visibleText(page);
+        const blockedReason = await blockedPageReason(page, text);
+        if (blockedReason) {
+            throw new Error(`ADD_PASSWORD_CHALLENGE_BLOCKED wait_security ${blockedReason}`);
+        }
         if (/log in|sign up|welcome back|登录|注册/i.test(text) && /auth\.openai\.com|\/auth\/login|\/log-in/.test(url)) {
             throw new Error('NOT_LOGGED_IN_ON_SECURITY_PAGE');
         }
         if (/your session has expired|please log in again|session expired|登录状态.*失效|请重新登录/i.test(text)) {
             throw new Error('NOT_LOGGED_IN_ON_SECURITY_PAGE session_expired');
         }
-        if (/security|multi-factor|password|passkey|two-factor|安全|密码/i.test(text)) return true;
+        if (await isSecuritySettingsActive(page)) return true;
         await sleep(1000);
     }
     log('Security 页面可见文本未命中，继续尝试查找 Add password', cfg);
@@ -861,10 +1158,214 @@ async function clickTopLeftChatGptMenu(page, cfg) {
 function looksLikeSecuritySettings(text = '') {
     const value = String(text || '');
     if (!/security|安全/i.test(value)) return false;
-    return /password|passkey|multi[-\s]?factor|two[-\s]?factor|authenticator|sms|add password|change password|remove password|密码|通行密钥|身份验证器|两步|二步|双重|多重/i.test(value);
+    if (/Settings\s+General\s+Notifications[\s\S]*General\s+Secure your account/i.test(value)
+        && !/add password|change password|remove password|password\s+(add|set)|passkey|security keys|密码|通行密钥/i.test(value)) {
+        return false;
+    }
+    return /add password|change password|remove password|password\s+(add|set)|passkey|security keys|密码|通行密钥/i.test(value);
+}
+
+async function isSecuritySettingsActive(page) {
+    return page.evaluate(() => {
+        const norm = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+        const visible = (el) => {
+            if (!el) return false;
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style && style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+        };
+        const rightPieces = [];
+        for (const el of Array.from(document.querySelectorAll('h1,h2,h3,[role="heading"],main,section,div'))) {
+            if (!visible(el)) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.x < 520 || rect.y < 100) continue;
+            const text = norm(el.innerText || el.textContent || '');
+            if (text) rightPieces.push(text);
+        }
+        const rightText = norm(rightPieces.join(' '));
+        if (!rightText) return false;
+        if (/^General\b/i.test(rightText) && !/add password|change password|remove password|password|passkey|security keys/i.test(rightText)) {
+            return false;
+        }
+        const hasPasswordArea = /add password|change password|remove password|password\s+(add|set)|\bPassword\b|passkey|security keys|密码|通行密钥/i.test(rightText);
+        const hasSecurityArea = /multi[-\s]?factor|two[-\s]?factor|authenticator|security keys|passkey|login|mfa|身份验证器|两步|二步|双重|多重|登录/i.test(rightText);
+        return hasPasswordArea && hasSecurityArea;
+    }).catch(() => false);
+}
+
+async function accountMenuLooksOpen(page) {
+    const text = await visibleText(page).catch(() => '');
+    return /settings|customize chatgpt|data controls|personalization|connected apps|log out|sign out|help\s*&\s*faq|设置|退出/i.test(text);
+}
+
+function summarizeClickCandidate(item = {}) {
+    const text = String(item.text || item.aria || item.testid || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const x = Math.round(Number(item.x || 0));
+    const y = Math.round(Number(item.y || 0));
+    const w = Math.round(Number(item.w || 0));
+    const h = Math.round(Number(item.h || 0));
+    const score = Math.round(Number(item.score || 0));
+    return `score=${score} x=${x} y=${y} w=${w} h=${h} text=${text || '[empty]'}`;
+}
+
+async function collectAccountMenuCandidates(page) {
+    return page.evaluate(() => {
+        const norm = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+        const visible = (el) => {
+            if (!el) return false;
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style && style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+        };
+        const clickableRoot = (el) => {
+            let node = el;
+            for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+                if (!visible(node)) continue;
+                const testid = String(node.getAttribute?.('data-testid') || '');
+                const aria = String(node.getAttribute?.('aria-label') || '');
+                const role = String(node.getAttribute?.('role') || '').toLowerCase();
+                const hasPopup = String(node.getAttribute?.('aria-haspopup') || '').trim();
+                if (node.tagName === 'BUTTON' || node.tagName === 'A' || role === 'button' || role === 'menuitem' || hasPopup
+                    || /account|profile|user|menu|sidebar.*footer|workspace|settings/i.test(`${testid} ${aria}`)
+                    || node.hasAttribute?.('tabindex')) {
+                    return node;
+                }
+            }
+            return el;
+        };
+        const vh = window.innerHeight || 900;
+        const rows = [];
+        const seen = new Set();
+        for (const el of Array.from(document.querySelectorAll('button,[role="button"],[role="menuitem"],a,[tabindex],[aria-haspopup],[data-testid],div,span'))) {
+            if (!visible(el)) continue;
+            const rect = el.getBoundingClientRect();
+            const text = norm(el.innerText || el.textContent || '');
+            const aria = norm(el.getAttribute?.('aria-label') || '');
+            const title = norm(el.getAttribute?.('title') || '');
+            const testid = norm(el.getAttribute?.('data-testid') || '');
+            const allText = norm([text, aria, title, testid].filter(Boolean).join(' '));
+            if (!allText) continue;
+            // 账号入口几乎总在左下角；同时保留明确带 account/profile/user 的候选。
+            const inBottomLeft = rect.x >= -5 && rect.x < 330 && rect.y > vh - 190 && rect.y < vh - 18;
+            const explicitAccount = /account|profile|user|workspace|free|plus|team|pro|enterprise|@[a-z0-9._+-]+@?[a-z0-9.-]*|^[A-Z]{1,3}$/i.test(allText);
+            if (!inBottomLeft && !explicitAccount) continue;
+            if (/upgrade|new chat|chat history|images|library|plugins|projects|codex|more|skip to content|create an image|write or edit|look something up/i.test(allText)
+                && !/account|profile|user|free|plus|team|pro|enterprise|workspace/i.test(allText)) {
+                continue;
+            }
+            let score = 0;
+            if (inBottomLeft) score += 8;
+            if (/account|profile|user|workspace/i.test(allText)) score += 14;
+            if (/free|plus|team|pro|enterprise/i.test(allText)) score += 12;
+            if (/@[a-z0-9._+-]+/i.test(allText)) score += 8;
+            if (/^[A-Z]{1,3}$/.test(allText)) score += 3;
+            if (rect.x < 80) score += 3;
+            if (rect.width >= 60) score += 2;
+            if (rect.height >= 24 && rect.height <= 96) score += 3;
+            if (rect.y > vh - 135 && rect.y < vh - 45) score += 6;
+            if (/upgrade/i.test(allText)) score -= 20;
+            if (/chatgpt|chat history|new chat|images|library|plugins|projects|codex|more/i.test(allText)) score -= 10;
+            if (score <= 0) continue;
+            const root = clickableRoot(el);
+            const rr = root.getBoundingClientRect();
+            const key = `${Math.round(rr.x)}:${Math.round(rr.y)}:${Math.round(rr.width)}:${Math.round(rr.height)}:${allText.slice(0, 40)}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            rows.push({
+                score,
+                x: rr.x,
+                y: rr.y,
+                w: rr.width,
+                h: rr.height,
+                cx: rr.x + Math.min(Math.max(24, rr.width / 2), Math.max(24, rr.width - 12)),
+                cy: rr.y + Math.min(Math.max(16, rr.height / 2), Math.max(16, rr.height - 10)),
+                text: allText.slice(0, 180),
+                aria,
+                title,
+                testid,
+                tag: root.tagName,
+                role: root.getAttribute?.('role') || '',
+                expanded: root.getAttribute?.('aria-expanded') || '',
+                cls: String(root.className || '').slice(0, 120),
+            });
+        }
+        rows.sort((a, b) => (b.score - a.score) || (b.y - a.y) || (a.x - b.x));
+        return rows.slice(0, 12);
+    }).catch(() => []);
 }
 
 async function clickBottomLeftAccountMenu(page, cfg) {
+    await page.keyboard.press('Escape').catch(() => { });
+    await page.waitForTimeout(250);
+
+    const selectorClicked = await clickAccountMenuKnownSelector(page, cfg);
+    if (selectorClicked) return true;
+
+    const viewport = page.viewportSize() || { width: 1366, height: 900 };
+    const vh = Number(viewport.height || 900);
+    const candidates = await collectAccountMenuCandidates(page);
+    const points = [];
+    for (const item of candidates.slice(0, 6)) {
+        const x = Math.max(8, Math.min(Number(item.cx || 0), Number(viewport.width || 1366) - 8));
+        const y = Math.max(8, Math.min(Number(item.cy || 0), vh - 8));
+        points.push({ x, y, source: `candidate:${summarizeClickCandidate(item)}` });
+        // 有些新版侧栏点击头像/左侧图标比点击文字更稳定。
+        if (Number(item.x || 0) < 120 && Number(item.w || 0) > 80) {
+            points.push({ x: Math.max(12, Number(item.x || 0) + 24), y, source: `candidate-avatar:${summarizeClickCandidate(item)}` });
+            points.push({ x: Math.max(12, Number(item.x || 0) + Math.min(92, Number(item.w || 92) - 16)), y, source: `candidate-name:${summarizeClickCandidate(item)}` });
+        }
+    }
+    // 坐标兜底：覆盖左下账号行常见的头像、用户名、套餐文本位置；避开更靠下/靠右的 Upgrade。
+    for (const [x, y, label] of [
+        [42, vh - 112, 'static-avatar-high'],
+        [92, vh - 112, 'static-name-high'],
+        [156, vh - 112, 'static-plan-high'],
+        [42, vh - 92, 'static-avatar'],
+        [92, vh - 92, 'static-name'],
+        [156, vh - 92, 'static-plan'],
+        [42, vh - 72, 'static-avatar-low'],
+        [92, vh - 72, 'static-name-low'],
+        [156, vh - 72, 'static-plan-low'],
+        [42, vh - 52, 'static-bottom-avatar'],
+        [92, vh - 52, 'static-bottom-name'],
+        [156, vh - 52, 'static-bottom-plan'],
+    ]) {
+        points.push({ x, y: Math.max(12, y), source: label });
+    }
+    const deduped = [];
+    for (const point of points) {
+        if (deduped.some((item) => Math.abs(item.x - point.x) < 4 && Math.abs(item.y - point.y) < 4)) continue;
+        deduped.push(point);
+    }
+
+    if (candidates.length) {
+        log(`账号菜单候选: ${candidates.slice(0, 4).map(summarizeClickCandidate).join(' | ')}`, cfg);
+    } else {
+        log('未从 DOM 中识别到账户菜单候选，改用左下角坐标兜底。', cfg);
+    }
+
+    for (const point of deduped.slice(0, 18)) {
+        await page.mouse.click(point.x, point.y).catch(() => { });
+        await page.waitForTimeout(850).catch(() => { });
+        if (await accountMenuLooksOpen(page)) {
+            log(`已打开左下角账号菜单（${point.source} @ ${Math.round(point.x)},${Math.round(point.y)}），准备打开 Settings。`, cfg);
+            return true;
+        }
+        // 如果点到了可聚焦但没有弹出，尝试键盘确认一次。
+        await page.keyboard.press('Enter').catch(() => { });
+        await page.waitForTimeout(500).catch(() => { });
+        if (await accountMenuLooksOpen(page)) {
+            log(`已通过 Enter 打开左下角账号菜单（${point.source} @ ${Math.round(point.x)},${Math.round(point.y)}），准备打开 Settings。`, cfg);
+            return true;
+        }
+        await page.keyboard.press('Escape').catch(() => { });
+        await page.waitForTimeout(120).catch(() => { });
+    }
+    log('已尝试点击左下角账号菜单，但未检测到 Settings/Log out 菜单项。', cfg);
+    return false;
+}
+
+async function clickAccountMenuKnownSelector(page, cfg) {
     const clicked = await page.evaluate(() => {
         const norm = (value) => String(value || '').replace(/\s+/g, ' ').trim();
         const visible = (el) => {
@@ -873,58 +1374,99 @@ async function clickBottomLeftAccountMenu(page, cfg) {
             const rect = el.getBoundingClientRect();
             return style && style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
         };
-        const vh = window.innerHeight || 900;
+        const clickableRoot = (el) => {
+            let node = el;
+            for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+                if (!visible(node)) continue;
+                const role = String(node.getAttribute?.('role') || '').toLowerCase();
+                const aria = norm(node.getAttribute?.('aria-label') || '');
+                const testid = norm(node.getAttribute?.('data-testid') || '');
+                if (node.tagName === 'BUTTON' || node.tagName === 'A' || role === 'button'
+                    || /accounts-profile-button|profile menu|account menu|open profile/i.test(`${testid} ${aria}`)
+                    || node.hasAttribute?.('aria-haspopup')) {
+                    return node;
+                }
+            }
+            return el;
+        };
         const candidates = [];
-        for (const el of Array.from(document.querySelectorAll('button,[role="button"],a,[tabindex]'))) {
+        for (const el of Array.from(document.querySelectorAll('button,[role="button"],[aria-label],[data-testid],[aria-haspopup],[tabindex],div'))) {
             if (!visible(el)) continue;
             const rect = el.getBoundingClientRect();
-            if (rect.x > 240 || rect.y < vh - 120) continue;
-            const text = norm(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
-            // 左下角账号入口通常包含用户名/头像；跳过 Upgrade 这种明确不是账号菜单的按钮。
-            if (/upgrade/i.test(text)) continue;
+            const text = norm(el.innerText || el.textContent || '');
+            const aria = norm(el.getAttribute?.('aria-label') || '');
+            const testid = norm(el.getAttribute?.('data-testid') || '');
+            const all = norm(`${text} ${aria} ${testid}`);
+            const inBottomLeft = rect.x >= -5 && rect.x < 330 && rect.y > (window.innerHeight || 900) - 190;
+            if (!/accounts-profile-button|open profile menu|profile menu|account menu/i.test(all)
+                && !(inBottomLeft && /free|plus|team|pro|enterprise|account|profile|user/i.test(all))) {
+                continue;
+            }
+            const root = clickableRoot(el);
+            const rr = root.getBoundingClientRect();
             let score = 0;
-            if (/free|plus|team|pro|enterprise|account|profile|settings|@[a-z0-9.-]+/i.test(text)) score += 5;
-            if (rect.x < 120) score += 2;
-            if (rect.width > 60) score += 1;
-            candidates.push({ el, score, x: rect.x, y: rect.y, w: rect.width, h: rect.height, text });
+            if (/accounts-profile-button/i.test(all)) score += 30;
+            if (/open profile menu|profile menu|account menu/i.test(all)) score += 25;
+            if (inBottomLeft || (rr.x >= -5 && rr.x < 330 && rr.y > (window.innerHeight || 900) - 190)) score += 12;
+            if (root.tagName === 'BUTTON') score += 8;
+            if (String(root.getAttribute?.('aria-haspopup') || '').trim()) score += 6;
+            candidates.push({ root, score, x: rr.x, y: rr.y, text: all.slice(0, 160) });
         }
-        candidates.sort((a, b) => (b.score - a.score) || (b.y - a.y) || (b.w * b.h - a.w * a.h));
-        let target = candidates[0]?.el || null;
-        if (!target) {
-            // 新 UI 偶发不把账号块暴露为 button；直接点左下角账号文字/头像位置。
-            const point = document.elementFromPoint(78, Math.max(20, vh - 34));
-            target = point?.closest?.('button,[role="button"],a,[tabindex]') || point;
-        }
+        candidates.sort((a, b) => (b.score - a.score) || (b.y - a.y) || (a.x - b.x));
+        const target = candidates[0];
         if (!target) return false;
-        target.click();
+        try { target.root.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) { }
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            try {
+                const EventCtor = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+                target.root.dispatchEvent(new EventCtor(type, { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' }));
+            } catch (_) { }
+        }
+        try { target.root.click(); } catch (_) { }
         return true;
     }).catch(() => false);
-    if (clicked) {
-        log('已点击左下角账号菜单，准备打开 Settings。', cfg);
-        await page.waitForTimeout(1200);
+    if (!clicked) return false;
+    await page.waitForTimeout(1200);
+    if (await accountMenuLooksOpen(page)) {
+        log('已通过账号菜单明确 selector 打开左下角账号菜单，准备打开 Settings。', cfg);
+        return true;
     }
-    return clicked;
+    await page.keyboard.press('Enter').catch(() => { });
+    await page.waitForTimeout(700);
+    if (await accountMenuLooksOpen(page)) {
+        log('已通过账号菜单明确 selector + Enter 打开左下角账号菜单，准备打开 Settings。', cfg);
+        return true;
+    }
+    await page.keyboard.press('Escape').catch(() => { });
+    await page.waitForTimeout(150);
+    return false;
 }
 
 async function openSettingsDialogFromUi(page, cfg) {
     await clickSettingsMenuItem(page, cfg).catch(() => false);
     if (/settings|security|安全|设置/i.test(await visibleText(page))) {
         await clickSecuritySettingsTab(page, cfg);
-        if (looksLikeSecuritySettings(await visibleText(page))) return true;
+        if (await isSecuritySettingsActive(page)) return true;
+    }
+
+    for (let i = 1; i <= 3; i += 1) {
+        if (await clickBottomLeftAccountMenu(page, cfg)) {
+            if (await clickSettingsMenuItem(page, cfg)) {
+                await clickSecuritySettingsTab(page, cfg);
+                if (await isSecuritySettingsActive(page)) return true;
+            }
+        }
+        await page.keyboard.press('Escape').catch(() => { });
+        await page.waitForTimeout(500);
     }
 
     if (await clickTopLeftChatGptMenu(page, cfg)) {
         if (await clickSettingsMenuItem(page, cfg)) {
             await clickSecuritySettingsTab(page, cfg);
-            if (looksLikeSecuritySettings(await visibleText(page))) return true;
+            if (await isSecuritySettingsActive(page)) return true;
         }
-    }
-
-    if (await clickBottomLeftAccountMenu(page, cfg)) {
-        if (await clickSettingsMenuItem(page, cfg)) {
-            await clickSecuritySettingsTab(page, cfg);
-            if (looksLikeSecuritySettings(await visibleText(page))) return true;
-        }
+        await page.keyboard.press('Escape').catch(() => { });
+        await page.waitForTimeout(500);
     }
 
     return false;
@@ -957,28 +1499,123 @@ async function clickSettingsMenuItem(page, cfg) {
 }
 
 async function clickSecuritySettingsTab(page, cfg) {
-    let clicked = await clickByText(page, /^security$|安全/i, 2000);
+    let clicked = await page.evaluate(() => {
+        const norm = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+        const visible = (el) => {
+            if (!el) return false;
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style && style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+        };
+        const clickableRoot = (el) => {
+            let node = el;
+            for (let depth = 0; node && depth < 6; depth += 1, node = node.parentElement) {
+                if (!visible(node)) continue;
+                const role = String(node.getAttribute?.('role') || '').toLowerCase();
+                if (node.tagName === 'BUTTON' || node.tagName === 'A' || role === 'tab' || role === 'button' || node.hasAttribute?.('tabindex')) {
+                    return node;
+                }
+            }
+            return el;
+        };
+        const candidates = [];
+        for (const el of Array.from(document.querySelectorAll('button,[role="tab"],[role="button"],a,[tabindex],div,span'))) {
+            if (!visible(el)) continue;
+            const rect = el.getBoundingClientRect();
+            const text = norm(el.innerText || el.textContent || el.getAttribute?.('aria-label') || '');
+            if (!/^(Security and login|Security|安全(与登录|和登录|及登录)?|安全)$/i.test(text)) continue;
+            const root = clickableRoot(el);
+            const rr = root.getBoundingClientRect();
+            const rootText = norm(root.innerText || root.textContent || root.getAttribute?.('aria-label') || text);
+            let score = 0;
+            if (/^Security and login$/i.test(text) || /^Security and login$/i.test(rootText)) score += 20;
+            if (/^Security$/i.test(text) || /^Security$/i.test(rootText)) score += 10;
+            if (/安全/i.test(text) || /安全/i.test(rootText)) score += 10;
+            const role = String(root.getAttribute?.('role') || '').toLowerCase();
+            if (role === 'tab') score += 10;
+            if (root.tagName === 'BUTTON') score += 8;
+            if (rr.x >= 300 && rr.x <= 560) score += 8;
+            if (rr.y >= 100 && rr.y <= 760) score += 4;
+            if (/General|Notifications|Personalization|Billing|Data controls|Storage|Safety|Account|Keyboard/i.test(rootText)
+                && !/Security/i.test(rootText)) score -= 20;
+            candidates.push({ root, score, x: rr.x, y: rr.y, text: rootText });
+        }
+        candidates.sort((a, b) => (b.score - a.score) || (a.y - b.y) || (a.x - b.x));
+        const target = candidates[0];
+        if (!target) return false;
+        target.root.click();
+        return true;
+    }).catch(() => false);
     if (!clicked) {
-        clicked = await clickFirstExactText(page, /^Security$|^安全$/i, cfg, 1500);
+        clicked = await clickByText(page, /security\s+and\s+login|^security$|安全.*登录|安全/i, 2000);
+    }
+    if (!clicked) {
+        clicked = await clickFirstExactText(page, /^Security and login$|^Security$|^安全.*登录$|^安全$/i, cfg, 1500);
     }
     if (clicked) {
-        log('已切换到 Security 设置页。', cfg);
-        await page.waitForTimeout(2500);
+        log('已点击 Security and login 设置页签。', cfg);
+        for (let i = 0; i < 10; i += 1) {
+            await page.waitForTimeout(700);
+            if (await isSecuritySettingsActive(page)) {
+                log('已确认切换到 Security and login 设置页。', cfg);
+                return true;
+            }
+        }
+        log('已点击 Security and login，但尚未确认右侧内容切换完成。', cfg);
     }
     return clicked;
+}
+
+async function openSecuritySettingsHash(page, cfg, label = '') {
+    const suffix = label ? ` ${label}` : '';
+    for (const hash of ['#settings', '#settings/Security']) {
+        await page.goto(`https://chatgpt.com/${hash}`, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => { });
+        await page.waitForTimeout(hash === '#settings' ? 3500 : 4500);
+        await throwIfBlockedPage(page, cfg, `open_security_hash${suffix}_${hash.replace(/[^a-z0-9]+/gi, '_')}`);
+        const text = await visibleText(page);
+        if (!/settings|general|security\s+and\s+login|安全|设置/i.test(text)) {
+            log(`hash ${hash} 未打开 Settings 面板，当前 URL=${page.url()}。`, cfg);
+            continue;
+        }
+        log(`hash ${hash} 已打开 Settings 候选面板，尝试切换 Security and login。`, cfg);
+        await clickSecuritySettingsTab(page, cfg).catch(() => false);
+        if (await isSecuritySettingsActive(page)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 async function openSecuritySettings(page, cfg) {
     for (let attempt = 1; attempt <= 6; attempt += 1) {
         if (attempt === 1) {
-            await page.goto('https://chatgpt.com/#settings/Security', { waitUntil: 'domcontentloaded', timeout: 90000 });
-            await page.waitForTimeout(5000);
+            await page.goto('https://chatgpt.com/', { waitUntil: 'domcontentloaded', timeout: 90000 });
+            await page.waitForTimeout(2500);
+            await throwIfBlockedPage(page, cfg, 'open_security_home_attempt_' + attempt);
+            await completeChatGptOnboardingIfPresent(page, cfg);
+            if (await openSecuritySettingsHash(page, cfg, `attempt_${attempt}`)) {
+                return true;
+            }
+            if (await openSettingsDialogFromUi(page, cfg)) {
+                return true;
+            }
+            await page.goto('https://chatgpt.com/#settings/Security', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => { });
+            await page.waitForTimeout(4500);
+            await throwIfBlockedPage(page, cfg, 'open_security_hash_attempt_' + attempt);
+            await clickSecuritySettingsTab(page, cfg).catch(() => false);
+            if (await isSecuritySettingsActive(page)) {
+                return true;
+            }
         } else {
             // 2026 新版 ChatGPT 首页经常只把 URL hash 改成 #settings/Security，
             // 但并不真正挂载 Settings 弹窗；优先走“顶部 ChatGPT 菜单/左下账号菜单 -> Settings -> Security”。
             await page.goto('https://chatgpt.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => { });
             await page.waitForTimeout(2500);
+            await throwIfBlockedPage(page, cfg, 'open_security_home_attempt_' + attempt);
             await completeChatGptOnboardingIfPresent(page, cfg);
+            if (await openSecuritySettingsHash(page, cfg, `attempt_${attempt}`)) {
+                return true;
+            }
             if (await openSettingsDialogFromUi(page, cfg)) {
                 return true;
             }
@@ -986,6 +1623,11 @@ async function openSecuritySettings(page, cfg) {
                 // UI 菜单没打开时再用 hash 兜底触发一次路由。
                 await page.goto('https://chatgpt.com/#settings/Security', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => { });
                 await page.waitForTimeout(4500);
+                await throwIfBlockedPage(page, cfg, 'open_security_hash_attempt_' + attempt);
+                await clickSecuritySettingsTab(page, cfg).catch(() => false);
+                if (await isSecuritySettingsActive(page)) {
+                    return true;
+                }
             }
         }
 
@@ -993,15 +1635,18 @@ async function openSecuritySettings(page, cfg) {
         if (attempt === 1 && !/#settings\/Security/i.test(page.url())) {
             await page.goto('https://chatgpt.com/#settings/Security', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => { });
             await page.waitForTimeout(3000);
+            await throwIfBlockedPage(page, cfg, 'open_security_hash_retry_' + attempt);
+            await clickSecuritySettingsTab(page, cfg).catch(() => false);
+            if (await isSecuritySettingsActive(page)) {
+                return true;
+            }
         }
-        const text = await visibleText(page);
-        if (looksLikeSecuritySettings(text)) {
+        if (await isSecuritySettingsActive(page)) {
             return true;
         }
         if (attempt >= 3) {
             await clickSecuritySettingsTab(page, cfg);
-            const retryText = await visibleText(page);
-            if (looksLikeSecuritySettings(retryText)) {
+            if (await isSecuritySettingsActive(page)) {
                 return true;
             }
         }
@@ -1019,6 +1664,7 @@ async function addPasswordFlow(page, cfg) {
 
     await page.goto('https://chatgpt.com/', { waitUntil: 'domcontentloaded', timeout: 90000 });
     await page.waitForTimeout(2500);
+    await throwIfBlockedPage(page, cfg, 'add_password_initial_home');
     await completeChatGptOnboardingIfPresent(page, cfg);
     await openSecuritySettings(page, cfg);
     await waitForSecurityReady(page, cfg);
@@ -1061,17 +1707,71 @@ async function addPasswordFlow(page, cfg) {
     }
 
     let otpSubmitted = false;
-    let oldOtpTrialDone = false;
+    let oldOtpTrialIndex = 0;
     let lastOtpSubmission = null;
-    const oldOtpTrialCodes = Array.from(blockedCodes).filter(Boolean);
+    // Add password/re-auth 通常会新发验证码；盲试历史码容易触发 max_check_attempts。
+    // 默认不试旧码，直接等“点击 Add password 后”的新邮件。必要时可临时开
+    // PPLUS_ADD_PASSWORD_TRY_OLD_OTP=1，仅尝试最新一个历史码。
+    const allowOldOtpTrial = /^(1|true|yes|on)$/i.test(String(process.env.PPLUS_ADD_PASSWORD_TRY_OLD_OTP || '').trim());
+    const oldOtpTrialCodes = allowOldOtpTrial ? Array.from(blockedCodes).filter(Boolean).slice(-1).reverse() : [];
     let passwordSubmitted = false;
+    let passwordSubmittedAt = 0;
+    const pendingPasswordSubmitTimeoutMs = Math.max(30000, Number(process.env.PPLUS_ADD_PASSWORD_SUBMIT_PENDING_TIMEOUT_MS || 90000) || 90000);
+    const maxPasswordSubmitRetries = Math.max(0, Math.min(5, Number(process.env.PPLUS_ADD_PASSWORD_SUBMIT_RETRIES || 2) || 0));
+    let passwordSubmitRetryCount = 0;
     const deadline = Date.now() + Number(cfg.timeoutMs || 300000);
     while (Date.now() < deadline) {
         await page.waitForTimeout(1500);
         const text = await visibleText(page);
         const currentUrl = page.url();
+        const passwordAddLastStatus = Number(cfg.passwordAddLastStatus || 0);
+        const passwordAddLastAt = Number(cfg.passwordAddLastAt || cfg.passwordAddRequestAt || 0);
+        if (cfg.passwordAddRequestSeen
+            && passwordAddLastStatus >= 400
+            && passwordSubmitRetryCount >= maxPasswordSubmitRetries
+            && passwordAddLastAt > 0
+            && Date.now() - passwordAddLastAt >= 5000) {
+            await dumpDebug(page, cfg, 'ADD_PASSWORD_UNCONFIRMED_AFTER_PASSWORD_ADD_HTTP_ERROR').catch(() => { });
+            throw new Error(`ADD_PASSWORD_PROXY_TIMEOUT password_add_http_${passwordAddLastStatus}_unconfirmed url=${currentUrl} ${text.slice(0, 500)}`);
+        }
+        if (cfg.passwordAddRequestSeen
+            && cfg.passwordAddLastError
+            && passwordSubmitRetryCount >= maxPasswordSubmitRetries
+            && passwordAddLastAt > 0
+            && Date.now() - passwordAddLastAt >= 5000) {
+            await dumpDebug(page, cfg, 'ADD_PASSWORD_UNCONFIRMED_AFTER_PASSWORD_ADD_REQUEST_FAILED').catch(() => { });
+            throw new Error(`ADD_PASSWORD_PROXY_TIMEOUT password_add_request_failed_unconfirmed ${String(cfg.passwordAddLastError || '').slice(0, 120)} url=${currentUrl} ${text.slice(0, 500)}`);
+        }
+        if (passwordSubmitted && /auth\.openai\.com\/reset-password\/new-password/i.test(currentUrl)
+            && Date.now() - passwordSubmittedAt >= pendingPasswordSubmitTimeoutMs) {
+            if (passwordSubmitRetryCount < maxPasswordSubmitRetries) {
+                passwordSubmitRetryCount += 1;
+                log(`密码提交请求超过 ${Math.round(pendingPasswordSubmitTimeoutMs / 1000)}s 未返回，reload 后重提第 ${passwordSubmitRetryCount}/${maxPasswordSubmitRetries} 次。`, cfg);
+                await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch((error) => {
+                    log(`密码提交重试 reload 失败，继续尝试复用当前页面：${error.message || error}`, cfg);
+                });
+                await page.waitForTimeout(3500);
+                passwordSubmitted = false;
+                passwordSubmittedAt = 0;
+                continue;
+            }
+            await dumpDebug(page, cfg, 'ADD_PASSWORD_PROXY_TIMEOUT_PENDING').catch(() => { });
+            throw new Error(`ADD_PASSWORD_PROXY_TIMEOUT pending_new_password_submit ${text.slice(0, 500)}`);
+        }
         if (/auth\.openai\.com\/reset-password\/new-password/i.test(currentUrl)
             && /operation timed out|oops,\s*an error occurred|temporarily unavailable|network error|try again/i.test(text)) {
+            if (passwordSubmitted && passwordSubmitRetryCount < maxPasswordSubmitRetries) {
+                passwordSubmitRetryCount += 1;
+                log(`密码提交返回可重试错误，尝试重新提交第 ${passwordSubmitRetryCount}/${maxPasswordSubmitRetries} 次。`, cfg);
+                const clickedTryAgain = await clickByText(page, /try again|retry|continue|next|再试一次|重试|继续|下一步/i, 3500);
+                if (!clickedTryAgain) {
+                    await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => { });
+                }
+                await page.waitForTimeout(3500);
+                passwordSubmitted = false;
+                passwordSubmittedAt = 0;
+                continue;
+            }
             throw new Error(`ADD_PASSWORD_PROXY_TIMEOUT ${text.slice(0, 500)}`);
         }
         if (otpSubmitted && lastOtpSubmission) {
@@ -1148,9 +1848,10 @@ async function addPasswordFlow(page, cfg) {
                 log('检测到密码输入页，重置验证码提交状态，准备处理提交密码后的二次验证。', cfg);
                 otpSubmitted = false;
                 lastOtpSubmission = null;
-                oldOtpTrialDone = true;
+                oldOtpTrialIndex = oldOtpTrialCodes.length;
             }
             passwordSubmitted = true;
+            passwordSubmittedAt = Date.now();
             log(`已填写${changePasswordMode ? '改密' : '密码'}字段 ${passwordFields} 个`, cfg);
             const clickedSubmit = await clickByText(page, /continue|save|submit|add password|set password|create password|change password|update password|done|next|继续|保存|提交|添加密码|设置密码|修改密码|更改密码|更新密码|完成|下一步/i, 2500);
             if (clickedSubmit) {
@@ -1170,11 +1871,11 @@ async function addPasswordFlow(page, cfg) {
             if (useMfaTotp) {
                 code = await generateTotpCode(cfg.mfaTotpSecret, cfg);
                 log('检测到 Authenticator/MFA 验证，使用本轮 MFA TOTP。', cfg);
-            } else if (!oldOtpTrialDone && oldOtpTrialCodes.length) {
-                code = oldOtpTrialCodes[0];
+            } else if (oldOtpTrialIndex < oldOtpTrialCodes.length) {
+                code = oldOtpTrialCodes[oldOtpTrialIndex];
                 isOldTrial = true;
-                oldOtpTrialDone = true;
-                log(`添加密码阶段先尝试旧验证码 ${code}，失败后再等待新验证码。`, cfg);
+                oldOtpTrialIndex += 1;
+                log(`添加密码阶段尝试历史验证码 ${code}（${oldOtpTrialIndex}/${oldOtpTrialCodes.length}），全部不通过后再等待新验证码。`, cfg);
                 const markResult = await markSmsbowerWaitingNextCode(cfg.codeUrl, cfg);
                 if (markResult === 'max') {
                     log('SMSBower 已到可收验证码次数上限，仍先提交旧验证码尝试；旧码不通过后再按取新码失败处理。', cfg);
@@ -1200,11 +1901,11 @@ async function addPasswordFlow(page, cfg) {
             if (useMfaTotp) {
                 code = await generateTotpCode(cfg.mfaTotpSecret, cfg);
                 log('检测到 Authenticator/MFA 验证，使用本轮 MFA TOTP。', cfg);
-            } else if (!oldOtpTrialDone && oldOtpTrialCodes.length) {
-                code = oldOtpTrialCodes[0];
+            } else if (oldOtpTrialIndex < oldOtpTrialCodes.length) {
+                code = oldOtpTrialCodes[oldOtpTrialIndex];
                 isOldTrial = true;
-                oldOtpTrialDone = true;
-                log(`添加密码阶段先尝试旧验证码 ${code}，失败后再等待新验证码。`, cfg);
+                oldOtpTrialIndex += 1;
+                log(`添加密码阶段尝试历史验证码 ${code}（${oldOtpTrialIndex}/${oldOtpTrialCodes.length}），全部不通过后再等待新验证码。`, cfg);
                 const markResult = await markSmsbowerWaitingNextCode(cfg.codeUrl, cfg);
                 if (markResult === 'max') {
                     log('SMSBower 已到可收验证码次数上限，仍先提交旧验证码尝试；旧码不通过后再按取新码失败处理。', cfg);
@@ -1228,7 +1929,15 @@ async function addPasswordFlow(page, cfg) {
             throw new Error(`ADD_PASSWORD_RATE_LIMIT ${text.slice(0, 500)}`);
         }
     }
-    await dumpDebug(page, cfg, 'ADD_PASSWORD_TIMEOUT');
+    await dumpDebug(page, cfg, cfg.passwordAddRequestSeen ? 'ADD_PASSWORD_UNCONFIRMED_AFTER_PASSWORD_ADD_SUBMIT' : 'ADD_PASSWORD_TIMEOUT');
+    if (cfg.passwordAddRequestSeen) {
+        const text = await visibleText(page);
+        throw new Error(`ADD_PASSWORD_PROXY_TIMEOUT password_add_submit_unconfirmed status=${Number(cfg.passwordAddLastStatus || 0) || ''} error=${String(cfg.passwordAddLastError || '').slice(0, 120)} url=${page.url()} ${text.slice(0, 500)}`);
+    }
+    if (passwordSubmitted && /auth\.openai\.com\/reset-password\/new-password/i.test(page.url())) {
+        const text = await visibleText(page);
+        throw new Error(`ADD_PASSWORD_PROXY_TIMEOUT final_pending_new_password_submit ${text.slice(0, 500)}`);
+    }
     throw new Error('ADD_PASSWORD_TIMEOUT');
 }
 
@@ -1254,8 +1963,13 @@ async function main() {
         if (!cfg.inputStorageStatePath || !fs.existsSync(cfg.inputStorageStatePath)) {
             throw new Error('missing input storage state');
         }
+        const headfulRequested = String(process.env.HEADFUL || '').trim() === '1';
+        if (headfulRequested && !process.env.DISPLAY && process.env.BROWSER_VIEW_DISPLAY) {
+            process.env.DISPLAY = process.env.BROWSER_VIEW_DISPLAY;
+        }
+        const canRunHeadful = headfulRequested && Boolean(process.env.DISPLAY);
         const launchOptions = {
-            headless: String(process.env.HEADFUL || '').trim() !== '1',
+            headless: !canRunHeadful,
             args: [
                 '--no-sandbox',
                 '--disable-dev-shm-usage',
@@ -1277,7 +1991,9 @@ async function main() {
             timezoneId: 'UTC',
             userAgent: cfg.userAgent || undefined,
         });
+        await installDirectStaticAssetRoutes(context, cfg);
         const page = await context.newPage();
+        installPageNetworkDebug(page, cfg);
         const flowResult = await addPasswordFlow(page, cfg);
         const outputState = cfg.outputStorageStatePath || cfg.inputStorageStatePath;
         fs.mkdirSync(path.dirname(outputState), { recursive: true });

@@ -6144,12 +6144,31 @@ function isMotherBatchRegisterProxyFailure(error) {
     if (isMotherBatchRegisterAddPasswordUnconfirmedFailure(error)) {
         return false;
     }
+    // Add password 阶段命中 Cloudflare 时，HTTP 注册通常已经成功；如果按“代理失败”重跑同一邮箱，
+    // 下一轮会因为 username/email 已存在而继续消耗同一个邮箱资源。这里交给邮箱失败冷却，避免重注。
+    if (text.includes('add_password_challenge_blocked')) {
+        return false;
+    }
     const registerProxyRetryableMarkers = [
         'add_password_proxy_timeout',
+        'http_auth_challenge_blocked',
+        'http_register_challenge_blocked',
         'no_available_register_proxy',
         'register_proxy_session_missing_access_token'
     ];
     if (registerProxyRetryableMarkers.some((keyword) => text.includes(keyword))) {
+        return true;
+    }
+    const challengeKeywords = [
+        'cloudflare challenge',
+        'cloudflare/安全验证',
+        'challenge-error-text',
+        'enable javascript and cookies to continue',
+        'verification successful. waiting for chatgpt.com to respond',
+        '__cf_chl',
+        'cf_chl'
+    ];
+    if (challengeKeywords.some((keyword) => text.includes(keyword))) {
         return true;
     }
     const proxyKeywords = [
