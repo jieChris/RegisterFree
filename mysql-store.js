@@ -1,0 +1,6456 @@
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const mysql = require('mysql2/promise');
+const { isDirectProxyValue, normalizePaymentNetworkMode } = require('./payment-network');
+const { normalizePaypalSignupEmailStrategy } = require('./paypal-signup-email');
+const { countActivationErrorCodes } = require('./activation-error-codes');
+
+const DB_HOST = process.env.DB_HOST || '127.0.0.1';
+const DB_PORT = Number(process.env.DB_PORT || 3306);
+const DB_NAME = process.env.DB_NAME || 'gpt';
+const DB_USER = process.env.DB_USER || 'root';
+const DB_PASSWORD = process.env.DB_PASSWORD || '';
+
+const SCHEMA_PATH = path.join(__dirname, 'mysql-schema.sql');
+const DEFAULT_ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || 'admin');
+const TASK_LOG_MESSAGE_MAX_CHARS = 240;
+const TASK_EVENT_LOG_MESSAGE_MAX_CHARS = Math.max(1024, Number(process.env.TASK_EVENT_LOG_MESSAGE_MAX_CHARS || 8192) || 8192);
+const TASK_EVENT_LOG_BATCH_SIZE = Math.max(25, Math.min(1000, Number(process.env.TASK_EVENT_LOG_BATCH_SIZE || 250) || 250));
+const TASK_EVENT_LOG_FLUSH_MS = Math.max(100, Math.min(5000, Number(process.env.TASK_EVENT_LOG_FLUSH_MS || 750) || 750));
+const TASK_EVENT_LOG_QUEUE_LIMIT = Math.max(TASK_EVENT_LOG_BATCH_SIZE, Number(process.env.TASK_EVENT_LOG_QUEUE_LIMIT || 50000) || 50000);
+const TASK_EVENT_LOG_RETENTION_DAYS = Math.max(1, Number(process.env.TASK_EVENT_LOG_RETENTION_DAYS || 30) || 30);
+
+let pool = null;
+let taskEventLogQueue = [];
+let taskEventLogFlushTimer = null;
+let taskEventLogFlushPromise = null;
+
+function normalizeProductStockCountingMode(value) {
+    const mode = String(value || '').trim().toLowerCase();
+    return ['strict', 'balanced', 'loose'].includes(mode) ? mode : 'balanced';
+}
+
+function normalizeProductProtocolRepairWorkers(rawValue) {
+    const maxWorkers = Math.max(1, Math.min(16, Number(process.env.PPLUS_MAX_PROTOCOL_REPAIR_WORKERS || 8) || 8));
+    const requested = Math.floor(Number(rawValue) || 1);
+    return Math.max(1, Math.min(maxWorkers, requested));
+}
+
+function normalizeTaskLogMessage(value) {
+    if (value == null) {
+        return null;
+    }
+    const text = String(value).replace(/\0/g, '');
+    if (!text) {
+        return null;
+    }
+    const chars = Array.from(text);
+    if (chars.length <= TASK_LOG_MESSAGE_MAX_CHARS) {
+        return text;
+    }
+    return `${chars.slice(0, TASK_LOG_MESSAGE_MAX_CHARS - 3).join('')}...`;
+}
+
+function normalizeTaskEventLogEntry(entry) {
+    const jobKey = String(entry?.jobKey || entry?.job_key || '').trim().slice(0, 64);
+    if (!jobKey) {
+        return null;
+    }
+    const rawMessage = String(entry?.text ?? entry?.message ?? '').replace(/\0/g, '').replace(/\r/g, '');
+    const message = Array.from(rawMessage).slice(0, TASK_EVENT_LOG_MESSAGE_MAX_CHARS).join('');
+    if (!message.trim()) {
+        return null;
+    }
+    return {
+        jobKey,
+        level: String(entry?.level || 'log').slice(0, 24),
+        source: String(entry?.source || '').slice(0, 64),
+        message,
+        createdAt: new Date(Number(entry?.ts || Date.now()) || Date.now())
+    };
+}
+
+function scheduleTaskEventLogFlush(delayMs = TASK_EVENT_LOG_FLUSH_MS) {
+    if (taskEventLogFlushTimer) {
+        return;
+    }
+    taskEventLogFlushTimer = setTimeout(() => {
+        taskEventLogFlushTimer = null;
+        flushTaskEventLogs().catch((error) => {
+            console.warn(`[TaskEventLog] flush failed: ${error.message || error}`);
+        });
+    }, delayMs);
+    taskEventLogFlushTimer.unref?.();
+}
+
+function enqueueTaskEventLog(entry) {
+    const normalized = normalizeTaskEventLogEntry(entry);
+    if (!normalized) {
+        return;
+    }
+
+    if (taskEventLogQueue.length >= TASK_EVENT_LOG_QUEUE_LIMIT) {
+        taskEventLogQueue.shift();
+    }
+    taskEventLogQueue.push(normalized);
+
+    if (taskEventLogQueue.length >= TASK_EVENT_LOG_BATCH_SIZE) {
+        flushTaskEventLogs().catch((error) => {
+            console.warn(`[TaskEventLog] flush failed: ${error.message || error}`);
+        });
+    } else {
+        scheduleTaskEventLogFlush();
+    }
+}
+
+async function insertTaskEventLogBatch(batch) {
+    if (!batch.length) {
+        return;
+    }
+    const placeholders = batch.map(() => '(?, ?, ?, ?, ?)').join(', ');
+    const params = [];
+    for (const item of batch) {
+        params.push(item.jobKey, item.level, item.source, item.message, item.createdAt);
+    }
+    await runQuery(
+        `INSERT INTO task_event_logs (job_key, level, source, message, created_at)
+         VALUES ${placeholders}`,
+        params
+    );
+}
+
+async function flushTaskEventLogs() {
+    if (taskEventLogFlushPromise) {
+        return taskEventLogFlushPromise;
+    }
+
+    taskEventLogFlushPromise = (async () => {
+        while (taskEventLogQueue.length > 0) {
+            const batch = taskEventLogQueue.splice(0, TASK_EVENT_LOG_BATCH_SIZE);
+            await insertTaskEventLogBatch(batch);
+        }
+    })().finally(() => {
+        taskEventLogFlushPromise = null;
+        if (taskEventLogQueue.length > 0) {
+            scheduleTaskEventLogFlush(0);
+        }
+    });
+
+    return taskEventLogFlushPromise;
+}
+
+async function pruneTaskEventLogs() {
+    const cutoff = new Date(Date.now() - (TASK_EVENT_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000));
+    await runExecute(
+        'DELETE FROM task_event_logs WHERE created_at < ? LIMIT 10000',
+        [cutoff]
+    );
+}
+
+function getPool() {
+    if (!pool) {
+        const connectionLimit = Math.max(2, Number(process.env.DB_POOL_LIMIT || 60) || 60);
+        const queueLimitRaw = process.env.DB_POOL_QUEUE_LIMIT;
+        const queueLimit = queueLimitRaw == null || queueLimitRaw === ''
+            ? connectionLimit * 5
+            : Math.max(0, Number(queueLimitRaw) || 0);
+        const connectTimeoutMs = Math.max(1000, Number(process.env.DB_CONNECT_TIMEOUT_MS || 10000) || 10000);
+        const idleTimeoutMs = Math.max(0, Number(process.env.DB_IDLE_TIMEOUT_MS ?? (5 * 60 * 1000)) || 0);
+        const defaultMaxIdle = Math.ceil(connectionLimit / 2);
+        const maxIdle = Math.max(
+            1,
+            Math.min(connectionLimit, Number(process.env.DB_POOL_MAX_IDLE || defaultMaxIdle) || defaultMaxIdle)
+        );
+        pool = mysql.createPool({
+            host: DB_HOST,
+            port: DB_PORT,
+            user: DB_USER,
+            password: DB_PASSWORD,
+            database: DB_NAME,
+            charset: 'utf8mb4',
+            waitForConnections: true,
+            // 10 并发任务 × 每任务最多 3 个子流程同时操作 DB + 后台/前台请求，保守预留 60
+            connectionLimit,
+            queueLimit,
+            connectTimeout: connectTimeoutMs,
+            idleTimeout: idleTimeoutMs,
+            maxIdle,
+            namedPlaceholders: false,
+            multipleStatements: true,
+            enableKeepAlive: true,
+            keepAliveInitialDelay: 10000
+        });
+        console.log(`[MySQL] 连接池就绪 limit=${connectionLimit} queueLimit=${queueLimit} connectTimeout=${connectTimeoutMs}ms idleTimeout=${idleTimeoutMs}ms maxIdle=${maxIdle}`);
+    }
+
+    return pool;
+}
+
+// 资产占用最长保留时间（ms），超过这个时长仍未释放视为崩溃，自动回收
+const ASSET_LOCK_STALE_MS = Number(process.env.ASSET_LOCK_STALE_MS || 15 * 60 * 1000);
+const POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS = Math.max(
+    ASSET_LOCK_STALE_MS,
+    Number(process.env.POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS || 60 * 60 * 1000) || (60 * 60 * 1000)
+);
+
+function createPasswordHash(password) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(String(password), salt, 64).toString('hex');
+    return `scrypt$${salt}$${hash}`;
+}
+
+async function runQuery(sql, params = [], options = {}) {
+    const executor = options.connection || getPool();
+
+    try {
+        const [rows] = await executor.query(sql, params);
+        return rows;
+    } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        throw new Error(`MySQL 执行失败: ${detail}`);
+    }
+}
+
+async function runExecute(sql, params = [], options = {}) {
+    const executor = options.connection || getPool();
+
+    try {
+        const [result] = await executor.execute(sql, params);
+        return result;
+    } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        throw new Error(`MySQL 执行失败: ${detail}`);
+    }
+}
+
+async function withTransaction(callback) {
+    const connection = await getPool().getConnection();
+    try {
+        await connection.beginTransaction();
+        const result = await callback(connection);
+        await connection.commit();
+        return result;
+    } catch (error) {
+        await connection.rollback();
+        throw error;
+    } finally {
+        connection.release();
+    }
+}
+
+function normalizePhonePool(phonePool) {
+    return (phonePool || [])
+        .filter((item) => item && item.phone)
+        .map((item, index) => {
+            const isActive = normalizeAssetActiveFlag(item);
+            const paypalRejectedCount = Math.max(0, Number(item.paypal_rejected_count || item.paypalRejectedCount || 0) || 0);
+            return [
+                normalizePhoneAssetValue(item.phone),
+                String(item.key || ''),
+                index,
+                isActive,
+                isActive ? '正常' : '已报废',
+                paypalRejectedCount
+            ];
+        })
+        .filter((row) => row[0]);
+}
+
+function normalizePhoneAssetValue(rawPhone) {
+    const digits = String(rawPhone || '').replace(/\D/g, '');
+    if (!digits) {
+        return '';
+    }
+    if (digits.length === 11 && digits.startsWith('1')) {
+        return digits.slice(1);
+    }
+    return digits;
+}
+
+function normalizeCardPool(cardPool) {
+    return (cardPool || [])
+        .filter((item) => item && item.number)
+        .map((item, index) => [
+            String(item.number),
+            String(item.expiry || ''),
+            String(item.cvc || ''),
+            String(item.name || item.card_holder_name || '').slice(0, 128),
+            String(item.address || item.billing_address || '').slice(0, 255),
+            String(item.city || item.billing_city || '').slice(0, 128),
+            String(item.state || item.billing_state || '').slice(0, 64),
+            String(item.zip || item.billing_zip || '').slice(0, 32),
+            String(item.country || item.billing_country || '').slice(0, 8),
+            index,
+            normalizeAssetActiveFlag(item)
+        ]);
+}
+
+function normalizeAssetActiveFlag(item) {
+    const status = String(item?.status || '').trim().toLowerCase();
+    const activeValue = String(item?.is_active ?? '').trim().toLowerCase();
+    const inactiveStatuses = new Set(['invalid', 'inactive', 'disabled', '已报废', '已作废', '作废', '报废']);
+    return item?.is_active === 0
+        || item?.is_active === false
+        || activeValue === '0'
+        || activeValue === 'false'
+        || inactiveStatuses.has(status)
+        ? 0
+        : 1;
+}
+
+function normalizeCdks(cdks) {
+    return [...new Set((cdks || []).filter(Boolean).map((item) => String(item).trim()))];
+}
+
+function currencyForCountry(country) {
+    const code = String(country || '').trim().toUpperCase();
+    const map = {
+        US: 'USD',
+        JP: 'JPY',
+        ID: 'IDR',
+        DE: 'EUR',
+        FR: 'EUR',
+        ES: 'EUR',
+        IT: 'EUR',
+        NL: 'EUR',
+        IE: 'EUR',
+        PT: 'EUR',
+        AT: 'EUR',
+        BE: 'EUR',
+        FI: 'EUR',
+        GB: 'GBP',
+        UK: 'GBP',
+        CA: 'CAD',
+        AU: 'AUD',
+        SG: 'SGD'
+    };
+    return map[code] || 'USD';
+}
+
+function normalizeEmailDomainConfig(raw) {
+    return String(raw || '')
+        .trim()
+        .replace(/^@+/, '')
+        .replace(/^https?:\/\//i, '')
+        .replace(/\/.*$/, '')
+        .replace(/\s+/g, '')
+        .toLowerCase()
+        .replace(/^\.+|\.+$/g, '');
+}
+
+function normalizeCloudmailSubdomainConfig(raw, domain = '') {
+    let value = normalizeEmailDomainConfig(raw);
+    const root = normalizeEmailDomainConfig(domain);
+    if (root && value === root) {
+        return '';
+    }
+    if (root && value.endsWith(`.${root}`)) {
+        value = value.slice(0, -root.length - 1);
+    }
+    return value.replace(/\.+/g, '.').replace(/^\.+|\.+$/g, '');
+}
+
+function normalizePoolEmailApiUrlValue(raw) {
+    let value = String(raw || '').trim();
+    if (!value) {
+        return '';
+    }
+    // 用户手动粘贴 email----url 时，如果分隔符多打了一个 '-'，会变成 -http://...
+    // 这里归一化成标准 URL，否则母号批量注册会认为它不是邮箱 API URL。
+    value = value.replace(/^-+(?=https?:\/\/)/i, '');
+    if (/^https?:\/\//i.test(value)) {
+        return value;
+    }
+    if (/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?\/\S+/.test(value)) {
+        return `https://${value}`;
+    }
+    return value;
+}
+
+function normalizePoolEmailSplitCount(rawValue, fallback = 5) {
+    const n = Math.floor(Number(rawValue));
+    if (!Number.isFinite(n)) {
+        return Math.max(0, Math.min(999, Math.floor(Number(fallback) || 0)));
+    }
+    return Math.max(0, Math.min(999, n));
+}
+
+function normalizePoolEmailSplitMode(rawValue) {
+    const value = String(rawValue || '').trim().toLowerCase();
+    return ['gmail_googlemail', 'gmail-googlemail', 'googlemail', 'dual'].includes(value)
+        ? 'gmail_googlemail'
+        : 'standard';
+}
+
+const DEFAULT_POOL_EMAIL_SPLIT_SUFFIX = '+gol{NN}';
+
+function normalizePoolEmailSplitSuffix(rawValue, fallback = DEFAULT_POOL_EMAIL_SPLIT_SUFFIX) {
+    let value = String(rawValue == null ? '' : rawValue).trim().toLowerCase();
+    if (!value) {
+        value = String(fallback || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX).trim().toLowerCase();
+    }
+    value = value
+        .replace(/\s+/g, '')
+        .replace(/\{(?:index|idx|number|num)\}/gi, '{n}');
+    if (!value.startsWith('+')) {
+        value = `+${value.replace(/^\++/, '')}`;
+    }
+    value = value.slice(0, 80);
+    const sample = value.replace(/\{n+\}/gi, '1');
+    if (!/^\+[a-z0-9._-]+$/i.test(sample) || sample.length < 2) {
+        if (fallback && String(fallback) !== String(rawValue)) {
+            return normalizePoolEmailSplitSuffix(fallback, DEFAULT_POOL_EMAIL_SPLIT_SUFFIX);
+        }
+        return DEFAULT_POOL_EMAIL_SPLIT_SUFFIX;
+    }
+    return value.replace(/\{n+\}/g, (token) => `{${'N'.repeat(Math.max(1, token.length - 2))}}`);
+}
+
+function renderPoolEmailSplitSuffix(index, maxIndex = 99, splitSuffixInput = DEFAULT_POOL_EMAIL_SPLIT_SUFFIX) {
+    const n = Number(index);
+    const max = Math.max(1, normalizePoolEmailSplitCount(maxIndex, 99) || 99);
+    const defaultWidth = Math.max(2, String(max).length);
+    const suffix = normalizePoolEmailSplitSuffix(splitSuffixInput);
+    if (!Number.isInteger(n) || n < 1 || n > max) {
+        return '';
+    }
+    if (/\{n+\}/i.test(suffix)) {
+        return suffix.replace(/\{n+\}/gi, (token) => {
+            const placeholderWidth = Math.max(1, token.length - 2);
+            if (placeholderWidth <= 1) {
+                return String(n);
+            }
+            return String(n).padStart(Math.max(placeholderWidth, String(max).length), '0');
+        });
+    }
+    const numbered = suffix.match(/^(.*?)(\d+)$/);
+    if (numbered) {
+        const start = Math.max(0, Number.parseInt(numbered[2], 10) || 0);
+        return `${numbered[1]}${String(start + n - 1).padStart(numbered[2].length, '0')}`;
+    }
+    return `${suffix}${String(n).padStart(defaultWidth, '0')}`;
+}
+
+function buildPoolEmailSplitChildAddresses(email, index, maxIndex = 99, splitMode = 'standard', splitSuffixInput = DEFAULT_POOL_EMAIL_SPLIT_SUFFIX) {
+    const value = String(email || '').trim().toLowerCase();
+    const at = value.lastIndexOf('@');
+    const n = Number(index);
+    const max = Math.max(1, normalizePoolEmailSplitCount(maxIndex, 99) || 99);
+    if (at <= 0 || at >= value.length - 1 || !Number.isInteger(n) || n < 1 || n > max) {
+        return [];
+    }
+    const local = value.slice(0, at);
+    const domain = value.slice(at + 1);
+    const suffix = renderPoolEmailSplitSuffix(n, max, splitSuffixInput);
+    if (!suffix) {
+        return [];
+    }
+    const splitLocal = `${local}${suffix}`;
+    const domains = [domain];
+    if (normalizePoolEmailSplitMode(splitMode) === 'gmail_googlemail') {
+        if (domain === 'gmail.com') {
+            domains.push('googlemail.com');
+        } else if (domain === 'googlemail.com') {
+            domains.push('gmail.com');
+        }
+    }
+    return [...new Set(domains)]
+        .map((item) => `${splitLocal}@${item}`);
+}
+
+function buildPoolEmailSplitChildAddress(email, index, maxIndex = 99) {
+    return buildPoolEmailSplitChildAddresses(email, index, maxIndex, 'standard', DEFAULT_POOL_EMAIL_SPLIT_SUFFIX)[0] || '';
+}
+
+function normalizePoolEmailCodeResourceKey(raw) {
+    const value = normalizePoolEmailApiUrlValue(raw).trim();
+    if (!/^https?:\/\//i.test(value)) {
+        return '';
+    }
+    return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function normalizeOrderProxyExpectedCountry(value, fallback = 'JP') {
+    const raw = String(value == null ? (fallback || 'JP') : value).trim().toUpperCase();
+    if (!raw || ['0', 'OFF', 'FALSE', 'ANY', '*'].includes(raw)) {
+        return '';
+    }
+    return raw.slice(0, 2);
+}
+
+async function initializeBaseData() {
+    const defaultRegistrationMode = String(process.env.PPLUS_DEFAULT_REGISTRATION_MODE || 'browser').toLowerCase() === 'http'
+        ? 'http'
+        : 'browser';
+    const defaultRegisterSessionAddonMode = String(process.env.PPLUS_DEFAULT_REGISTER_SESSION_ADDON_MODE || '0').trim() === '1'
+        ? '1'
+        : '0';
+    const defaultCheckoutBillingCountry = String(process.env.PPLUS_DEFAULT_CHECKOUT_BILLING_COUNTRY || 'US')
+        .trim()
+        .toUpperCase() || 'US';
+    const defaultCheckoutBillingCurrency = String(process.env.PPLUS_DEFAULT_CHECKOUT_BILLING_CURRENCY || '')
+        .trim()
+        .toUpperCase() || currencyForCountry(defaultCheckoutBillingCountry);
+    const defaultCheckoutLinkKind = String(process.env.PPLUS_DEFAULT_CHECKOUT_LINK_KIND || process.env.CHECKOUT_LINK_KIND || 'pay_openai')
+        .trim()
+        .toLowerCase() || 'pay_openai';
+    const defaultPaypalSignupEmailStrategy = normalizePaypalSignupEmailStrategy(
+        process.env.PAYPAL_SIGNUP_EMAIL_STRATEGY
+        || process.env.PPLUS_PAYPAL_SIGNUP_EMAIL_STRATEGY
+        || 'gmail'
+    );
+    const defaultPrebuildCheckoutLinkInRegister = String(
+        process.env.PPLUS_PREBUILD_CHECKOUT_LINK_IN_REGISTER
+        || process.env.PREBUILD_CHECKOUT_LINK_IN_REGISTER
+        || '1'
+    ).trim() === '0' ? '0' : '1';
+    const defaultOrderProxyExpectedCountry = normalizeOrderProxyExpectedCountry(
+        process.env.PPLUS_ORDER_PROXY_EXPECT_COUNTRY
+        || process.env.REQUIRE_ORDER_PROXY_COUNTRY
+        || process.env.ORDER_PROXY_EXPECT_COUNTRY
+        || 'JP'
+    );
+    const defaultProxy = String(process.env.PROXY || '').trim();
+    const defaultOrderProxy = String(process.env.ORDER_PROXY || '').trim();
+    const defaultRegisterProxy = String(process.env.REGISTER_PROXY || process.env.REGISTER_PROXY_URL || 'direct').trim() || 'direct';
+    const defaultPaymentNetworkMode = normalizePaymentNetworkMode(
+        process.env.PAYMENT_NETWORK_MODE || process.env.PPLUS_PAYMENT_NETWORK_MODE || '',
+        defaultProxy
+    );
+    const defaultBrowserHeadful = String(process.env.HEADFUL || '0').trim() === '1' ? '1' : '0';
+    const defaultAutoProductProtocolRepair = String(process.env.PPLUS_AUTO_PRODUCT_PROTOCOL_REPAIR || '0').trim() === '1' ? '1' : '0';
+    const defaultAutoProductProtocolRepairWorkers = String(normalizeProductProtocolRepairWorkers(
+        process.env.PPLUS_AUTO_PRODUCT_PROTOCOL_REPAIR_WORKERS || '1'
+    ));
+    const defaultPoolMasterImapEnabled = String(process.env.POOL_EMAIL_MASTER_IMAP_ENABLED || process.env.PPLUS_POOL_MASTER_IMAP_ENABLED || '0').trim() === '1' ? '1' : '0';
+    const defaultPoolEmailApiEnabled = String(process.env.POOL_EMAIL_API_ENABLED || process.env.PPLUS_POOL_EMAIL_API_ENABLED || '1').trim() === '0' ? '0' : '1';
+    const defaultPoolMasterMode = String(process.env.POOL_EMAIL_MASTER_MODE || process.env.PPLUS_POOL_MASTER_MODE || 'imap').trim().toLowerCase() === 'gmail_api'
+        ? 'gmail_api'
+        : 'imap';
+    const defaultProductCandidatePoolEnabled = String(process.env.PRODUCT_CANDIDATE_POOL_ENABLED || '0').trim() === '1' ? '1' : '0';
+    const defaultProductCandidateAmountPrecheckEnabled = String(process.env.PRODUCT_CANDIDATE_AMOUNT_PRECHECK_ENABLED || '1').trim() === '0' ? '0' : '1';
+    const defaultProductStockTargetReady = String(Math.max(0, Number(process.env.PRODUCT_STOCK_TARGET_READY || 0) || 0));
+    const defaultProductCandidateTargetPrepared = String(Math.max(0, Number(process.env.PRODUCT_CANDIDATE_TARGET_PREPARED || 3) || 3));
+    const defaultProductStockPendingCreditTtlMs = String(Math.max(60 * 1000, Number(process.env.PRODUCT_STOCK_PENDING_CREDIT_TTL_MS || 30 * 60 * 1000) || 30 * 60 * 1000));
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        [
+            'proxy', defaultProxy,
+            'order_proxy', defaultOrderProxy,
+            'register_proxy', defaultRegisterProxy,
+            'registration_mode', defaultRegistrationMode,
+            'browser_headful', defaultBrowserHeadful,
+            'admin_password_hash', createPasswordHash(DEFAULT_ADMIN_PASSWORD),
+            'admin_password_version', '1',
+            'max_concurrent_activations', '1',
+            'max_background_concurrent', '1',
+            'maintenance_mode', '0',
+            'maintenance_mode_drain', '0',
+            'pool_email_enabled', '0',
+            'pool_email_imap_host', 'outlook.office365.com',
+            'pool_email_include_junk', '1',
+            'random_email_domain', 'chiyiyi.cloud',
+            'email_source', 'random',
+            'inbox_api_base', 'https://temp-email-api.jzqkwl.com',
+            'inbox_email_domain', '',
+            'inbox_email_domains', ''
+        ]
+    );
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        [
+            'register_session_addon_mode', defaultRegisterSessionAddonMode,
+            'prebuild_checkout_link_in_register', defaultPrebuildCheckoutLinkInRegister,
+            'order_proxy_expected_country', defaultOrderProxyExpectedCountry,
+            'checkout_billing_country', defaultCheckoutBillingCountry,
+            'checkout_billing_currency', defaultCheckoutBillingCurrency,
+            'checkout_link_kind', defaultCheckoutLinkKind,
+            'paypal_signup_email_strategy', defaultPaypalSignupEmailStrategy,
+            'payment_network_mode', defaultPaymentNetworkMode
+        ]
+    );
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        [
+            'auto_product_protocol_repair', defaultAutoProductProtocolRepair,
+            'auto_product_protocol_repair_workers', defaultAutoProductProtocolRepairWorkers,
+            'product_candidate_pool_enabled', defaultProductCandidatePoolEnabled,
+            'product_candidate_amount_precheck_enabled', defaultProductCandidateAmountPrecheckEnabled,
+            'product_stock_controller_mode', 'off',
+            'product_stock_counting_mode', normalizeProductStockCountingMode(process.env.PRODUCT_STOCK_COUNTING_MODE || 'balanced'),
+            'product_stock_target_ready', defaultProductStockTargetReady,
+            'product_candidate_target_prepared', defaultProductCandidateTargetPrepared,
+            'product_stock_auto_prepare_candidates', '1',
+            'product_stock_auto_generate', '1',
+            'product_stock_pending_credit_ttl_ms', defaultProductStockPendingCreditTtlMs
+        ]
+    );
+
+    // 「补 RT」是否允许走浏览器（兜底开关）。默认 0 = 关闭，admin 后台点「补 RT」会拒绝执行
+    // 仅在需要应急时手动开启，开完记得关回去
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        ['protocol_browser_fallback', '0']
+    );
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        ['pool_email_api_enabled', defaultPoolEmailApiEnabled]
+    );
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        [
+            'pool_email_master_imap_enabled', defaultPoolMasterImapEnabled,
+            'pool_email_master_imap_host', String(process.env.POOL_EMAIL_MASTER_IMAP_HOST || process.env.X9_IMAP_HOST || 'imap.mail.me.com').trim() || 'imap.mail.me.com',
+            'pool_email_master_imap_port', String(process.env.POOL_EMAIL_MASTER_IMAP_PORT || process.env.X9_IMAP_PORT || '993').trim() || '993',
+            'pool_email_master_imap_user', String(process.env.POOL_EMAIL_MASTER_IMAP_USER || process.env.X9_IMAP_USER || '').trim(),
+            'pool_email_master_imap_password', String(process.env.POOL_EMAIL_MASTER_IMAP_PASSWORD || process.env.X9_IMAP_PASS || ''),
+            'pool_email_master_imap_folder', String(process.env.POOL_EMAIL_MASTER_IMAP_FOLDER || process.env.X9_IMAP_FOLDER || 'INBOX').trim() || 'INBOX',
+            'pool_email_master_imap_latest_n', String(process.env.POOL_EMAIL_MASTER_IMAP_LATEST_N || process.env.X9_IMAP_LATEST_N || '120').trim() || '120'
+        ]
+    );
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        [
+            'pool_email_master_mode', defaultPoolMasterMode,
+            'pool_email_gmail_user', String(process.env.POOL_EMAIL_GMAIL_USER || '').trim(),
+            'pool_email_gmail_client_id', String(process.env.POOL_EMAIL_GMAIL_CLIENT_ID || '').trim(),
+            'pool_email_gmail_client_secret', String(process.env.POOL_EMAIL_GMAIL_CLIENT_SECRET || ''),
+            'pool_email_gmail_refresh_token', String(process.env.POOL_EMAIL_GMAIL_REFRESH_TOKEN || ''),
+            'pool_email_gmail_query', String(process.env.POOL_EMAIL_GMAIL_QUERY || 'newer_than:7d').trim() || 'newer_than:7d',
+            'pool_email_gmail_watch_topic', String(process.env.POOL_EMAIL_GMAIL_WATCH_TOPIC || '').trim(),
+            'pool_email_gmail_pubsub_token', String(process.env.POOL_EMAIL_GMAIL_PUBSUB_TOKEN || '').trim(),
+            'pool_email_gmail_history_id', '',
+            'pool_email_gmail_watch_expiration', '',
+            'pool_email_gmail_last_watch_at', '',
+            'pool_email_gmail_last_push_at', ''
+        ]
+    );
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        [
+            'supplier_warehouse_base_url', '',
+            'supplier_warehouse_username', '',
+            'supplier_warehouse_password', '',
+            'supplier_warehouse_auto_upload', '0',
+            'supplier_warehouse_access_token', '',
+            'supplier_warehouse_token_expires_at', ''
+        ]
+    );
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        [
+            'cloudmail_enabled', String(process.env.CLOUDMAIL_ENABLED || '').trim() === '1' ? '1' : '0',
+            'cloudmail_base_url', String(process.env.CLOUDMAIL_BASE_URL || '').trim().replace(/\/+$/, ''),
+            'cloudmail_public_token', String(process.env.CLOUDMAIL_PUBLIC_TOKEN || '').trim(),
+            'cloudmail_admin_email', String(process.env.CLOUDMAIL_ADMIN_EMAIL || '').trim(),
+            'cloudmail_admin_password', String(process.env.CLOUDMAIL_ADMIN_PASSWORD || ''),
+            'cloudmail_domain', normalizeEmailDomainConfig(process.env.CLOUDMAIL_DOMAIN || ''),
+            'cloudmail_subdomain', normalizeCloudmailSubdomainConfig(process.env.CLOUDMAIL_SUBDOMAIN || '', process.env.CLOUDMAIL_DOMAIN || '')
+        ]
+    );
+}
+
+async function hasColumn(tableName, columnName) {
+    const rows = await runQuery(
+        `SELECT COUNT(*) AS count
+         FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = ?
+           AND TABLE_NAME = ?
+           AND COLUMN_NAME = ?`,
+        [DB_NAME, tableName, columnName]
+    );
+
+    return Number(rows[0]?.count || 0) > 0;
+}
+
+async function ensureColumn(tableName, columnName, columnDefinition) {
+    if (await hasColumn(tableName, columnName)) {
+        return false;
+    }
+
+    await runQuery(`ALTER TABLE \`${tableName}\` ADD COLUMN \`${columnName}\` ${columnDefinition}`);
+    return true;
+}
+
+async function ensureIndex(tableName, indexName, columnNames) {
+    const rows = await runQuery(
+        `SELECT COLUMN_NAME
+         FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = ?
+           AND TABLE_NAME = ?
+           AND INDEX_NAME = ?
+         ORDER BY SEQ_IN_INDEX`,
+        [DB_NAME, tableName, indexName]
+    );
+    const existingColumns = rows.map((row) => String(row.COLUMN_NAME || ''));
+    const expectedColumns = columnNames.map((column) => String(column || ''));
+    if (existingColumns.length === expectedColumns.length
+        && existingColumns.every((column, index) => column === expectedColumns[index])) {
+        return false;
+    }
+
+    if (existingColumns.length > 0) {
+        await runQuery(`DROP INDEX \`${indexName}\` ON \`${tableName}\``);
+    }
+    await runQuery(
+        `ALTER TABLE \`${tableName}\` ADD INDEX \`${indexName}\` (${expectedColumns.map((column) => `\`${column}\``).join(', ')})`
+    );
+    return true;
+}
+
+async function ensureLegacyColumns() {
+    await ensureColumn('app_config', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('app_config', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+
+    await ensureColumn('phone_assets', 'sms_api_key', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('phone_assets', 'usage_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('phone_assets', 'success_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('phone_assets', 'sms_no_code_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('phone_assets', 'paypal_rejected_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('phone_assets', 'sort_order', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('phone_assets', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('phone_assets', 'status', "VARCHAR(32) NOT NULL DEFAULT '正常'");
+    await ensureColumn('phone_assets', 'in_use', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('phone_assets', 'locked_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('phone_assets', 'locked_by', 'VARCHAR(64) NULL DEFAULT NULL');
+    await ensureColumn('phone_assets', 'last_reserved_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('phone_assets', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('phone_assets', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+
+    await ensureColumn('card_assets', 'card_expiry', "VARCHAR(16) NOT NULL DEFAULT ''");
+    await ensureColumn('card_assets', 'card_cvc', "VARCHAR(16) NOT NULL DEFAULT ''");
+    await ensureColumn('card_assets', 'card_holder_name', "VARCHAR(128) NOT NULL DEFAULT ''");
+    await ensureColumn('card_assets', 'billing_address', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('card_assets', 'billing_city', "VARCHAR(128) NOT NULL DEFAULT ''");
+    await ensureColumn('card_assets', 'billing_state', "VARCHAR(64) NOT NULL DEFAULT ''");
+    await ensureColumn('card_assets', 'billing_zip', "VARCHAR(32) NOT NULL DEFAULT ''");
+    await ensureColumn('card_assets', 'billing_country', "VARCHAR(8) NOT NULL DEFAULT ''");
+    await ensureColumn('card_assets', 'usage_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('card_assets', 'success_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('card_assets', 'sort_order', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('card_assets', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('card_assets', 'status', "VARCHAR(32) NOT NULL DEFAULT '正常'");
+    await ensureColumn('card_assets', 'in_use', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('card_assets', 'locked_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('card_assets', 'locked_by', 'VARCHAR(64) NULL DEFAULT NULL');
+    await ensureColumn('card_assets', 'last_reserved_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('card_assets', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('card_assets', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+
+    await ensureIndex('phone_assets', 'idx_phone_assets_pick', ['is_active', 'in_use', 'locked_at', 'usage_count', 'paypal_rejected_count', 'last_reserved_at']);
+    await ensureIndex('card_assets', 'idx_card_assets_pick', ['is_active', 'in_use', 'locked_at', 'usage_count', 'last_reserved_at']);
+
+    await ensureColumn('cdk_codes', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('cdk_codes', 'shipped_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('cdk_codes', 'used_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('cdk_codes', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('cdk_codes', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+    await ensureColumn('cdk_codes', 'type', "VARCHAR(16) NOT NULL DEFAULT '自助'");
+
+    await ensureColumn('task_logs', 'token_preview', "VARCHAR(64) NOT NULL DEFAULT ''");
+    await ensureColumn('task_logs', 'phone', 'VARCHAR(32) NULL');
+    await ensureColumn('task_logs', 'cdk_code', 'VARCHAR(32) NULL');
+    await ensureColumn('task_logs', 'card_last4', 'VARCHAR(4) NULL');
+    await ensureColumn('task_logs', 'status', "VARCHAR(32) NOT NULL DEFAULT 'running'");
+    await ensureColumn('task_logs', 'message', 'VARCHAR(255) NULL');
+    await ensureColumn('task_logs', 'progress', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('task_logs', 'display_time', "VARCHAR(64) NOT NULL DEFAULT ''");
+    await ensureColumn('task_logs', 'raw_output', 'MEDIUMTEXT NULL');
+    await ensureColumn('task_logs', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('task_logs', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+
+    await ensureColumn('product_assets', 'password', 'VARCHAR(255) NULL');
+    await ensureColumn('pool_emails', 'client_id', "VARCHAR(128) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_emails', 'refresh_token', 'TEXT NULL');
+    await ensureColumn('pool_emails', 'product_success', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'product_success_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'no_promo', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'no_promo_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'mother_registered', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'mother_registered_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'mother_password', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_emails', 'mother_mfa_link', 'TEXT NULL');
+    await ensureColumn('pool_emails', 'mother_exported', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'mother_exported_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'mother_login_verified', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'mother_login_verified_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'mother_register_fail_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'mother_register_last_error', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_emails', 'mother_register_failed_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'mother_register_cooldown_until', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'codex_usage_limit_type', "VARCHAR(16) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_emails', 'codex_usage_limit_marked', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'codex_usage_limit_checked_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'split_mother', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'split_child', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'split_parent_id', 'BIGINT UNSIGNED NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'split_parent_email', 'VARCHAR(255) NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'split_index', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('pool_emails', 'split_created_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'code_resource_key', "CHAR(64) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_emails', 'pool_email_source', "VARCHAR(32) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_emails', 'pool_email_requested_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_emails', 'pool_email_expires_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureIndex('pool_emails', 'idx_pool_emails_split_parent', ['split_parent_id', 'split_child', 'split_index']);
+    await ensureIndex('pool_emails', 'idx_pool_emails_code_resource', ['code_resource_key', 'in_use', 'locked_at']);
+    await ensureIndex('pool_emails', 'idx_pool_emails_source_expire', ['pool_email_source', 'pool_email_expires_at', 'registered', 'mother_registered', 'in_use']);
+    await runExecute(
+        `UPDATE pool_emails
+         SET split_mother = 1
+         WHERE is_active = 1
+           AND COALESCE(split_child, 0) = 0
+           AND COALESCE(split_mother, 0) = 0`
+    );
+    await runExecute(
+        `UPDATE pool_emails
+         SET code_resource_key = SHA2(TRIM(password), 256)
+         WHERE (code_resource_key IS NULL OR code_resource_key = '')
+           AND (LOWER(TRIM(password)) LIKE 'http://%' OR LOWER(TRIM(password)) LIKE 'https://%')`
+    );
+    await runExecute(
+        `UPDATE pool_emails
+            SET pool_email_source = 'smsbower',
+                pool_email_requested_at = COALESCE(pool_email_requested_at, created_at, CURRENT_TIMESTAMP),
+                pool_email_expires_at = COALESCE(pool_email_expires_at, TIMESTAMPADD(MINUTE, 25, COALESCE(pool_email_requested_at, created_at, CURRENT_TIMESTAMP)))
+          WHERE (pool_email_source IS NULL OR pool_email_source = '')
+            AND LOWER(TRIM(password)) LIKE 'http%'
+            AND LOWER(TRIM(password)) REGEXP 'smsbower\.'`
+    );
+
+    await runExecute(
+        `CREATE TABLE IF NOT EXISTS pool_email_code_resource_locks (
+            resource_key CHAR(64) NOT NULL PRIMARY KEY,
+            pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
+            locked_by VARCHAR(64) NULL DEFAULT NULL,
+            locked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            KEY idx_pool_email_code_resource_locks_pool_email (pool_email_id),
+            KEY idx_pool_email_code_resource_locks_locked_at (locked_at)
+         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+    );
+
+    await runExecute(
+        `CREATE TABLE IF NOT EXISTS sub_account_pool (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            source_pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
+            email VARCHAR(255) NOT NULL,
+            password VARCHAR(255) NOT NULL DEFAULT '',
+            mfa_link TEXT NULL,
+            usage_limit_type VARCHAR(16) NOT NULL DEFAULT 'monthly',
+            usage_limit_marked TINYINT(1) NOT NULL DEFAULT 0,
+            login_verified TINYINT(1) NOT NULL DEFAULT 0,
+            source_registered_at TIMESTAMP NULL DEFAULT NULL,
+            exported TINYINT(1) NOT NULL DEFAULT 0,
+            exported_at TIMESTAMP NULL DEFAULT NULL,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uniq_sub_account_pool_email (email),
+            KEY idx_sub_account_pool_source (source_pool_email_id),
+            KEY idx_sub_account_pool_export (is_active, exported, id)
+         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+    );
+    await ensureColumn('sub_account_pool', 'source_pool_email_id', 'BIGINT UNSIGNED NULL DEFAULT NULL');
+    await ensureColumn('sub_account_pool', 'email', 'VARCHAR(255) NOT NULL');
+    await ensureColumn('sub_account_pool', 'password', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('sub_account_pool', 'mfa_link', 'TEXT NULL');
+    await ensureColumn('sub_account_pool', 'usage_limit_type', "VARCHAR(16) NOT NULL DEFAULT 'monthly'");
+    await ensureColumn('sub_account_pool', 'usage_limit_marked', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('sub_account_pool', 'login_verified', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('sub_account_pool', 'source_registered_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('sub_account_pool', 'exported', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('sub_account_pool', 'exported_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('sub_account_pool', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('sub_account_pool', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('sub_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+    await ensureIndex('sub_account_pool', 'idx_sub_account_pool_source', ['source_pool_email_id']);
+    await ensureIndex('sub_account_pool', 'idx_sub_account_pool_export', ['is_active', 'exported', 'id']);
+
+    await runExecute(
+        `CREATE TABLE IF NOT EXISTS mother_account_pool (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            source_pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
+            email VARCHAR(255) NOT NULL,
+            password VARCHAR(255) NOT NULL DEFAULT '',
+            mfa_link TEXT NULL,
+            usage_limit_type VARCHAR(16) NOT NULL DEFAULT 'weekly',
+            usage_limit_marked TINYINT(1) NOT NULL DEFAULT 1,
+            login_verified TINYINT(1) NOT NULL DEFAULT 0,
+            source_registered_at TIMESTAMP NULL DEFAULT NULL,
+            exported TINYINT(1) NOT NULL DEFAULT 0,
+            exported_at TIMESTAMP NULL DEFAULT NULL,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uniq_mother_account_pool_email (email),
+            KEY idx_mother_account_pool_source (source_pool_email_id),
+            KEY idx_mother_account_pool_export (is_active, exported, id)
+         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+    );
+    await ensureColumn('mother_account_pool', 'source_pool_email_id', 'BIGINT UNSIGNED NULL DEFAULT NULL');
+    await ensureColumn('mother_account_pool', 'email', 'VARCHAR(255) NOT NULL');
+    await ensureColumn('mother_account_pool', 'password', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('mother_account_pool', 'mfa_link', 'TEXT NULL');
+    await ensureColumn('mother_account_pool', 'usage_limit_type', "VARCHAR(16) NOT NULL DEFAULT 'weekly'");
+    await ensureColumn('mother_account_pool', 'usage_limit_marked', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('mother_account_pool', 'login_verified', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('mother_account_pool', 'source_registered_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('mother_account_pool', 'exported', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('mother_account_pool', 'exported_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('mother_account_pool', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('mother_account_pool', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('mother_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+    await ensureIndex('mother_account_pool', 'idx_mother_account_pool_source', ['source_pool_email_id']);
+    await ensureIndex('mother_account_pool', 'idx_mother_account_pool_export', ['is_active', 'exported', 'id']);
+
+    await ensureColumn('product_assets', 'imap_key', 'VARCHAR(64) NULL');
+    await ensureColumn('product_assets', 'claimed_cdk', 'VARCHAR(32) NULL');
+    await ensureColumn('product_assets', 'token', 'TEXT NULL');
+    await ensureColumn('product_assets', 'refresh_token', 'TEXT NULL');
+    await ensureColumn('product_assets', 'session_token', 'TEXT NULL');
+    await ensureColumn('product_assets', 'account_id', 'VARCHAR(128) NULL');
+    await ensureColumn('product_assets', 'token_issued_at', 'BIGINT NULL');
+    await ensureColumn('product_assets', 'token_expires_at', 'BIGINT NULL');
+    await ensureColumn('product_assets', 'session_file_path', 'VARCHAR(512) NULL');
+    await ensureColumn('product_assets', 'file_path', 'VARCHAR(512) NULL');
+    await ensureColumn('product_assets', 'status', "VARCHAR(32) NOT NULL DEFAULT '正常'");
+    await ensureColumn('product_assets', 'plus_confirmed', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('product_assets', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('product_assets', 'shipped', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('product_assets', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('product_assets', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+    await runExecute(
+        `UPDATE product_assets
+         SET status = '待协议'
+         WHERE status = '正常'
+           AND COALESCE(TRIM(file_path), '') = ''
+           AND COALESCE(shipped, 0) = 0`
+    );
+
+    await ensureColumn('product_account_candidates', 'email', 'VARCHAR(255) NOT NULL');
+    await ensureColumn('product_account_candidates', 'password', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('product_account_candidates', 'access_token', 'MEDIUMTEXT NULL');
+    await ensureColumn('product_account_candidates', 'session_json', 'MEDIUMTEXT NULL');
+    await ensureColumn('product_account_candidates', 'session_artifact_path', "VARCHAR(512) NOT NULL DEFAULT ''");
+    await ensureColumn('product_account_candidates', 'prebuilt_paypal_url', 'TEXT NULL');
+    await ensureColumn('product_account_candidates', 'email_source', "VARCHAR(32) NOT NULL DEFAULT ''");
+    await ensureColumn('product_account_candidates', 'pool_email_id', 'BIGINT UNSIGNED NOT NULL DEFAULT 0');
+    await ensureColumn('product_account_candidates', 'pool_email', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('product_account_candidates', 'pool_email_api_url', 'TEXT NULL');
+    await ensureColumn('product_account_candidates', 'inbox_jwt', 'TEXT NULL');
+    await ensureColumn('product_account_candidates', 'inbox_api_base', "VARCHAR(512) NOT NULL DEFAULT ''");
+    await ensureColumn('product_account_candidates', 'cloudmail_enabled', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('product_account_candidates', 'status', "VARCHAR(32) NOT NULL DEFAULT 'prepared'");
+    await ensureColumn('product_account_candidates', 'reserved_by', "VARCHAR(128) NOT NULL DEFAULT ''");
+    await ensureColumn('product_account_candidates', 'reserved_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('product_account_candidates', 'used_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('product_account_candidates', 'expires_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('product_account_candidates', 'attempt_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('product_account_candidates', 'last_error', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('product_account_candidates', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('product_account_candidates', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+
+    await ensureColumn('runtime_resource_scores', 'resource_type', 'VARCHAR(32) NOT NULL');
+    await ensureColumn('runtime_resource_scores', 'resource_key', 'VARCHAR(255) NOT NULL');
+    await ensureColumn('runtime_resource_scores', 'resource_label', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('runtime_resource_scores', 'success_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('runtime_resource_scores', 'failure_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('runtime_resource_scores', 'last_outcome', "VARCHAR(32) NOT NULL DEFAULT ''");
+    await ensureColumn('runtime_resource_scores', 'last_reason', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('runtime_resource_scores', 'score', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('runtime_resource_scores', 'cooldown_until', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('runtime_resource_scores', 'in_use', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('runtime_resource_scores', 'locked_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('runtime_resource_scores', 'locked_by', 'VARCHAR(128) NULL DEFAULT NULL');
+    await ensureColumn('runtime_resource_scores', 'last_reserved_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('runtime_resource_scores', 'last_success_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('runtime_resource_scores', 'last_failure_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('runtime_resource_scores', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('runtime_resource_scores', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+    await ensureIndex('runtime_resource_scores', 'idx_runtime_resource_scores_lock', ['resource_type', 'in_use', 'locked_at', 'cooldown_until']);
+
+}
+
+async function syncPoolEmailProductSuccessFlags() {
+    await runExecute(
+        `UPDATE pool_emails pe
+         INNER JOIN product_assets p
+            ON LOWER(p.email) = LOWER(pe.email)
+           AND COALESCE(p.plus_confirmed, 0) = 1
+         SET pe.product_success = 1,
+             pe.product_success_at = COALESCE(pe.product_success_at, p.created_at, CURRENT_TIMESTAMP),
+             pe.in_use = 0,
+             pe.locked_at = NULL,
+             pe.locked_by = NULL
+         WHERE pe.product_success = 0`
+    );
+}
+
+async function syncProductPlusConfirmedFlags() {
+    await runExecute(
+        `UPDATE product_assets
+         SET plus_confirmed = 1
+         WHERE COALESCE(plus_confirmed, 0) = 0
+           AND status = '待协议'`
+    );
+    await runExecute(
+        `UPDATE product_assets p
+         INNER JOIN pool_emails pe
+            ON LOWER(pe.email) = LOWER(p.email)
+           AND pe.product_success = 1
+         SET p.plus_confirmed = 1
+         WHERE COALESCE(p.plus_confirmed, 0) = 0`
+    );
+    const rows = await runQuery(
+        `SELECT config_value
+         FROM app_config
+         WHERE config_key = 'product_plus_confirmed_legacy_backfill_done'
+         LIMIT 1`
+    );
+    if (String(rows[0]?.config_value || '') !== '1') {
+        await runExecute(
+            `UPDATE product_assets
+             SET plus_confirmed = 1
+             WHERE COALESCE(plus_confirmed, 0) = 0
+               AND status = '正常'
+               AND COALESCE(TRIM(file_path), '') <> ''`
+        );
+        await setAppConfigValue('product_plus_confirmed_legacy_backfill_done', '1');
+    }
+}
+
+function normalizeProductAccountCandidateRow(row) {
+    if (!row) {
+        return null;
+    }
+    return {
+        id: Number(row.id || 0),
+        email: String(row.email || ''),
+        password: String(row.password || ''),
+        accessToken: String(row.access_token || ''),
+        sessionJson: String(row.session_json || ''),
+        sessionArtifactPath: String(row.session_artifact_path || ''),
+        prebuiltPayPalUrl: String(row.prebuilt_paypal_url || ''),
+        emailSource: String(row.email_source || ''),
+        poolEmailId: Number(row.pool_email_id || 0),
+        poolEmail: String(row.pool_email || ''),
+        poolEmailApiUrl: String(row.pool_email_api_url || ''),
+        inboxJwt: String(row.inbox_jwt || ''),
+        inboxApiBase: String(row.inbox_api_base || ''),
+        cloudmailEnabled: Boolean(Number(row.cloudmail_enabled || 0)),
+        status: String(row.status || ''),
+        reservedBy: String(row.reserved_by || ''),
+        reservedAt: row.reserved_at || null,
+        usedAt: row.used_at || null,
+        expiresAt: row.expires_at || null,
+        attemptCount: Number(row.attempt_count || 0),
+        lastError: String(row.last_error || ''),
+        createdAt: row.created_at || null,
+        updatedAt: row.updated_at || null
+    };
+}
+
+async function upsertProductAccountCandidate(candidate = {}) {
+    const email = String(candidate.email || '').trim().toLowerCase();
+    if (!email) {
+        throw new Error('候选账号缺少 email');
+    }
+    const expiresAt = candidate.expiresAt
+        ? new Date(candidate.expiresAt)
+        : new Date(Date.now() + Math.max(5 * 60 * 1000, Number(process.env.PRODUCT_CANDIDATE_TTL_MS || 20 * 60 * 1000) || 20 * 60 * 1000));
+    await runExecute(
+        `INSERT INTO product_account_candidates
+            (email, password, access_token, session_json, session_artifact_path, prebuilt_paypal_url, email_source,
+             pool_email_id, pool_email, pool_email_api_url, inbox_jwt, inbox_api_base,
+             cloudmail_enabled, status, reserved_by, reserved_at, used_at, expires_at,
+             attempt_count, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', '', NULL, NULL, ?, 0, '')
+         ON DUPLICATE KEY UPDATE
+             password = VALUES(password),
+             access_token = VALUES(access_token),
+             session_json = VALUES(session_json),
+             session_artifact_path = VALUES(session_artifact_path),
+             prebuilt_paypal_url = VALUES(prebuilt_paypal_url),
+             email_source = VALUES(email_source),
+             pool_email_id = VALUES(pool_email_id),
+             pool_email = VALUES(pool_email),
+             pool_email_api_url = VALUES(pool_email_api_url),
+             inbox_jwt = VALUES(inbox_jwt),
+             inbox_api_base = VALUES(inbox_api_base),
+             cloudmail_enabled = VALUES(cloudmail_enabled),
+             status = 'prepared',
+             reserved_by = '',
+             reserved_at = NULL,
+             used_at = NULL,
+             expires_at = VALUES(expires_at),
+             attempt_count = 0,
+             last_error = ''`,
+        [
+            email,
+            String(candidate.password || ''),
+            String(candidate.accessToken || candidate.access_token || ''),
+            typeof candidate.sessionJson === 'string'
+                ? candidate.sessionJson
+                : JSON.stringify(candidate.sessionData || candidate.session || candidate.session_json || {}),
+            String(candidate.sessionArtifactPath || candidate.session_artifact_path || ''),
+            String(candidate.prebuiltPayPalUrl || candidate.prebuilt_paypal_url || ''),
+            String(candidate.emailSource || candidate.email_source || ''),
+            Number(candidate.poolEmailId || candidate.pool_email_id || 0) || 0,
+            String(candidate.poolEmail || candidate.pool_email || ''),
+            String(candidate.poolEmailApiUrl || candidate.pool_email_api_url || ''),
+            String(candidate.inboxJwt || candidate.inbox_jwt || ''),
+            String(candidate.inboxApiBase || candidate.inbox_api_base || ''),
+            candidate.cloudmailEnabled || candidate.cloudmail_enabled ? 1 : 0,
+            expiresAt
+        ]
+    );
+    const rows = await runQuery(
+        `SELECT *
+         FROM product_account_candidates
+         WHERE email = ?
+         LIMIT 1`,
+        [email]
+    );
+    return normalizeProductAccountCandidateRow(rows[0]);
+}
+
+async function getProductAccountCandidateStats() {
+    const rows = await runQuery(
+        `SELECT
+            COUNT(*) AS total,
+            COALESCE(SUM(
+                status = 'prepared'
+                AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+                AND COALESCE(access_token, '') <> ''
+                AND COALESCE(prebuilt_paypal_url, '') <> ''
+            ), 0) AS prepared,
+            COALESCE(SUM(status = 'prepared' AND expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP), 0) AS expired,
+            COALESCE(SUM(status = 'reserved'), 0) AS reserved,
+            COALESCE(SUM(status = 'used'), 0) AS used,
+            COALESCE(SUM(status = 'failed'), 0) AS failed,
+            COALESCE(SUM(status = 'prepared' AND last_error LIKE 'payment-transient:%'), 0) AS payment_transient,
+            COALESCE(SUM(status = 'failed' AND (
+                last_error LIKE '%AMOUNT_VALIDATION_FAILED%'
+                OR last_error LIKE '%0 元资格%'
+                OR last_error LIKE '%无 0 元资格%'
+                OR last_error LIKE '%no_promo%'
+            )), 0) AS no_promo
+         FROM product_account_candidates`
+    );
+    const row = rows[0] || {};
+    return {
+        total: Number(row.total || 0),
+        prepared: Number(row.prepared || 0),
+        expired: Number(row.expired || 0),
+        reserved: Number(row.reserved || 0),
+        used: Number(row.used || 0),
+        failed: Number(row.failed || 0),
+        paymentTransient: Number(row.payment_transient || 0),
+        noPromo: Number(row.no_promo || 0)
+    };
+}
+
+async function getProductStockStats(options = {}) {
+    const pendingCreditTtlMs = Math.max(
+        60 * 1000,
+        Number(options.pendingCreditTtlMs || process.env.PRODUCT_STOCK_PENDING_CREDIT_TTL_MS || 30 * 60 * 1000) || 30 * 60 * 1000
+    );
+    const stockCountingMode = normalizeProductStockCountingMode(
+        options.stockCountingMode
+        || options.stock_counting_mode
+        || process.env.PRODUCT_STOCK_COUNTING_MODE
+        || 'balanced'
+    );
+    const pendingCreditSince = new Date(Date.now() - pendingCreditTtlMs);
+    const rows = await runQuery(
+        `SELECT
+            COUNT(*) AS total,
+            COALESCE(SUM(COALESCE(plus_confirmed, 0) = 1 AND COALESCE(is_active, 1) = 1 AND COALESCE(shipped, 0) = 0), 0) AS plus_confirmed,
+            COALESCE(SUM(COALESCE(plus_confirmed, 0) = 1 AND status = '正常' AND COALESCE(TRIM(file_path), '') <> '' AND COALESCE(is_active, 1) = 1 AND COALESCE(shipped, 0) = 0), 0) AS ready,
+            COALESCE(SUM(COALESCE(plus_confirmed, 0) = 1 AND status = '待协议' AND COALESCE(is_active, 1) = 1 AND COALESCE(shipped, 0) = 0), 0) AS pending_protocol,
+            COALESCE(SUM(COALESCE(plus_confirmed, 0) = 1 AND status = '待协议' AND COALESCE(is_active, 1) = 1 AND COALESCE(shipped, 0) = 0 AND created_at >= ?), 0) AS pending_protocol_recent,
+            COALESCE(SUM(status = '封禁'), 0) AS disabled,
+            COALESCE(SUM(COALESCE(shipped, 0) = 1), 0) AS shipped
+         FROM product_assets`,
+        [pendingCreditSince]
+    );
+    const row = rows[0] || {};
+    const pendingProtocol = Number(row.pending_protocol || 0);
+    const pendingProtocolRecent = Number(row.pending_protocol_recent || 0);
+    const pendingProtocolCredited = stockCountingMode === 'strict'
+        ? 0
+        : (stockCountingMode === 'loose' ? pendingProtocol : pendingProtocolRecent);
+    return {
+        total: Number(row.total || 0),
+        plusConfirmed: Number(row.plus_confirmed || 0),
+        ready: Number(row.ready || 0),
+        pendingProtocol,
+        pendingProtocolRecent,
+        pendingProtocolCredited,
+        disabled: Number(row.disabled || 0),
+        shipped: Number(row.shipped || 0),
+        pendingCreditTtlMs,
+        stockCountingMode
+    };
+}
+
+async function reserveProductAccountCandidate(ownerKey, options = {}) {
+    const owner = String(ownerKey || '').trim().slice(0, 128);
+    if (!owner) {
+        throw new Error('候选账号预留缺少 ownerKey');
+    }
+    const excludedCandidateIds = [...new Set(
+        (Array.isArray(options.excludedCandidateIds || options.excluded_candidate_ids)
+            ? (options.excludedCandidateIds || options.excluded_candidate_ids)
+            : [])
+            .map((id) => Number(id))
+            .filter((id) => Number.isInteger(id) && id > 0)
+    )];
+    const excludedSql = excludedCandidateIds.length
+        ? ` AND id NOT IN (${excludedCandidateIds.map(() => '?').join(', ')})`
+        : '';
+    const now = new Date();
+    return withTransaction(async (connection) => {
+        const rows = await runQuery(
+            `SELECT *
+             FROM product_account_candidates
+             WHERE status = 'prepared'
+               AND (expires_at IS NULL OR expires_at > ?)
+               AND COALESCE(access_token, '') <> ''
+               AND COALESCE(prebuilt_paypal_url, '') <> ''
+               ${excludedSql}
+             ORDER BY id ASC
+             LIMIT 1
+             FOR UPDATE`,
+            [now, ...excludedCandidateIds],
+            { connection }
+        );
+        const row = rows[0];
+        if (!row) {
+            return null;
+        }
+        await runExecute(
+            `UPDATE product_account_candidates
+             SET status = 'reserved',
+                 reserved_by = ?,
+                 reserved_at = ?,
+                 attempt_count = attempt_count + 1
+             WHERE id = ?`,
+            [owner, now, row.id],
+            { connection }
+        );
+        return normalizeProductAccountCandidateRow({
+            ...row,
+            status: 'reserved',
+            reserved_by: owner,
+            reserved_at: now,
+            attempt_count: Number(row.attempt_count || 0) + 1
+        });
+    });
+}
+
+async function markProductAccountCandidateUsed(candidateId) {
+    const id = Number(candidateId || 0);
+    if (!id) {
+        return false;
+    }
+    const result = await runExecute(
+        `UPDATE product_account_candidates
+         SET status = 'used',
+             used_at = CURRENT_TIMESTAMP,
+             reserved_by = '',
+             reserved_at = NULL
+         WHERE id = ?`,
+        [id]
+    );
+    return Number(result.affectedRows || 0) > 0;
+}
+
+async function releaseProductAccountCandidate(candidateId, options = {}) {
+    const id = Number(candidateId || 0);
+    if (!id) {
+        return false;
+    }
+    const failed = Boolean(options.failed);
+    const nextStatus = failed ? 'failed' : 'prepared';
+    const failureCode = String(options.failureCode || options.failure_code || '').trim();
+    const lastError = options.error
+        ? `${failureCode ? `${failureCode}: ` : ''}${String(options.error)}`
+        : null;
+    const result = await runExecute(
+        `UPDATE product_account_candidates
+         SET status = ?,
+             reserved_by = '',
+             reserved_at = NULL,
+             last_error = COALESCE(?, last_error)
+         WHERE id = ?`,
+        [
+            nextStatus,
+            lastError ? lastError.slice(0, 255) : null,
+            id
+        ]
+    );
+    return Number(result.affectedRows || 0) > 0;
+}
+
+function normalizeRuntimeResourceScoreInput(input = {}) {
+    const resourceType = String(input.resourceType || input.resource_type || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .slice(0, 32);
+    const resourceKey = String(input.resourceKey || input.resource_key || '')
+        .trim()
+        .slice(0, 255);
+    if (!resourceType || !resourceKey) {
+        return null;
+    }
+
+    const outcomeRaw = String(input.outcome || '').trim().toLowerCase();
+    const outcome = outcomeRaw === 'success' ? 'success' : 'failure';
+    const cooldownMs = Math.max(0, Number(input.cooldownMs || input.cooldown_ms || 0) || 0);
+    const rawScoreDelta = input.scoreDelta ?? input.score_delta;
+    const scoreDelta = Number.isFinite(Number(rawScoreDelta))
+        ? Number(rawScoreDelta)
+        : (outcome === 'success' ? 5 : -10);
+
+    return {
+        resourceType,
+        resourceKey,
+        resourceLabel: String(input.resourceLabel || input.resource_label || '').trim().slice(0, 255),
+        outcome,
+        reason: String(input.reason || '').trim().slice(0, 255),
+        cooldownUntil: outcome === 'failure' && cooldownMs > 0
+            ? new Date(Date.now() + cooldownMs)
+            : null,
+        scoreDelta: Math.max(-100, Math.min(100, Math.round(scoreDelta)))
+    };
+}
+
+function normalizeRuntimeResourceScoreRow(row) {
+    if (!row) {
+        return null;
+    }
+    return {
+        id: Number(row.id || 0),
+        resourceType: String(row.resource_type || ''),
+        resourceKey: String(row.resource_key || ''),
+        resourceLabel: String(row.resource_label || ''),
+        successCount: Number(row.success_count || 0),
+        failureCount: Number(row.failure_count || 0),
+        lastOutcome: String(row.last_outcome || ''),
+        lastReason: String(row.last_reason || ''),
+        score: Number(row.score || 0),
+        cooldownUntil: row.cooldown_until || null,
+        lastSuccessAt: row.last_success_at || null,
+        lastFailureAt: row.last_failure_at || null,
+        createdAt: row.created_at || null,
+        updatedAt: row.updated_at || null
+    };
+}
+
+async function recordRuntimeResourceOutcome(input = {}) {
+    const normalized = normalizeRuntimeResourceScoreInput(input);
+    if (!normalized) {
+        return null;
+    }
+
+    const successCount = normalized.outcome === 'success' ? 1 : 0;
+    const failureCount = normalized.outcome === 'failure' ? 1 : 0;
+    const now = new Date();
+    await runExecute(
+        `INSERT INTO runtime_resource_scores
+            (resource_type, resource_key, resource_label, success_count, failure_count,
+             last_outcome, last_reason, score, cooldown_until, last_success_at, last_failure_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+             resource_label = IF(VALUES(resource_label) <> '', VALUES(resource_label), resource_label),
+             success_count = success_count + VALUES(success_count),
+             failure_count = failure_count + VALUES(failure_count),
+             last_outcome = VALUES(last_outcome),
+             last_reason = VALUES(last_reason),
+             score = GREATEST(-100, LEAST(100, score + VALUES(score))),
+             cooldown_until = CASE
+                 WHEN VALUES(last_outcome) = 'success' THEN NULL
+                 WHEN VALUES(cooldown_until) IS NOT NULL THEN VALUES(cooldown_until)
+                 ELSE cooldown_until
+             END,
+             last_success_at = COALESCE(VALUES(last_success_at), last_success_at),
+             last_failure_at = COALESCE(VALUES(last_failure_at), last_failure_at)`,
+        [
+            normalized.resourceType,
+            normalized.resourceKey,
+            normalized.resourceLabel,
+            successCount,
+            failureCount,
+            normalized.outcome,
+            normalized.reason,
+            normalized.scoreDelta,
+            normalized.cooldownUntil,
+            normalized.outcome === 'success' ? now : null,
+            normalized.outcome === 'failure' ? now : null
+        ]
+    );
+
+    const rows = await runQuery(
+        `SELECT *
+         FROM runtime_resource_scores
+         WHERE resource_type = ?
+           AND resource_key = ?
+         LIMIT 1`,
+        [normalized.resourceType, normalized.resourceKey]
+    );
+    return normalizeRuntimeResourceScoreRow(rows[0]);
+}
+
+async function getRuntimeResourceCooldown(resourceType, resourceKey) {
+    const normalized = normalizeRuntimeResourceScoreInput({
+        resourceType,
+        resourceKey,
+        outcome: 'failure'
+    });
+    if (!normalized) {
+        return null;
+    }
+    const rows = await runQuery(
+        `SELECT *
+         FROM runtime_resource_scores
+         WHERE resource_type = ?
+           AND resource_key = ?
+           AND cooldown_until IS NOT NULL
+           AND cooldown_until > CURRENT_TIMESTAMP
+         LIMIT 1`,
+        [normalized.resourceType, normalized.resourceKey]
+    );
+    return normalizeRuntimeResourceScoreRow(rows[0]);
+}
+
+async function ensureReady() {
+    const schemaSql = fs.readFileSync(SCHEMA_PATH, 'utf8');
+    await runQuery(schemaSql);
+    await ensureLegacyColumns();
+    await pruneTaskEventLogs();
+    await syncProductPlusConfirmedFlags();
+    await syncPoolEmailProductSuccessFlags();
+    await syncWeeklyMotherAccountsToMotherPool();
+    await syncMonthlyMotherAccountsToSubPool();
+    await syncProductPlusConfirmedFlags();
+    await initializeBaseData();
+}
+
+function parseAdminProductGenerationTask(row) {
+    const cdkCode = String(row?.cdk_code || '');
+    let payload = null;
+
+    try {
+        payload = row?.raw_output ? JSON.parse(row.raw_output) : null;
+    } catch (_) { }
+
+    let targetCount = 0;
+    let completedCount = 0;
+    let successCount = 0;
+    let failedCount = 0;
+    let workerCount = 0;
+    let aborted = false;
+    let lastError = '';
+
+    if (payload && payload.kind === 'admin_product_generation') {
+        targetCount = Math.max(0, Number(payload.targetCount) || 0);
+        completedCount = Math.max(0, Number(payload.completedCount) || 0);
+        successCount = Math.max(0, Number(payload.successCount) || 0);
+        failedCount = Math.max(0, Number(payload.failedCount) || 0);
+        workerCount = Math.max(0, Number(payload.workerCount) || 0);
+        aborted = Boolean(payload.aborted);
+        lastError = String(payload.lastError || '').trim();
+    }
+
+    if (!targetCount) {
+        const match = cdkCode.match(/^ADMIN_PRODUCT_GEN:(\d+)$/);
+        targetCount = match ? Math.max(0, Number(match[1]) || 0) : 0;
+    }
+
+    completedCount = Math.min(targetCount, completedCount);
+    const remainingCount = Math.max(0, targetCount - completedCount);
+
+    return {
+        jobKey: String(row?.job_key || ''),
+        cdkCode,
+        status: String(row?.status || ''),
+        targetCount,
+        completedCount,
+        remainingCount,
+        successCount,
+        failedCount,
+        workerCount,
+        aborted,
+        lastError
+    };
+}
+
+function parseProductCandidatePreparationTask(row) {
+    const cdkCode = String(row?.cdk_code || '');
+    let payload = null;
+
+    try {
+        payload = row?.raw_output ? JSON.parse(row.raw_output) : null;
+    } catch (_) { }
+
+    let targetCount = 0;
+    let preparedCount = 0;
+    let failedCount = 0;
+    let attemptCount = 0;
+    let maxTotalAttempts = 0;
+    let aborted = false;
+    let lastError = '';
+
+    if (payload && payload.kind === 'product_candidate_preparation') {
+        targetCount = Math.max(0, Number(payload.targetCount) || 0);
+        preparedCount = Math.max(0, Number(payload.preparedCount) || 0);
+        failedCount = Math.max(0, Number(payload.failedCount) || 0);
+        attemptCount = Math.max(0, Number(payload.attemptCount) || 0);
+        maxTotalAttempts = Math.max(0, Number(payload.maxTotalAttempts) || 0);
+        aborted = Boolean(payload.aborted);
+        lastError = String(payload.lastError || '').trim();
+    }
+
+    if (!targetCount) {
+        const match = cdkCode.match(/^PRODUCT_CANDIDATE_PREP:(\d+)$/);
+        targetCount = match ? Math.max(0, Number(match[1]) || 0) : 0;
+    }
+
+    return {
+        jobKey: String(row?.job_key || ''),
+        cdkCode,
+        status: String(row?.status || ''),
+        targetCount,
+        preparedCount: Math.min(targetCount || preparedCount, preparedCount),
+        failedCount,
+        attemptCount,
+        maxTotalAttempts,
+        aborted,
+        lastError
+    };
+}
+
+function parseProductStockControllerTask(row) {
+    const cdkCode = String(row?.cdk_code || '');
+    let payload = null;
+
+    try {
+        payload = row?.raw_output ? JSON.parse(row.raw_output) : null;
+    } catch (_) { }
+
+    let targetReady = 0;
+    let readyStock = 0;
+    let effectiveReady = 0;
+    let candidatePrepared = 0;
+    let failureCount = 0;
+
+    if (payload && payload.kind === 'product_stock_controller') {
+        targetReady = Math.max(0, Number(payload.targetReady) || 0);
+        readyStock = Math.max(0, Number(payload.readyStock) || 0);
+        effectiveReady = Math.max(0, Number(payload.effectiveReady) || readyStock);
+        candidatePrepared = Math.max(0, Number(payload.candidatePrepared) || 0);
+        failureCount = Math.max(0, Number(payload.failureCount) || 0);
+    }
+
+    if (!targetReady) {
+        const match = cdkCode.match(/^PRODUCT_STOCK_CTL:(\d+)$/);
+        targetReady = match ? Math.max(0, Number(match[1]) || 0) : 0;
+    }
+
+    return {
+        jobKey: String(row?.job_key || ''),
+        cdkCode,
+        status: String(row?.status || ''),
+        targetReady,
+        readyStock,
+        effectiveReady,
+        candidatePrepared,
+        failureCount
+    };
+}
+
+function isResumableProductGenerationTask(task) {
+    if (!task || task.remainingCount <= 0 || !task.aborted) {
+        return false;
+    }
+
+    const message = String(task.lastError || '');
+    return message.includes('系统维护中')
+        || message.includes('余额不足')
+        || message.includes('代理')
+        || message.includes('无法获取有效的 Access Token')
+        || message.includes('页面仍无法正常显示');
+}
+
+async function getResumableAdminProductGeneration() {
+    const runningRows = await runQuery(
+        `SELECT job_key, cdk_code, raw_output, status
+         FROM task_logs
+         WHERE status = 'running'
+           AND cdk_code LIKE 'ADMIN_PRODUCT_GEN:%'
+         ORDER BY created_at DESC, id DESC`
+    );
+
+    if (runningRows.length > 0) {
+        return null;
+    }
+
+    const failedRows = await runQuery(
+        `SELECT job_key, cdk_code, raw_output, status
+         FROM task_logs
+         WHERE status = 'failed'
+           AND cdk_code LIKE 'ADMIN_PRODUCT_GEN:%'
+         ORDER BY created_at DESC, id DESC
+         LIMIT 20`
+    );
+
+    for (const row of failedRows) {
+        const task = parseAdminProductGenerationTask(row);
+        if (isResumableProductGenerationTask(task)) {
+            return task;
+        }
+    }
+
+    return null;
+}
+
+async function getAdminData() {
+    const adminConfigKeys = [
+        'proxy',
+        'order_proxy',
+        'register_proxy',
+        'payment_network_mode',
+        'registration_mode',
+        'browser_headful',
+        'max_concurrent_activations',
+        'max_background_concurrent',
+        'maintenance_mode',
+        'maintenance_mode_drain',
+        'register_session_addon_mode',
+        'prebuild_checkout_link_in_register',
+        'order_proxy_expected_country',
+        'checkout_billing_country',
+        'checkout_billing_currency',
+        'checkout_link_kind',
+        'paypal_signup_email_strategy',
+        'auto_product_protocol_repair',
+        'auto_product_protocol_repair_workers',
+        'protocol_browser_fallback',
+        'pool_email_enabled',
+        'pool_email_api_enabled',
+        'pool_email_imap_host',
+        'pool_email_include_junk',
+        'pool_email_master_imap_enabled',
+        'pool_email_master_mode',
+        'pool_email_master_imap_host',
+        'pool_email_master_imap_port',
+        'pool_email_master_imap_user',
+        'pool_email_master_imap_password',
+        'pool_email_master_imap_folder',
+        'pool_email_master_imap_latest_n',
+        'pool_email_gmail_user',
+        'pool_email_gmail_client_id',
+        'pool_email_gmail_client_secret',
+        'pool_email_gmail_refresh_token',
+        'pool_email_gmail_query',
+        'pool_email_gmail_watch_topic',
+        'pool_email_gmail_pubsub_token',
+        'pool_email_gmail_history_id',
+        'pool_email_gmail_watch_expiration',
+        'pool_email_gmail_last_watch_at',
+        'pool_email_gmail_last_push_at',
+        'random_email_domain',
+        'email_source',
+        'inbox_api_base',
+        'inbox_email_domain',
+        'inbox_email_domains',
+        'cloudmail_enabled',
+        'cloudmail_base_url',
+        'cloudmail_public_token',
+        'cloudmail_admin_email',
+        'cloudmail_admin_password',
+        'cloudmail_domain',
+        'cloudmail_subdomain',
+        'supplier_warehouse_base_url',
+        'supplier_warehouse_username',
+        'supplier_warehouse_password',
+        'supplier_warehouse_auto_upload',
+        'supplier_warehouse_access_token',
+        'product_candidate_pool_enabled',
+        'product_candidate_amount_precheck_enabled',
+        'product_stock_controller_mode',
+        'product_stock_counting_mode',
+        'product_stock_target_ready',
+        'product_candidate_target_prepared',
+        'product_stock_auto_prepare_candidates',
+        'product_stock_auto_generate',
+        'product_stock_pending_credit_ttl_ms',
+        'smsbower_api_key',
+        'smsbower_service_code',
+        'smsbower_service_name',
+        'smsbower_domain',
+        'smsbower_count',
+        'smsbower_split_count',
+        'smsbower_split_mode',
+        'smsbower_split_suffix',
+        'smsbower_max_price',
+        'gmailnator_api_key',
+        'gmailnator_host',
+        'gmailnator_types',
+        'gmailnator_split_count',
+        'gmailnator_split_mode',
+        'gmailnator_split_suffix',
+        'mail_gateway_base_url',
+        'mail_gateway_api_key',
+        'mail_gateway_provider',
+        'mail_gateway_mode',
+        'mail_gateway_split_count',
+        'mail_gateway_split_mode',
+        'mail_gateway_split_suffix'
+    ];
+    const [configRows, phoneRows, cardRows, logRows, statsRows, cdkStatsRows] = await Promise.all([
+        runQuery(
+            `SELECT config_key, config_value
+             FROM app_config
+             WHERE config_key IN (${adminConfigKeys.map(() => '?').join(', ')})`,
+            adminConfigKeys
+        ),
+        runQuery(
+            `SELECT phone, sms_api_key, usage_count, success_count, sms_no_code_count, paypal_rejected_count, is_active, status
+             FROM phone_assets
+             ORDER BY sort_order ASC, id ASC`
+        ),
+        runQuery(
+            `SELECT card_number, card_expiry, card_cvc,
+                    card_holder_name, billing_address, billing_city, billing_state, billing_zip, billing_country,
+                    usage_count, success_count, is_active, status
+             FROM card_assets
+             ORDER BY sort_order ASC, id ASC`
+        ),
+        runQuery(
+            `SELECT l.job_key, l.display_time, l.token_preview, l.cdk_code, l.phone, l.card_last4, l.status, l.message, l.progress, l.raw_output, c.type AS cdk_type
+             FROM task_logs l
+             LEFT JOIN cdk_codes c ON l.cdk_code = c.cdk_code
+             WHERE NOT (
+                l.cdk_code LIKE 'PRODUCT_PROTOCOL_AUTO:%'
+                OR l.raw_output LIKE '%"automatic":true%'
+             )
+             ORDER BY l.created_at DESC, l.id DESC
+             LIMIT 200`
+        ),
+        runQuery(
+            `SELECT
+                COUNT(*) AS total,
+                COALESCE(SUM(status = 'success'), 0) AS success,
+                COALESCE(SUM(status IN ('failed', 'card_invalid')), 0) AS failed
+             FROM task_logs
+             WHERE NOT (
+                cdk_code LIKE 'PRODUCT_PROTOCOL_AUTO:%'
+                OR raw_output LIKE '%"automatic":true%'
+             )`
+        ),
+        runQuery(
+            `SELECT
+                COUNT(*) AS total,
+                COALESCE(SUM(used_at IS NOT NULL), 0) AS used_count,
+                COALESCE(SUM(used_at IS NULL), 0) AS unused_count
+             FROM cdk_codes
+             WHERE is_active = 1`
+        )
+    ]);
+
+    const stats = statsRows[0] || {};
+    const cdkStats = cdkStatsRows[0] || {};
+    const configMap = Object.fromEntries(configRows.map((row) => [row.config_key, row.config_value]));
+    const productPendingRows = await runQuery(
+        `SELECT cdk_code, raw_output
+         FROM task_logs
+         WHERE status = 'running'
+           AND cdk_code LIKE 'ADMIN_PRODUCT_GEN:%'`
+    );
+    const productStockControllerRows = await runQuery(
+        `SELECT job_key, message, progress, raw_output, cdk_code
+         FROM task_logs
+         WHERE status = 'running'
+           AND cdk_code LIKE 'PRODUCT_STOCK_CTL:%'
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 1`
+    );
+
+    const productPendingTotal = productPendingRows.reduce((sum, row) => {
+        const task = parseAdminProductGenerationTask(row);
+        return sum + task.remainingCount;
+    }, 0);
+    const resumableTask = await getResumableAdminProductGeneration();
+    const candidateStats = await getProductAccountCandidateStats();
+    const pendingCreditTtlMs = Math.max(
+        60 * 1000,
+        Number(configMap.product_stock_pending_credit_ttl_ms || process.env.PRODUCT_STOCK_PENDING_CREDIT_TTL_MS || 30 * 60 * 1000) || 30 * 60 * 1000
+    );
+    const stockCountingMode = normalizeProductStockCountingMode(configMap.product_stock_counting_mode || process.env.PRODUCT_STOCK_COUNTING_MODE || 'balanced');
+    const stockStats = await getProductStockStats({ pendingCreditTtlMs, stockCountingMode });
+    const stockTargetReady = Math.max(0, Number(configMap.product_stock_target_ready || process.env.PRODUCT_STOCK_TARGET_READY || 0) || 0);
+    const candidateTargetPreparedRaw = configMap.product_candidate_target_prepared ?? process.env.PRODUCT_CANDIDATE_TARGET_PREPARED ?? '3';
+    const candidateTargetPreparedParsed = Number(candidateTargetPreparedRaw);
+    const candidateTargetPrepared = Number.isFinite(candidateTargetPreparedParsed)
+        ? Math.max(0, candidateTargetPreparedParsed)
+        : 3;
+    const stockEffectiveReady = stockStats.ready + stockStats.pendingProtocolCredited;
+    const productStockController = productStockControllerRows[0] || null;
+
+    return {
+        config: {
+            proxy: configMap.proxy || '',
+            order_proxy: configMap.order_proxy || '',
+            register_proxy: configMap.register_proxy || '',
+            payment_network_mode: normalizePaymentNetworkMode(configMap.payment_network_mode, configMap.proxy || ''),
+            registration_mode: ['browser', 'http'].includes(String(configMap.registration_mode || '').toLowerCase())
+                ? String(configMap.registration_mode).toLowerCase()
+                : 'browser',
+            browser_headful: String(configMap.browser_headful || process.env.HEADFUL || '0') === '1',
+            max_concurrent_activations: Math.max(1, Number(configMap.max_concurrent_activations || 1)),
+            max_background_concurrent: Math.max(1, Number(configMap.max_background_concurrent || 1)),
+            maintenance_mode: String(configMap.maintenance_mode || '0') === '1',
+            maintenance_mode_drain: String(configMap.maintenance_mode_drain || '0') === '1',
+            register_session_addon_mode: String(configMap.register_session_addon_mode || '0') === '1',
+            prebuild_checkout_link_in_register: String(configMap.prebuild_checkout_link_in_register || '1') !== '0',
+            order_proxy_expected_country: normalizeOrderProxyExpectedCountry(configMap.order_proxy_expected_country, 'JP'),
+            checkout_billing_country: String(configMap.checkout_billing_country || 'US').trim().toUpperCase() || 'US',
+            checkout_billing_currency: String(configMap.checkout_billing_currency || 'USD').trim().toUpperCase() || 'USD',
+            checkout_link_kind: String(configMap.checkout_link_kind || 'pay_openai').trim().toLowerCase() === 'codex_team'
+                ? 'codex_team'
+                : 'pay_openai',
+            paypal_signup_email_strategy: normalizePaypalSignupEmailStrategy(configMap.paypal_signup_email_strategy || 'gmail'),
+            auto_product_protocol_repair: String(configMap.auto_product_protocol_repair || '0') === '1',
+            auto_product_protocol_repair_workers: normalizeProductProtocolRepairWorkers(configMap.auto_product_protocol_repair_workers || 1),
+            protocol_browser_fallback: String(configMap.protocol_browser_fallback || '0') === '1',
+            email_source: String(configMap.cloudmail_enabled || '0') === '1' && String(configMap.email_source || '') === 'random'
+                ? 'cloudmail'
+                : ['random', 'pool', 'inbox', 'cloudmail'].includes(String(configMap.email_source || ''))
+                ? String(configMap.email_source)
+                : (String(configMap.pool_email_enabled || '0') === '1'
+                    ? 'pool'
+                    : (String(configMap.cloudmail_enabled || '0') === '1' ? 'cloudmail' : 'random')),
+            pool_email_enabled: String(configMap.pool_email_enabled || '0') === '1',
+            pool_email_api_enabled: String(configMap.pool_email_api_enabled || '1') !== '0',
+            pool_email_imap_host: String(configMap.pool_email_imap_host || 'outlook.office365.com').trim() || 'outlook.office365.com',
+            pool_email_include_junk: String(configMap.pool_email_include_junk || '1') === '1',
+            pool_email_master_imap_enabled: String(configMap.pool_email_master_imap_enabled || '0') === '1',
+            pool_email_master_mode: String(configMap.pool_email_master_mode || 'imap').trim().toLowerCase() === 'gmail_api'
+                ? 'gmail_api'
+                : 'imap',
+            pool_email_master_imap_host: String(configMap.pool_email_master_imap_host || 'imap.mail.me.com').trim() || 'imap.mail.me.com',
+            pool_email_master_imap_port: Math.max(1, Math.min(65535, Number(configMap.pool_email_master_imap_port || 993) || 993)),
+            pool_email_master_imap_user: String(configMap.pool_email_master_imap_user || '').trim(),
+            pool_email_master_imap_password_set: String(configMap.pool_email_master_imap_password || '').trim().length > 0,
+            pool_email_master_imap_folder: String(configMap.pool_email_master_imap_folder || 'INBOX').trim() || 'INBOX',
+            pool_email_master_imap_latest_n: Math.max(10, Math.min(1000, Number(configMap.pool_email_master_imap_latest_n || 120) || 120)),
+            pool_email_gmail_user: String(configMap.pool_email_gmail_user || '').trim(),
+            pool_email_gmail_client_id: String(configMap.pool_email_gmail_client_id || '').trim(),
+            pool_email_gmail_client_secret_set: String(configMap.pool_email_gmail_client_secret || '').trim().length > 0,
+            pool_email_gmail_refresh_token_set: String(configMap.pool_email_gmail_refresh_token || '').trim().length > 0,
+            pool_email_gmail_query: String(configMap.pool_email_gmail_query || 'newer_than:7d').trim() || 'newer_than:7d',
+            pool_email_gmail_watch_topic: String(configMap.pool_email_gmail_watch_topic || '').trim(),
+            pool_email_gmail_pubsub_token_set: String(configMap.pool_email_gmail_pubsub_token || '').trim().length > 0,
+            pool_email_gmail_history_id: String(configMap.pool_email_gmail_history_id || '').trim(),
+            pool_email_gmail_watch_expiration: String(configMap.pool_email_gmail_watch_expiration || '').trim(),
+            pool_email_gmail_last_watch_at: String(configMap.pool_email_gmail_last_watch_at || '').trim(),
+            pool_email_gmail_last_push_at: String(configMap.pool_email_gmail_last_push_at || '').trim(),
+            random_email_domain: String(configMap.random_email_domain || 'chiyiyi.cloud').trim().replace(/^@/, '') || 'chiyiyi.cloud',
+            inbox_api_base: String(configMap.inbox_api_base || 'https://temp-email-api.jzqkwl.com').trim().replace(/\/+$/, '') || 'https://temp-email-api.jzqkwl.com',
+            inbox_email_domain: String(configMap.inbox_email_domain || '').trim().replace(/^@/, ''),
+            inbox_email_domains: String(configMap.inbox_email_domains || '').split(/[\n,;\s]+/).map((d) => d.trim().replace(/^@/, '')).filter(Boolean),
+            cloudmail_enabled: String(configMap.cloudmail_enabled || '0') === '1',
+            cloudmail_base_url: String(configMap.cloudmail_base_url || '').trim().replace(/\/+$/, ''),
+            cloudmail_public_token_set: String(configMap.cloudmail_public_token || '').trim().length > 0,
+            cloudmail_admin_email: String(configMap.cloudmail_admin_email || '').trim(),
+            cloudmail_admin_password_set: String(configMap.cloudmail_admin_password || '').trim().length > 0,
+            cloudmail_domain: normalizeEmailDomainConfig(configMap.cloudmail_domain || ''),
+            cloudmail_subdomain: normalizeCloudmailSubdomainConfig(configMap.cloudmail_subdomain || '', configMap.cloudmail_domain || ''),
+            supplier_warehouse_base_url: String(configMap.supplier_warehouse_base_url || '').trim().replace(/\/+$/, ''),
+            supplier_warehouse_username: String(configMap.supplier_warehouse_username || '').trim(),
+            supplier_warehouse_password_set: String(configMap.supplier_warehouse_password || '').trim().length > 0,
+            supplier_warehouse_auto_upload: String(configMap.supplier_warehouse_auto_upload || '0') === '1',
+            supplier_warehouse_token_cached: String(configMap.supplier_warehouse_access_token || '').trim().length > 0,
+            product_candidate_pool_enabled: String(configMap.product_candidate_pool_enabled || process.env.PRODUCT_CANDIDATE_POOL_ENABLED || '0') === '1',
+            product_candidate_amount_precheck_enabled: String(configMap.product_candidate_amount_precheck_enabled || process.env.PRODUCT_CANDIDATE_AMOUNT_PRECHECK_ENABLED || '1') !== '0',
+            product_stock_controller_mode: ['off', 'refill', 'continuous'].includes(String(configMap.product_stock_controller_mode || 'off').trim().toLowerCase())
+                ? String(configMap.product_stock_controller_mode || 'off').trim().toLowerCase()
+                : 'off',
+            product_stock_counting_mode: stockCountingMode,
+            product_stock_target_ready: stockTargetReady,
+            product_candidate_target_prepared: candidateTargetPrepared,
+            product_stock_auto_prepare_candidates: String(configMap.product_stock_auto_prepare_candidates || '1') !== '0',
+            product_stock_auto_generate: String(configMap.product_stock_auto_generate || '1') !== '0',
+            product_stock_pending_credit_ttl_ms: pendingCreditTtlMs,
+            smsbower_api_key_set: String(configMap.smsbower_api_key || '').trim().length > 0,
+            smsbower_service_code: String(configMap.smsbower_service_code || 'chatgpt').trim() || 'chatgpt',
+            smsbower_service_name: String(configMap.smsbower_service_name || '').trim(),
+            smsbower_domain: String(configMap.smsbower_domain || 'gmail.com').trim() || 'gmail.com',
+            smsbower_count: Math.max(1, Math.min(50, Number(configMap.smsbower_count ?? 1) || 1)),
+            smsbower_split_count: normalizePoolEmailSplitCount(configMap.smsbower_split_count ?? 5, 5),
+            smsbower_split_mode: normalizePoolEmailSplitMode(configMap.smsbower_split_mode || 'gmail_googlemail'),
+            smsbower_split_suffix: normalizePoolEmailSplitSuffix(configMap.smsbower_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX),
+            smsbower_max_price: String(configMap.smsbower_max_price || '').trim(),
+            gmailnator_api_key_set: String(configMap.gmailnator_api_key || '').trim().length > 0,
+            gmailnator_host: String(configMap.gmailnator_host || 'gmailnator.p.rapidapi.com').trim() || 'gmailnator.p.rapidapi.com',
+            gmailnator_types: String(configMap.gmailnator_types || 'public_gmail_dot,public_gmail_plus,public_googlemail').trim() || 'public_gmail_dot,public_gmail_plus,public_googlemail',
+            gmailnator_split_count: Math.max(0, Math.min(999, Number(configMap.gmailnator_split_count || 5) || 5)),
+            gmailnator_split_mode: normalizePoolEmailSplitMode(configMap.gmailnator_split_mode || 'gmail_googlemail'),
+            gmailnator_split_suffix: normalizePoolEmailSplitSuffix(configMap.gmailnator_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX),
+            mail_gateway_base_url: String(configMap.mail_gateway_base_url || process.env.MAIL_GATEWAY_BASE_URL || 'http://mail-api-gateway:3100').trim().replace(/\/+$/, '') || 'http://mail-api-gateway:3100',
+            mail_gateway_api_key_set: String(configMap.mail_gateway_api_key || process.env.MAIL_GATEWAY_API_KEY || '').trim().length > 0,
+            mail_gateway_provider: String(configMap.mail_gateway_provider || 'rapidapi_temp_gmail').trim() || 'rapidapi_temp_gmail',
+            mail_gateway_mode: String(configMap.mail_gateway_mode || 'plus').trim().toLowerCase() === 'dot' ? 'dot' : 'plus',
+            mail_gateway_split_count: Math.max(0, Math.min(999, Number(configMap.mail_gateway_split_count || 0) || 0)),
+            mail_gateway_split_mode: normalizePoolEmailSplitMode(configMap.mail_gateway_split_mode || 'standard'),
+            mail_gateway_split_suffix: normalizePoolEmailSplitSuffix(configMap.mail_gateway_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX),
+            phone_pool: phoneRows.map((row) => ({
+                phone: row.phone,
+                key: row.sms_api_key,
+                usage_count: Number(row.usage_count || 0),
+                success_count: Number(row.success_count || 0),
+                sms_no_code_count: Number(row.sms_no_code_count || 0),
+                paypal_rejected_count: Number(row.paypal_rejected_count || 0),
+                is_active: Number(row.is_active || 0),
+                status: Number(row.is_active || 0) === 1
+                    ? 'normal'
+                    : String(row.status || 'invalid').trim() || 'invalid'
+            })),
+            card_pool: cardRows.map((row) => ({
+                number: row.card_number,
+                expiry: row.card_expiry,
+                cvc: row.card_cvc,
+                name: row.card_holder_name || '',
+                address: row.billing_address || '',
+                city: row.billing_city || '',
+                state: row.billing_state || '',
+                zip: row.billing_zip || '',
+                country: row.billing_country || '',
+                usage_count: Number(row.usage_count || 0),
+                success_count: Number(row.success_count || 0),
+                is_active: Number(row.is_active || 0),
+                status: Number(row.is_active || 0) === 1
+                    ? 'normal'
+                    : String(row.status || 'invalid').trim() || 'invalid'
+            }))
+        },
+        stats: {
+            total: Number(stats.total || 0),
+            success: Number(stats.success || 0),
+            failed: Number(stats.failed || 0),
+            cdk_total: Number(cdkStats.total || 0),
+            cdk_used: Number(cdkStats.used_count || 0),
+            cdk_unused: Number(cdkStats.unused_count || 0),
+            product_total: stockStats.total,
+            product_plus_confirmed: stockStats.plusConfirmed,
+            product_ready: stockStats.ready,
+            product_pending_protocol: stockStats.pendingProtocol,
+            product_pending_protocol_recent: stockStats.pendingProtocolRecent,
+            product_pending_protocol_credited: stockStats.pendingProtocolCredited,
+            product_stock_effective_ready: stockEffectiveReady,
+            product_stock_counting_mode: stockStats.stockCountingMode,
+            product_stock_target_ready: stockTargetReady,
+            product_stock_deficit: Math.max(0, stockTargetReady - stockEffectiveReady),
+            product_disabled: stockStats.disabled,
+            product_shipped: stockStats.shipped,
+            product_pending: productPendingTotal,
+            product_resume_available: Boolean(resumableTask),
+            product_resume_count: Number(resumableTask?.remainingCount || 0),
+            product_resume_message: resumableTask
+                ? `系统错误中断，剩余 ${resumableTask.remainingCount} 个待继续生产`
+                : '',
+            product_resume_job_key: resumableTask?.jobKey || '',
+            product_candidate_total: candidateStats.total,
+            product_candidate_prepared: candidateStats.prepared,
+            product_candidate_expired: candidateStats.expired,
+            product_candidate_reserved: candidateStats.reserved,
+            product_candidate_used: candidateStats.used,
+            product_candidate_failed: candidateStats.failed,
+            product_candidate_payment_transient: candidateStats.paymentTransient,
+            product_candidate_no_promo: candidateStats.noPromo,
+            product_stock_controller_running: Boolean(productStockController),
+            product_stock_controller_job_key: productStockController?.job_key || '',
+            product_stock_controller_message: productStockController?.message || '',
+            product_stock_controller_progress: Number(productStockController?.progress || 0)
+        },
+        logs: logRows.map((row) => {
+            const activationErrorCounts = countActivationErrorCodes(`${row.raw_output || ''}\n${row.message || ''}`);
+            const cdkCode = String(row.cdk_code || '');
+            const isAdminProductGeneration = cdkCode.startsWith('ADMIN_PRODUCT_GEN:');
+            const isProductCandidatePreparation = cdkCode.startsWith('PRODUCT_CANDIDATE_PREP:');
+            const isProductStockController = cdkCode.startsWith('PRODUCT_STOCK_CTL:');
+            const productTask = isAdminProductGeneration
+                ? parseAdminProductGenerationTask(row)
+                : (isProductCandidatePreparation
+                    ? parseProductCandidatePreparationTask(row)
+                    : (isProductStockController ? parseProductStockControllerTask(row) : null));
+            return {
+                id: row.job_key,
+                time: row.display_time,
+                token: isAdminProductGeneration
+                    ? '系统生成'
+                    : (isProductCandidatePreparation
+                        ? '候选预热'
+                        : (isProductStockController ? '库存调度' : row.token_preview)),
+                cdk: isAdminProductGeneration || isProductCandidatePreparation || isProductStockController ? '系统生成' : (row.cdk_code || ''),
+                type: isAdminProductGeneration
+                    ? '成品生产'
+                    : (isProductCandidatePreparation
+                        ? '候选预热'
+                        : (isProductStockController ? '库存调度' : (row.cdk_type || '自助'))),
+                phone: row.phone,
+                message: row.message || '',
+                activationErrorCounts,
+                cardLast4: row.card_last4 || '',
+                status: row.status,
+                progress: Number(row.progress || 0),
+                rawOutput: row.raw_output || '',
+                productSuccessCount: isProductCandidatePreparation
+                    ? productTask?.preparedCount ?? null
+                    : (isProductStockController
+                        ? productTask?.effectiveReady ?? null
+                        : (productTask ? productTask.successCount : null)),
+                productTargetCount: isProductStockController
+                    ? productTask?.targetReady ?? null
+                    : (productTask ? productTask.targetCount : null),
+                productCompletedCount: isProductCandidatePreparation
+                    ? productTask?.attemptCount ?? null
+                    : (productTask ? productTask.completedCount : null),
+                productFailedCount: isProductStockController
+                    ? productTask?.failureCount ?? null
+                    : (productTask ? productTask.failedCount : null)
+            };
+        })
+    };
+}
+
+async function saveConfig(config) {
+    const proxy = String(config?.proxy || '');
+    const orderProxy = String(config?.order_proxy ?? '').trim();
+    const registerProxy = String(config?.register_proxy ?? '').trim() || 'direct';
+    const paymentNetworkMode = normalizePaymentNetworkMode(config?.payment_network_mode, proxy);
+    const registrationMode = ['browser', 'http'].includes(String(config?.registration_mode || '').toLowerCase())
+        ? String(config.registration_mode).toLowerCase()
+        : 'browser';
+    const browserHeadful = config?.browser_headful ? '1' : '0';
+    const maxConcurrentActivations = Math.max(1, Number(config?.max_concurrent_activations || 1));
+    const maxBackgroundConcurrent = Math.max(1, Number(config?.max_background_concurrent || 1));
+    const maintenanceMode = config?.maintenance_mode ? '1' : '0';
+    const maintenanceModeDrain = config?.maintenance_mode_drain ? '1' : '0';
+    const registerSessionAddonMode = config?.register_session_addon_mode ? '1' : '0';
+    const prebuildCheckoutLinkInRegister = config?.prebuild_checkout_link_in_register ? '1' : '0';
+    const orderProxyExpectedCountry = normalizeOrderProxyExpectedCountry(config?.order_proxy_expected_country, 'JP');
+    const checkoutBillingCountry = String(config?.checkout_billing_country || 'US').trim().toUpperCase() || 'US';
+    const checkoutBillingCurrency = String(config?.checkout_billing_currency || 'USD').trim().toUpperCase() || 'USD';
+    const checkoutLinkKind = String(config?.checkout_link_kind || 'pay_openai').trim().toLowerCase() === 'codex_team'
+        ? 'codex_team'
+        : 'pay_openai';
+    const paypalSignupEmailStrategy = normalizePaypalSignupEmailStrategy(config?.paypal_signup_email_strategy || 'gmail');
+    const autoProductProtocolRepair = config?.auto_product_protocol_repair ? '1' : '0';
+    const autoProductProtocolRepairWorkers = normalizeProductProtocolRepairWorkers(config?.auto_product_protocol_repair_workers || 1);
+    const protocolBrowserFallback = config?.protocol_browser_fallback ? '1' : '0';
+    const emailSource = ['random', 'pool', 'inbox', 'cloudmail'].includes(String(config?.email_source))
+        ? String(config.email_source)
+        : (config?.pool_email_enabled ? 'pool' : 'random');
+    // 兼容旧字段：email_source 是真相，pool_email_enabled 由它派生
+    const poolEmailEnabled = emailSource === 'pool' ? '1' : '0';
+    const poolEmailImapHost = String(config?.pool_email_imap_host || 'outlook.office365.com').trim() || 'outlook.office365.com';
+    const poolEmailApiEnabled = config?.pool_email_api_enabled === false || String(config?.pool_email_api_enabled || '1') === '0'
+        ? '0'
+        : '1';
+    const poolEmailIncludeJunk = config?.pool_email_include_junk === false || String(config?.pool_email_include_junk || '1') === '0'
+        ? '0'
+        : '1';
+    const poolEmailMasterImapEnabled = config?.pool_email_master_imap_enabled ? '1' : '0';
+    const poolEmailMasterMode = String(config?.pool_email_master_mode || 'imap').trim().toLowerCase() === 'gmail_api'
+        ? 'gmail_api'
+        : 'imap';
+    const poolEmailMasterImapHost = String(config?.pool_email_master_imap_host || 'imap.mail.me.com').trim() || 'imap.mail.me.com';
+    const poolEmailMasterImapPort = Math.max(1, Math.min(65535, Number(config?.pool_email_master_imap_port || 993) || 993));
+    const poolEmailMasterImapUser = String(config?.pool_email_master_imap_user || '').trim();
+    const poolEmailMasterImapPassword = String(config?.pool_email_master_imap_password || '');
+    const poolEmailMasterImapFolder = String(config?.pool_email_master_imap_folder || 'INBOX').trim() || 'INBOX';
+    const poolEmailMasterImapLatestN = Math.max(10, Math.min(1000, Number(config?.pool_email_master_imap_latest_n || 120) || 120));
+    const poolEmailGmailUser = String(config?.pool_email_gmail_user || '').trim();
+    const poolEmailGmailClientId = String(config?.pool_email_gmail_client_id || '').trim();
+    const poolEmailGmailClientSecret = String(config?.pool_email_gmail_client_secret || '');
+    const poolEmailGmailRefreshToken = String(config?.pool_email_gmail_refresh_token || '');
+    const poolEmailGmailQuery = String(config?.pool_email_gmail_query || 'newer_than:7d').trim() || 'newer_than:7d';
+    const poolEmailGmailWatchTopic = String(config?.pool_email_gmail_watch_topic || '').trim();
+    const poolEmailGmailPubsubToken = String(config?.pool_email_gmail_pubsub_token || '').trim();
+    const randomEmailDomain = String(config?.random_email_domain || 'chiyiyi.cloud')
+        .trim()
+        .replace(/^@/, '')
+        .toLowerCase()
+        || 'chiyiyi.cloud';
+    const inboxApiBase = String(config?.inbox_api_base || 'https://temp-email-api.jzqkwl.com')
+        .trim().replace(/\/+$/, '') || 'https://temp-email-api.jzqkwl.com';
+    const inboxEmailDomain = String(config?.inbox_email_domain || '').trim().replace(/^@/, '').toLowerCase();
+    // 多域名（一行一个 / 逗号 / 空格分隔）
+    const inboxEmailDomainsList = (() => {
+        const raw = config?.inbox_email_domains;
+        if (Array.isArray(raw)) {
+            return raw.map((d) => String(d || '').trim().replace(/^@/, '').toLowerCase()).filter(Boolean);
+        }
+        return String(raw || '')
+            .split(/[\n,;\s]+/)
+            .map((d) => d.trim().replace(/^@/, '').toLowerCase())
+            .filter(Boolean);
+    })();
+    const inboxEmailDomainsRaw = inboxEmailDomainsList.join('\n');
+    const cloudmailEnabled = emailSource === 'cloudmail' ? '1' : '0';
+    const cloudmailBaseUrl = String(config?.cloudmail_base_url || '').trim().replace(/\/+$/, '');
+    const cloudmailPublicToken = String(config?.cloudmail_public_token || '').trim();
+    const cloudmailAdminEmail = String(config?.cloudmail_admin_email || '').trim();
+    const cloudmailAdminPassword = String(config?.cloudmail_admin_password || '');
+    const cloudmailDomain = normalizeEmailDomainConfig(config?.cloudmail_domain || '');
+    const cloudmailSubdomain = normalizeCloudmailSubdomainConfig(config?.cloudmail_subdomain || '', cloudmailDomain);
+    const supplierWarehouseBaseUrl = String(config?.supplier_warehouse_base_url || '').trim().replace(/\/+$/, '');
+    const supplierWarehouseUsername = String(config?.supplier_warehouse_username || '').trim();
+    const supplierWarehousePassword = String(config?.supplier_warehouse_password || '').trim();
+    const supplierWarehouseAutoUpload = config?.supplier_warehouse_auto_upload ? '1' : '0';
+    const smsbowerApiKey = String(config?.smsbower_api_key || '').trim();
+    const smsbowerServiceCode = String(config?.smsbower_service_code || 'chatgpt').trim() || 'chatgpt';
+    const smsbowerServiceName = String(config?.smsbower_service_name || '').trim();
+    const smsbowerDomain = String(config?.smsbower_domain || 'gmail.com').trim() || 'gmail.com';
+    const smsbowerCount = Math.max(1, Math.min(50, Number(config?.smsbower_count ?? 1) || 1));
+    const smsbowerSplitCount = normalizePoolEmailSplitCount(config?.smsbower_split_count ?? 5, 5);
+    const smsbowerSplitMode = normalizePoolEmailSplitMode(config?.smsbower_split_mode || 'gmail_googlemail');
+    const smsbowerSplitSuffix = normalizePoolEmailSplitSuffix(config?.smsbower_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX);
+    const smsbowerMaxPrice = String(config?.smsbower_max_price || '').trim();
+    const gmailnatorApiKey = String(config?.gmailnator_api_key || '').trim();
+    const gmailnatorHost = String(config?.gmailnator_host || 'gmailnator.p.rapidapi.com').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '') || 'gmailnator.p.rapidapi.com';
+    const gmailnatorTypes = String(config?.gmailnator_types || 'public_gmail_dot,public_gmail_plus,public_googlemail').trim() || 'public_gmail_dot,public_gmail_plus,public_googlemail';
+    const gmailnatorSplitCount = Math.max(0, Math.min(999, Number(config?.gmailnator_split_count ?? 5) || 5));
+    const gmailnatorSplitMode = normalizePoolEmailSplitMode(config?.gmailnator_split_mode || 'gmail_googlemail');
+    const gmailnatorSplitSuffix = normalizePoolEmailSplitSuffix(config?.gmailnator_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX);
+    const mailGatewayBaseUrl = String(config?.mail_gateway_base_url || process.env.MAIL_GATEWAY_BASE_URL || 'http://mail-api-gateway:3100').trim().replace(/\/+$/, '') || 'http://mail-api-gateway:3100';
+    const mailGatewayApiKey = String(config?.mail_gateway_api_key || '').trim();
+    const mailGatewayProvider = String(config?.mail_gateway_provider || 'rapidapi_temp_gmail').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'rapidapi_temp_gmail';
+    const mailGatewayMode = String(config?.mail_gateway_mode || 'plus').trim().toLowerCase() === 'dot' ? 'dot' : 'plus';
+    const mailGatewaySplitCount = Math.max(0, Math.min(999, Number(config?.mail_gateway_split_count ?? 0) || 0));
+    const mailGatewaySplitMode = normalizePoolEmailSplitMode(config?.mail_gateway_split_mode || 'standard');
+    const mailGatewaySplitSuffix = normalizePoolEmailSplitSuffix(config?.mail_gateway_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX);
+    const phonePool = normalizePhonePool(Array.isArray(config?.phone_pool) ? config.phone_pool : []);
+    const cardPool = normalizeCardPool(Array.isArray(config?.card_pool) ? config.card_pool : []);
+
+    await withTransaction(async (connection) => {
+        const appConfigPairs = [
+            ['proxy', proxy],
+            ['order_proxy', orderProxy],
+            ['register_proxy', registerProxy],
+            ['payment_network_mode', paymentNetworkMode],
+            ['registration_mode', registrationMode],
+            ['browser_headful', browserHeadful],
+            ['max_concurrent_activations', String(maxConcurrentActivations)],
+            ['max_background_concurrent', String(maxBackgroundConcurrent)],
+            ['maintenance_mode', maintenanceMode],
+            ['maintenance_mode_drain', maintenanceModeDrain],
+            ['register_session_addon_mode', registerSessionAddonMode],
+            ['prebuild_checkout_link_in_register', prebuildCheckoutLinkInRegister],
+            ['order_proxy_expected_country', orderProxyExpectedCountry],
+            ['checkout_billing_country', checkoutBillingCountry],
+            ['checkout_billing_currency', checkoutBillingCurrency],
+            ['checkout_link_kind', checkoutLinkKind],
+            ['paypal_signup_email_strategy', paypalSignupEmailStrategy],
+            ['auto_product_protocol_repair', autoProductProtocolRepair],
+            ['auto_product_protocol_repair_workers', String(autoProductProtocolRepairWorkers)],
+            ['protocol_browser_fallback', protocolBrowserFallback],
+            ['pool_email_enabled', poolEmailEnabled],
+            ['pool_email_api_enabled', poolEmailApiEnabled],
+            ['pool_email_imap_host', poolEmailImapHost],
+            ['pool_email_include_junk', poolEmailIncludeJunk],
+            ['pool_email_master_imap_enabled', poolEmailMasterImapEnabled],
+            ['pool_email_master_mode', poolEmailMasterMode],
+            ['pool_email_master_imap_host', poolEmailMasterImapHost],
+            ['pool_email_master_imap_port', String(poolEmailMasterImapPort)],
+            ['pool_email_master_imap_user', poolEmailMasterImapUser],
+            ['pool_email_master_imap_folder', poolEmailMasterImapFolder],
+            ['pool_email_master_imap_latest_n', String(poolEmailMasterImapLatestN)],
+            ['pool_email_gmail_user', poolEmailGmailUser],
+            ['pool_email_gmail_client_id', poolEmailGmailClientId],
+            ['pool_email_gmail_query', poolEmailGmailQuery],
+            ['pool_email_gmail_watch_topic', poolEmailGmailWatchTopic],
+            ['random_email_domain', randomEmailDomain],
+            ['email_source', emailSource],
+            ['inbox_api_base', inboxApiBase],
+            ['inbox_email_domain', inboxEmailDomain],
+            ['inbox_email_domains', inboxEmailDomainsRaw],
+            ['cloudmail_enabled', cloudmailEnabled],
+            ['cloudmail_base_url', cloudmailBaseUrl],
+            ['cloudmail_admin_email', cloudmailAdminEmail],
+            ['cloudmail_domain', cloudmailDomain],
+            ['cloudmail_subdomain', cloudmailSubdomain],
+            ['supplier_warehouse_base_url', supplierWarehouseBaseUrl],
+            ['supplier_warehouse_username', supplierWarehouseUsername],
+            ['supplier_warehouse_auto_upload', supplierWarehouseAutoUpload],
+            ['supplier_warehouse_access_token', ''],
+            ['supplier_warehouse_token_expires_at', ''],
+            ['smsbower_service_code', smsbowerServiceCode],
+            ['smsbower_service_name', smsbowerServiceName],
+            ['smsbower_domain', smsbowerDomain],
+            ['smsbower_count', String(smsbowerCount)],
+            ['smsbower_split_count', String(smsbowerSplitCount)],
+            ['smsbower_split_mode', smsbowerSplitMode],
+            ['smsbower_split_suffix', smsbowerSplitSuffix],
+            ['smsbower_max_price', smsbowerMaxPrice],
+            ['gmailnator_host', gmailnatorHost],
+            ['gmailnator_types', gmailnatorTypes],
+            ['gmailnator_split_count', String(gmailnatorSplitCount)],
+            ['gmailnator_split_mode', gmailnatorSplitMode],
+            ['gmailnator_split_suffix', gmailnatorSplitSuffix],
+            ['mail_gateway_base_url', mailGatewayBaseUrl],
+            ['mail_gateway_provider', mailGatewayProvider],
+            ['mail_gateway_mode', mailGatewayMode],
+            ['mail_gateway_split_count', String(mailGatewaySplitCount)],
+            ['mail_gateway_split_mode', mailGatewaySplitMode],
+            ['mail_gateway_split_suffix', mailGatewaySplitSuffix]
+        ];
+        await runExecute(
+            `INSERT INTO app_config (config_key, config_value)
+             VALUES ${appConfigPairs.map(() => '(?, ?)').join(', ')}
+             ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+            appConfigPairs.flat(),
+            { connection }
+        );
+
+        if (cloudmailPublicToken) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['cloudmail_public_token', cloudmailPublicToken],
+                { connection }
+            );
+        }
+
+        if (poolEmailMasterImapPassword) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['pool_email_master_imap_password', poolEmailMasterImapPassword],
+                { connection }
+            );
+        }
+
+        if (poolEmailGmailClientSecret) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['pool_email_gmail_client_secret', poolEmailGmailClientSecret],
+                { connection }
+            );
+        }
+
+        if (poolEmailGmailRefreshToken) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['pool_email_gmail_refresh_token', poolEmailGmailRefreshToken],
+                { connection }
+            );
+        }
+
+        if (poolEmailGmailPubsubToken) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['pool_email_gmail_pubsub_token', poolEmailGmailPubsubToken],
+                { connection }
+            );
+        }
+
+        if (cloudmailAdminPassword) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['cloudmail_admin_password', cloudmailAdminPassword],
+                { connection }
+            );
+        }
+
+        if (supplierWarehousePassword) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['supplier_warehouse_password', supplierWarehousePassword],
+                { connection }
+            );
+        }
+
+        if (smsbowerApiKey) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['smsbower_api_key', smsbowerApiKey],
+                { connection }
+            );
+        }
+
+        if (gmailnatorApiKey) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['gmailnator_api_key', gmailnatorApiKey],
+                { connection }
+            );
+        }
+
+        if (mailGatewayApiKey) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['mail_gateway_api_key', mailGatewayApiKey],
+                { connection }
+            );
+        }
+
+        if (phonePool.length > 0) {
+            const phones = phonePool.map((item) => item[0]);
+            const phonePlaceholders = phones.map(() => '?').join(', ');
+            await runExecute(
+                `DELETE FROM phone_assets
+                 WHERE phone NOT IN (${phonePlaceholders})`,
+                phones,
+                { connection }
+            );
+            await connection.query(
+                `INSERT INTO phone_assets (phone, sms_api_key, sort_order, is_active, status, paypal_rejected_count) VALUES ?
+                 ON DUPLICATE KEY UPDATE
+                    sms_api_key = VALUES(sms_api_key),
+                    sort_order = VALUES(sort_order),
+                    is_active = VALUES(is_active),
+                    status = VALUES(status),
+                    paypal_rejected_count = VALUES(paypal_rejected_count)`,
+                [phonePool]
+            );
+        } else {
+            await runExecute(`DELETE FROM phone_assets`, [], { connection });
+        }
+
+        if (cardPool.length > 0) {
+            const cardNumbers = cardPool.map((item) => item[0]);
+            const cardPlaceholders = cardNumbers.map(() => '?').join(', ');
+            await runExecute(
+                `DELETE FROM card_assets
+                 WHERE card_number NOT IN (${cardPlaceholders})`,
+                cardNumbers,
+                { connection }
+            );
+            for (const card of cardPool) {
+                const result = await runExecute(
+                    `UPDATE card_assets
+                     SET card_expiry = ?,
+                         card_cvc = ?,
+                         card_holder_name = ?,
+                         billing_address = ?,
+                         billing_city = ?,
+                         billing_state = ?,
+                         billing_zip = ?,
+                         billing_country = ?,
+                         sort_order = ?,
+                         is_active = ?
+                     WHERE card_number = ?`,
+                    [card[1], card[2], card[3], card[4], card[5], card[6], card[7], card[8], card[9], card[10], card[0]],
+                    { connection }
+                );
+                if (result.affectedRows === 0) {
+                    await runExecute(
+                        `INSERT INTO card_assets (
+                            card_number, card_expiry, card_cvc,
+                            card_holder_name, billing_address, billing_city, billing_state, billing_zip, billing_country,
+                            sort_order, is_active
+                         )
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        card,
+                        { connection }
+                    );
+                }
+            }
+        } else {
+            await runExecute(`DELETE FROM card_assets`, [], { connection });
+        }
+    });
+}
+
+async function listCdks() {
+    const rows = await runQuery(
+        `SELECT cdk_code, shipped_at, used_at, type
+         FROM cdk_codes
+         WHERE is_active = 1
+         ORDER BY created_at DESC, id DESC`
+    );
+
+    const runningRows = await runQuery(
+        `SELECT cdk_code, MAX(updated_at) AS updated_at
+         FROM task_logs
+         WHERE status = 'running'
+           AND cdk_code IS NOT NULL
+         GROUP BY cdk_code`
+    );
+    const runningSet = new Set(runningRows.map((row) => String(row.cdk_code || '').trim()).filter(Boolean));
+
+    return rows.map((row) => ({
+        code: row.cdk_code,
+        status: runningSet.has(String(row.cdk_code || '').trim())
+            ? 'processing'
+            : (row.used_at ? 'used' : 'unused'),
+        type: row.type || '自助',
+        shipped: Boolean(row.shipped_at),
+        shipped_at: row.shipped_at
+            ? new Date(row.shipped_at).toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-')
+            : null,
+        used_at: row.used_at
+            ? new Date(row.used_at).toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-')
+            : null
+    }));
+}
+
+async function markCdkShipped(cdk) {
+    const result = await runExecute(
+        `UPDATE cdk_codes
+         SET shipped_at = COALESCE(shipped_at, CURRENT_TIMESTAMP)
+         WHERE cdk_code = ?
+           AND is_active = 1`,
+        [String(cdk)]
+    );
+    return result.affectedRows > 0;
+}
+async function insertCdks(cdks, options = {}) {
+    const normalized = normalizeCdks(cdks);
+    if (normalized.length === 0) {
+        return {
+            insertedCount: 0,
+            duplicateCount: 0,
+            totalCount: 0
+        };
+    }
+
+    const values = normalized.map((cdk) => [cdk, 1, options.type || '自助']);
+    console.log(`正在插入 ${values.length} 个 CDK, 类型: ${options.type || '自助'}`);
+
+    const [result] = await getPool().query(
+        `INSERT INTO cdk_codes (cdk_code, is_active, type) VALUES ?`,
+        [values]
+    );
+
+    const insertedCount = Number(result?.affectedRows || 0);
+    console.log(`插入完成, 影响行数: ${insertedCount}`);
+
+    return {
+        insertedCount,
+        duplicateCount: Math.max(0, normalized.length - insertedCount),
+        totalCount: normalized.length
+    };
+}
+
+async function deleteCdk(cdk) {
+    await runExecute(`DELETE FROM cdk_codes WHERE cdk_code = ?`, [String(cdk)]);
+}
+
+async function verifyCdk(cdk) {
+    const rows = await runQuery(
+        `SELECT COUNT(*) AS count
+         FROM cdk_codes
+         WHERE cdk_code = ?
+           AND is_active = 1
+           AND used_at IS NULL`,
+        [String(cdk)]
+    );
+
+    return Number(rows[0]?.count || 0) > 0;
+}
+
+async function verifyCdkDetails(cdk) {
+    const rows = await runQuery(
+        `SELECT * FROM cdk_codes
+         WHERE cdk_code = ?
+           AND is_active = 1`,
+        [String(cdk)]
+    );
+    return rows[0] || null;
+}
+
+async function recordCdkFailure(cdk) {
+    // 增加失败次数
+    await runExecute(
+        `UPDATE cdk_codes 
+         SET fail_count = fail_count + 1 
+         WHERE cdk_code = ?`,
+        [String(cdk)]
+    );
+
+    // 检查是否达到 3 次
+    const cdkDetails = await verifyCdkDetails(cdk);
+    if (cdkDetails && cdkDetails.fail_count >= 3) {
+        // 达到 3 次，设置 10 分钟冷却，并重置失败次数
+        await runExecute(
+            `UPDATE cdk_codes 
+             SET cooldown_until = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 10 MINUTE),
+                 fail_count = 0
+             WHERE cdk_code = ?`,
+            [String(cdk)]
+        );
+        return true; // 触发了冷却
+    }
+    return false;
+}
+
+async function resetCdkFailure(cdk) {
+    await runExecute(
+        `UPDATE cdk_codes 
+         SET fail_count = 0, cooldown_until = NULL 
+         WHERE cdk_code = ?`,
+        [String(cdk)]
+    );
+}
+
+async function getActivationAttemptLimit(scopeType, scopeKey) {
+    const rows = await runQuery(
+        `SELECT scope_type, scope_key, fail_count, cooldown_until
+         FROM activation_attempt_limits
+         WHERE scope_type = ?
+           AND scope_key = ?
+         LIMIT 1`,
+        [String(scopeType), String(scopeKey)]
+    );
+    return rows[0] || null;
+}
+
+async function recordActivationAttemptFailure(scopeType, scopeKey) {
+    await runExecute(
+        `INSERT INTO activation_attempt_limits (scope_type, scope_key, fail_count, cooldown_until)
+         VALUES (?, ?, 1, NULL)
+         ON DUPLICATE KEY UPDATE fail_count = fail_count + 1`,
+        [String(scopeType), String(scopeKey)]
+    );
+
+    const limit = await getActivationAttemptLimit(scopeType, scopeKey);
+    if (limit && Number(limit.fail_count || 0) >= 3) {
+        await runExecute(
+            `UPDATE activation_attempt_limits
+             SET cooldown_until = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 10 MINUTE),
+                 fail_count = 0
+             WHERE scope_type = ?
+               AND scope_key = ?`,
+            [String(scopeType), String(scopeKey)]
+        );
+        return true;
+    }
+    return false;
+}
+
+async function resetActivationAttemptFailure(scopeType, scopeKey) {
+    await runExecute(
+        `DELETE FROM activation_attempt_limits
+         WHERE scope_type = ?
+           AND scope_key = ?`,
+        [String(scopeType), String(scopeKey)]
+    );
+}
+
+async function markCdkUsed(cdk) {
+    const result = await runExecute(
+        `UPDATE cdk_codes
+         SET used_at = CURRENT_TIMESTAMP
+         WHERE cdk_code = ?
+           AND is_active = 1
+           AND used_at IS NULL`,
+        [String(cdk)]
+    );
+    return result.affectedRows > 0;
+}
+
+async function markCdkUnused(cdk) {
+    await runExecute(
+        `UPDATE cdk_codes
+         SET used_at = NULL
+         WHERE cdk_code = ?
+           AND is_active = 1`,
+        [String(cdk)]
+    );
+}
+
+async function deletePhoneAsset(phone) {
+    if (!phone) {
+        return;
+    }
+
+    await runExecute(
+        `UPDATE phone_assets
+         SET is_active = 0,
+             status = '已报废',
+             in_use = 0,
+             locked_at = NULL,
+             locked_by = NULL
+         WHERE phone = ?`,
+        [String(phone)]
+    );
+}
+
+async function recordPhoneSmsNoCodeFailure(phone, threshold = 2) {
+    const normalizedPhone = String(phone || '').trim();
+    if (!normalizedPhone) {
+        return { phone: normalizedPhone, count: 0, threshold: Number(threshold || 2), deactivated: false, updated: false };
+    }
+
+    const limit = Math.max(1, Number(threshold || 2) || 2);
+    const rows = await runQuery(
+        `SELECT sms_no_code_count, is_active
+         FROM phone_assets
+         WHERE phone = ?
+         LIMIT 1`,
+        [normalizedPhone]
+    );
+    if (!rows.length) {
+        return { phone: normalizedPhone, count: 0, threshold: limit, deactivated: false, updated: false };
+    }
+
+    const nextCount = Math.max(0, Number(rows[0].sms_no_code_count || 0)) + 1;
+    const shouldDeactivate = nextCount >= limit;
+    await runExecute(
+        shouldDeactivate
+            ? `UPDATE phone_assets
+               SET sms_no_code_count = ?,
+                   is_active = 0,
+                   status = '已报废',
+                   in_use = 0,
+                   locked_at = NULL,
+                   locked_by = NULL
+               WHERE phone = ?`
+            : `UPDATE phone_assets
+               SET sms_no_code_count = ?
+               WHERE phone = ?`,
+        [nextCount, normalizedPhone]
+    );
+
+    return {
+        phone: normalizedPhone,
+        count: nextCount,
+        threshold: limit,
+        deactivated: shouldDeactivate,
+        updated: true
+    };
+}
+
+async function recordPhonePaypalRejectedFailure(phone, threshold = 10) {
+    const normalizedPhone = normalizePhoneAssetValue(phone);
+    if (!normalizedPhone) {
+        return { phone: normalizedPhone, count: 0, threshold: Number(threshold || 10), deactivated: false, updated: false };
+    }
+
+    const limit = Math.max(1, Number(threshold || 10) || 10);
+    const rows = await runQuery(
+        `SELECT paypal_rejected_count
+         FROM phone_assets
+         WHERE phone = ?
+         LIMIT 1`,
+        [normalizedPhone]
+    );
+    if (!rows.length) {
+        return { phone: normalizedPhone, count: 0, threshold: limit, deactivated: false, updated: false };
+    }
+
+    const nextCount = Math.max(0, Number(rows[0].paypal_rejected_count || 0)) + 1;
+    const shouldDeactivate = nextCount >= limit;
+    await runExecute(
+        shouldDeactivate
+            ? `UPDATE phone_assets
+               SET paypal_rejected_count = ?,
+                   is_active = 0,
+                   status = 'PayPal拒绝过多',
+                   in_use = 0,
+                   locked_at = NULL,
+                   locked_by = NULL
+               WHERE phone = ?`
+            : `UPDATE phone_assets
+               SET paypal_rejected_count = ?
+               WHERE phone = ?`,
+        [nextCount, normalizedPhone]
+    );
+
+    return {
+        phone: normalizedPhone,
+        count: nextCount,
+        threshold: limit,
+        deactivated: shouldDeactivate,
+        updated: true
+    };
+}
+
+async function resetPhoneSmsNoCodeFailures(phone) {
+    const normalizedPhone = String(phone || '').trim();
+    if (!normalizedPhone) {
+        return { phone: normalizedPhone, updated: false };
+    }
+    const result = await runExecute(
+        `UPDATE phone_assets
+         SET sms_no_code_count = 0
+         WHERE phone = ?
+           AND sms_no_code_count <> 0`,
+        [normalizedPhone]
+    );
+    return {
+        phone: normalizedPhone,
+        updated: Number(result.affectedRows || 0) > 0
+    };
+}
+
+async function deleteCardAsset(cardNumber) {
+    if (!cardNumber) {
+        return;
+    }
+
+    await runExecute(
+        `UPDATE card_assets
+         SET is_active = 0,
+             status = '已报废'
+         WHERE card_number = ?`,
+        [String(cardNumber)]
+    );
+}
+
+// 在事务里挑一个未占用资产并立即标记 in_use；无可用资产时返回 null 而不是阻塞。
+// 用 FOR UPDATE SKIP LOCKED 避免两个并发任务同时抢同一行。
+async function reserveAssetRow(connection, table, columns, ownerKey, options = {}) {
+    const staleThreshold = new Date(Date.now() - ASSET_LOCK_STALE_MS);
+    const colList = ['id', ...columns].join(', ');
+    const excludedIds = [...new Set(
+        (Array.isArray(options.excludedIds) ? options.excludedIds : [])
+            .map((id) => Number(id))
+            .filter((id) => Number.isInteger(id) && id > 0)
+    )];
+    const excludedSql = excludedIds.length > 0
+        ? ` AND id NOT IN (${excludedIds.map(() => '?').join(', ')})`
+        : '';
+    const resourceType = String(options.resourceType || '').trim();
+    const resourceKeyPrefix = String(options.resourceKeyPrefix || '').trim();
+    const cooldownSql = resourceType && resourceKeyPrefix
+        ? ` AND NOT EXISTS (
+                SELECT 1
+                FROM runtime_resource_scores rrs
+                WHERE rrs.resource_type = ?
+                  AND rrs.resource_key = CONCAT(?, id)
+                  AND rrs.cooldown_until IS NOT NULL
+                  AND rrs.cooldown_until > CURRENT_TIMESTAMP
+             )`
+        : '';
+    const cooldownParams = resourceType && resourceKeyPrefix ? [resourceType, resourceKeyPrefix] : [];
+    const orderSql = table === 'phone_assets'
+        ? `usage_count ASC, paypal_rejected_count ASC, COALESCE(last_reserved_at, '1970-01-01') ASC, sort_order ASC, id ASC`
+        : `usage_count ASC, COALESCE(last_reserved_at, '1970-01-01') ASC, sort_order ASC, id ASC`;
+    const [rows] = await connection.query(
+        `SELECT ${colList}
+         FROM ${table}
+         WHERE is_active = 1
+           AND (in_use = 0 OR locked_at IS NULL OR locked_at < ?)
+           ${excludedSql}
+           ${cooldownSql}
+         ORDER BY ${orderSql}
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED`,
+        [staleThreshold, ...excludedIds, ...cooldownParams]
+    );
+
+    if (!rows.length) {
+        return null;
+    }
+
+    const row = rows[0];
+    await connection.query(
+        `UPDATE ${table}
+         SET in_use = 1,
+             locked_at = CURRENT_TIMESTAMP,
+             locked_by = ?,
+             last_reserved_at = CURRENT_TIMESTAMP,
+             usage_count = usage_count + 1
+         WHERE id = ?`,
+        [String(ownerKey || '').slice(0, 64) || null, row.id]
+    );
+
+    return row;
+}
+
+function buildEmptyRuntimeAssets(extra = {}) {
+    return {
+        phoneAssetId: null,
+        cardAssetId: null,
+        phone: { phone: '未配置', key: '', usage_count: 0 },
+        card: { number: '', expiry: '', cvc: '', name: '', address: '', city: '', state: '', zip: '', country: '', usage_count: 0 },
+        proxy: '',
+        proxyResourceKey: '',
+        proxyResourceLabel: '',
+        available: false,
+        ...extra
+    };
+}
+
+function hashRuntimeResourceValue(value) {
+    return crypto.createHash('sha256')
+        .update(String(value || ''))
+        .digest('hex')
+        .slice(0, 16);
+}
+
+function describeProxyRuntimeResource(proxyUrl) {
+    const raw = String(proxyUrl || '').trim();
+    if (!raw || isDirectProxyValue(raw)) {
+        return { key: '', label: '' };
+    }
+    let label = 'proxy';
+    try {
+        const parsed = new URL(raw);
+        label = `${parsed.protocol.replace(/:$/, '')}:${parsed.hostname || 'proxy'}${parsed.port ? `:${parsed.port}` : ''}`;
+    } catch (_) {
+        label = 'proxy';
+    }
+    const fingerprint = hashRuntimeResourceValue(raw);
+    return {
+        key: `proxy:${fingerprint}`,
+        label: `${label}#${fingerprint.slice(0, 8)}`
+    };
+}
+
+function parseProxyPoolEntries(rawValue = '') {
+    return String(rawValue || '')
+        .split(/\r?\n/)
+        .map((value) => value.trim())
+        .filter((value) => value && !isDirectProxyValue(value))
+        .map((value) => ({
+            raw: value,
+            resource: describeProxyRuntimeResource(value)
+        }))
+        .filter((entry) => entry.resource.key);
+}
+
+async function pickAvailableRuntimeProxy(connection, proxyRows) {
+    const proxyEntries = parseProxyPoolEntries(proxyRows?.[0]?.config_value || '');
+
+    if (!proxyEntries.length) {
+        return { proxy: '', proxyResourceKey: '', proxyResourceLabel: '' };
+    }
+
+    const keys = [...new Set(proxyEntries.map((entry) => entry.resource.key))];
+    const [cooldownRows] = await connection.query(
+        `SELECT resource_key
+         FROM runtime_resource_scores
+         WHERE resource_type = 'payment_proxy'
+           AND resource_key IN (${keys.map(() => '?').join(', ')})
+           AND cooldown_until IS NOT NULL
+           AND cooldown_until > CURRENT_TIMESTAMP`,
+        keys
+    );
+    const cooledKeys = new Set(cooldownRows.map((row) => String(row.resource_key || '')));
+    const available = proxyEntries.filter((entry) => !cooledKeys.has(entry.resource.key));
+    if (!available.length) {
+        return { proxy: '', proxyResourceKey: '', proxyResourceLabel: '' };
+    }
+    const picked = available[Math.floor(Math.random() * available.length)];
+    return {
+        proxy: substituteProxySession(picked.raw),
+        proxyResourceKey: picked.resource.key,
+        proxyResourceLabel: picked.resource.label
+    };
+}
+
+function normalizeRuntimeResourceType(value, fallback = 'proxy') {
+    return String(value || fallback || 'proxy')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .slice(0, 32) || fallback;
+}
+
+async function reserveActiveProxy(input = {}) {
+    const configKey = String(input.configKey || input.config_key || 'proxy').trim() || 'proxy';
+    const resourceType = normalizeRuntimeResourceType(input.resourceType || input.resource_type || configKey || 'proxy', 'proxy');
+    const ownerKey = String(input.ownerKey || input.owner_key || '').slice(0, 128) || null;
+    const excludedKeys = new Set(
+        (Array.isArray(input.excludeResourceKeys || input.exclude_resource_keys)
+            ? (input.excludeResourceKeys || input.exclude_resource_keys)
+            : [])
+            .map((value) => String(value || '').trim())
+            .filter(Boolean)
+    );
+    const staleMinutes = Math.max(5, Math.min(24 * 60, Number(input.staleMinutes || input.stale_minutes || 90) || 90));
+
+    const rows = await runQuery(
+        `SELECT config_value FROM app_config WHERE config_key = ? LIMIT 1`,
+        [configKey]
+    );
+    const rawValue = String(rows[0]?.config_value || '');
+    if (isDirectProxyValue(rawValue)) {
+        return {
+            proxy: '',
+            proxyRaw: '',
+            proxyResourceKey: '',
+            proxyResourceLabel: '',
+            proxyPoolSize: 0,
+            unavailableReason: ''
+        };
+    }
+    const proxyEntries = parseProxyPoolEntries(rawValue);
+    if (!proxyEntries.length) {
+        return {
+            proxy: '',
+            proxyRaw: '',
+            proxyResourceKey: '',
+            proxyResourceLabel: '',
+            proxyPoolSize: 0,
+            unavailableReason: ''
+        };
+    }
+
+    return withTransaction(async (connection) => {
+        for (const entry of proxyEntries) {
+            await connection.execute(
+                `INSERT INTO runtime_resource_scores
+                    (resource_type, resource_key, resource_label)
+                 VALUES (?, ?, ?)
+                 ON DUPLICATE KEY UPDATE
+                    resource_label = IF(VALUES(resource_label) <> '', VALUES(resource_label), resource_label)`,
+                [resourceType, entry.resource.key, entry.resource.label]
+            );
+        }
+
+        const candidates = proxyEntries.filter((entry) => !excludedKeys.has(entry.resource.key));
+        if (!candidates.length) {
+            return {
+                proxy: '',
+                proxyRaw: '',
+                proxyResourceKey: '',
+                proxyResourceLabel: '',
+                proxyPoolSize: proxyEntries.length,
+                unavailableReason: 'all_excluded'
+            };
+        }
+
+        const keys = candidates.map((entry) => entry.resource.key);
+        const [lockRows] = await connection.query(
+            `SELECT resource_key
+               FROM runtime_resource_scores
+              WHERE resource_type = ?
+                AND resource_key IN (${keys.map(() => '?').join(', ')})
+                AND (cooldown_until IS NULL OR cooldown_until <= CURRENT_TIMESTAMP)
+                AND (COALESCE(in_use, 0) = 0
+                     OR locked_at IS NULL
+                     OR locked_at < TIMESTAMPADD(MINUTE, ?, CURRENT_TIMESTAMP))
+              ORDER BY score DESC,
+                       failure_count ASC,
+                       COALESCE(last_reserved_at, '1970-01-01') ASC,
+                       RAND()
+              LIMIT 1
+              FOR UPDATE SKIP LOCKED`,
+            [resourceType, ...keys, -staleMinutes]
+        );
+        if (!lockRows.length) {
+            return {
+                proxy: '',
+                proxyRaw: '',
+                proxyResourceKey: '',
+                proxyResourceLabel: '',
+                proxyPoolSize: proxyEntries.length,
+                unavailableReason: 'busy_or_cooling'
+            };
+        }
+
+        const pickedKey = String(lockRows[0].resource_key || '');
+        const picked = candidates.find((entry) => entry.resource.key === pickedKey) || candidates[0];
+        await connection.execute(
+            `UPDATE runtime_resource_scores
+                SET in_use = 1,
+                    locked_at = CURRENT_TIMESTAMP,
+                    locked_by = ?,
+                    last_reserved_at = CURRENT_TIMESTAMP
+              WHERE resource_type = ?
+                AND resource_key = ?`,
+            [ownerKey, resourceType, picked.resource.key]
+        );
+
+        return {
+            proxy: substituteProxySession(picked.raw),
+            proxyRaw: picked.raw,
+            proxyResourceKey: picked.resource.key,
+            proxyResourceLabel: picked.resource.label,
+            proxyPoolSize: proxyEntries.length,
+            unavailableReason: ''
+        };
+    });
+}
+
+async function releaseActiveProxy(input = {}) {
+    const resourceType = normalizeRuntimeResourceType(input.resourceType || input.resource_type || 'proxy', 'proxy');
+    const resourceKey = String(input.resourceKey || input.resource_key || '').trim();
+    if (!resourceKey) {
+        return 0;
+    }
+    const result = await runExecute(
+        `UPDATE runtime_resource_scores
+            SET in_use = 0,
+                locked_at = NULL,
+                locked_by = NULL
+          WHERE resource_type = ?
+            AND resource_key = ?`,
+        [resourceType, resourceKey]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function releaseAssetByIdInTransaction(connection, table, id) {
+    if (!id) {
+        return;
+    }
+    await connection.query(
+        `UPDATE ${table}
+         SET in_use = 0,
+             locked_at = NULL,
+             locked_by = NULL
+         WHERE id = ?`,
+        [Number(id)]
+    );
+}
+
+async function updatePhoneAssetStatus(phone, isActive) {
+    const normalizedPhone = String(phone || '').trim();
+    if (!normalizedPhone) {
+        return { updated: false, changed: false };
+    }
+
+    const activeFlag = isActive ? 1 : 0;
+    const status = activeFlag ? '正常' : '已报废';
+    const result = activeFlag
+        ? await runExecute(
+            `UPDATE phone_assets
+             SET is_active = 1,
+                 status = ?,
+                 sms_no_code_count = 0,
+                 paypal_rejected_count = 0
+             WHERE phone = ?`,
+            [status, normalizedPhone]
+        )
+        : await runExecute(
+            `UPDATE phone_assets
+             SET is_active = 0,
+                 status = ?,
+                 in_use = 0,
+                 locked_at = NULL,
+                 locked_by = NULL
+             WHERE phone = ?`,
+            [status, normalizedPhone]
+        );
+
+    return {
+        updated: Number(result.affectedRows || 0) > 0,
+        changed: Number(result.changedRows || 0) > 0,
+        phone: normalizedPhone,
+        is_active: activeFlag,
+        status
+    };
+}
+
+async function getRuntimeAssetAvailability() {
+    const staleThreshold = new Date(Date.now() - ASSET_LOCK_STALE_MS);
+    const [phoneRows, cardRows] = await Promise.all([
+        runQuery(
+            `SELECT
+                COUNT(*) AS total_active,
+                COALESCE(SUM(CASE WHEN in_use = 1 AND locked_at >= ? THEN 1 ELSE 0 END), 0) AS busy,
+                COALESCE(SUM(CASE
+                    WHEN (in_use = 0 OR locked_at IS NULL OR locked_at < ?)
+                     AND NOT EXISTS (
+                        SELECT 1
+                        FROM runtime_resource_scores rrs
+                        WHERE rrs.resource_type = 'phone'
+                          AND rrs.resource_key = CONCAT('phone_asset:', phone_assets.id)
+                          AND rrs.cooldown_until IS NOT NULL
+                          AND rrs.cooldown_until > CURRENT_TIMESTAMP
+                     )
+                    THEN 1 ELSE 0 END), 0) AS available
+             FROM phone_assets
+             WHERE is_active = 1`,
+            [staleThreshold, staleThreshold]
+        ),
+        runQuery(
+            `SELECT
+                COUNT(*) AS total_active,
+                COALESCE(SUM(CASE WHEN in_use = 1 AND locked_at >= ? THEN 1 ELSE 0 END), 0) AS busy,
+                COALESCE(SUM(CASE
+                    WHEN (in_use = 0 OR locked_at IS NULL OR locked_at < ?)
+                     AND NOT EXISTS (
+                        SELECT 1
+                        FROM runtime_resource_scores rrs
+                        WHERE rrs.resource_type = 'card'
+                          AND rrs.resource_key = CONCAT('card_asset:', card_assets.id)
+                          AND rrs.cooldown_until IS NOT NULL
+                          AND rrs.cooldown_until > CURRENT_TIMESTAMP
+                     )
+                    THEN 1 ELSE 0 END), 0) AS available
+             FROM card_assets
+             WHERE is_active = 1`,
+            [staleThreshold, staleThreshold]
+        )
+    ]);
+    const phone = phoneRows[0] || {};
+    const card = cardRows[0] || {};
+    const phoneActive = Number(phone.total_active || 0);
+    const cardActive = Number(card.total_active || 0);
+    const phoneAvailable = Number(phone.available || 0);
+    const cardAvailable = Number(card.available || 0);
+
+    return {
+        phoneActive,
+        cardActive,
+        phoneBusy: Number(phone.busy || 0),
+        cardBusy: Number(card.busy || 0),
+        phoneAvailable,
+        cardAvailable,
+        totalPairs: Math.min(phoneActive, cardActive),
+        availablePairs: Math.min(phoneAvailable, cardAvailable)
+    };
+}
+
+async function reserveRuntimeAssets(ownerKey = '', options = {}) {
+    return withTransaction(async (connection) => {
+        const readProxyRows = async () => {
+            const [proxyRows] = await connection.query(`SELECT config_value FROM app_config WHERE config_key = ? LIMIT 1`, ['proxy']);
+            return proxyRows;
+        };
+        const phoneRow = await reserveAssetRow(
+            connection,
+            'phone_assets',
+            ['phone', 'sms_api_key', 'usage_count'],
+            ownerKey,
+            {
+                excludedIds: options.excludedPhoneAssetIds || options.excludePhoneAssetIds || [],
+                resourceType: 'phone',
+                resourceKeyPrefix: 'phone_asset:'
+            }
+        );
+        if (!phoneRow) {
+            const proxyRows = await readProxyRows();
+            const proxyPick = await pickAvailableRuntimeProxy(connection, proxyRows);
+            return buildEmptyRuntimeAssets({
+                unavailableReason: 'NO_FREE_PHONE',
+                ...proxyPick
+            });
+        }
+
+        const cardRow = await reserveAssetRow(
+            connection,
+            'card_assets',
+            [
+                'card_number',
+                'card_expiry',
+                'card_cvc',
+                'card_holder_name',
+                'billing_address',
+                'billing_city',
+                'billing_state',
+                'billing_zip',
+                'billing_country',
+                'usage_count'
+            ],
+            ownerKey,
+            {
+                excludedIds: options.excludedCardAssetIds || options.excludeCardAssetIds || [],
+                resourceType: 'card',
+                resourceKeyPrefix: 'card_asset:'
+            }
+        );
+
+        if (!cardRow) {
+            await releaseAssetByIdInTransaction(connection, 'phone_assets', phoneRow.id);
+            const proxyRows = await readProxyRows();
+            const proxyPick = await pickAvailableRuntimeProxy(connection, proxyRows);
+            return buildEmptyRuntimeAssets({
+                unavailableReason: 'NO_FREE_CARD',
+                ...proxyPick
+            });
+        }
+
+        const proxyRows = await readProxyRows();
+        const proxyPick = await pickAvailableRuntimeProxy(connection, proxyRows);
+
+        return {
+            phoneAssetId: phoneRow?.id || null,
+            cardAssetId: cardRow?.id || null,
+            phone: phoneRow
+                ? {
+                    phone: phoneRow.phone,
+                    key: phoneRow.sms_api_key,
+                    usage_count: Number(phoneRow.usage_count || 0)
+                }
+                : { phone: '未配置', key: '', usage_count: 0 },
+            card: cardRow
+                ? {
+                    number: cardRow.card_number,
+                    expiry: cardRow.card_expiry,
+                    cvc: cardRow.card_cvc,
+                    name: cardRow.card_holder_name || '',
+                    address: cardRow.billing_address || '',
+                    city: cardRow.billing_city || '',
+                    state: cardRow.billing_state || '',
+                    zip: cardRow.billing_zip || '',
+                    country: cardRow.billing_country || '',
+                    usage_count: Number(cardRow.usage_count || 0)
+                }
+                : { number: '', expiry: '', cvc: '', name: '', address: '', city: '', state: '', zip: '', country: '', usage_count: 0 },
+            proxy: proxyPick.proxy,
+            proxyResourceKey: proxyPick.proxyResourceKey,
+            proxyResourceLabel: proxyPick.proxyResourceLabel,
+            available: true
+        };
+    });
+}
+
+async function reservePhoneAsset(ownerKey = '', options = {}) {
+    return withTransaction(async (connection) => {
+        const phoneRow = await reserveAssetRow(
+            connection,
+            'phone_assets',
+            ['phone', 'sms_api_key', 'usage_count'],
+            ownerKey,
+            {
+                excludedIds: options.excludedPhoneAssetIds || options.excludePhoneAssetIds || [],
+                resourceType: 'phone',
+                resourceKeyPrefix: 'phone_asset:'
+            }
+        );
+        if (!phoneRow) {
+            return {
+                phoneAssetId: null,
+                phone: { phone: '未配置', key: '', usage_count: 0 },
+                available: false,
+                unavailableReason: 'NO_FREE_PHONE'
+            };
+        }
+        return {
+            phoneAssetId: phoneRow.id,
+            phone: {
+                phone: phoneRow.phone,
+                key: phoneRow.sms_api_key,
+                usage_count: Number(phoneRow.usage_count || 0)
+            },
+            available: true
+        };
+    });
+}
+
+async function releaseAssetById(table, id) {
+    if (!id) {
+        return;
+    }
+    await runExecute(
+        `UPDATE ${table}
+         SET in_use = 0,
+             locked_at = NULL,
+             locked_by = NULL
+         WHERE id = ?`,
+        [Number(id)]
+    );
+}
+
+async function releaseRuntimeAssets({ phoneAssetId, cardAssetId } = {}) {
+    const tasks = [];
+    if (phoneAssetId) tasks.push(releaseAssetById('phone_assets', phoneAssetId));
+    if (cardAssetId) tasks.push(releaseAssetById('card_assets', cardAssetId));
+    if (tasks.length) {
+        await Promise.all(tasks);
+    }
+}
+
+// 兜底：把超过 ASSET_LOCK_STALE_MS 仍未释放的锁强制清理（任务进程崩溃后回收用）
+async function releaseStaleAssetLocks() {
+    const staleThreshold = new Date(Date.now() - ASSET_LOCK_STALE_MS);
+    const codeResourceStaleThreshold = new Date(Date.now() - POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS);
+    const [phoneResult, cardResult, poolResult, codeResourceResult] = await Promise.all([
+        runExecute(
+            `UPDATE phone_assets
+             SET in_use = 0, locked_at = NULL, locked_by = NULL
+             WHERE in_use = 1 AND (locked_at IS NULL OR locked_at < ?)`,
+            [staleThreshold]
+        ),
+        runExecute(
+            `UPDATE card_assets
+             SET in_use = 0, locked_at = NULL, locked_by = NULL
+             WHERE in_use = 1 AND (locked_at IS NULL OR locked_at < ?)`,
+            [staleThreshold]
+        ),
+        runExecute(
+            `UPDATE pool_emails
+             SET in_use = 0, locked_at = NULL, locked_by = NULL
+             WHERE product_success = 0
+               AND in_use = 1
+               AND (locked_at IS NULL OR locked_at < ?)`,
+            [staleThreshold]
+        ),
+        runExecute(
+            `DELETE FROM pool_email_code_resource_locks
+             WHERE locked_at IS NULL OR locked_at < ?`,
+            [codeResourceStaleThreshold]
+        ).catch(() => ({ affectedRows: 0 }))
+    ]);
+
+    return {
+        phoneReleased: Number(phoneResult?.affectedRows || 0),
+        cardReleased: Number(cardResult?.affectedRows || 0),
+        poolReleased: Number(poolResult?.affectedRows || 0),
+        poolCodeResourceReleased: Number(codeResourceResult?.affectedRows || 0)
+    };
+}
+
+function extractMotherBatchActiveEmailFromTask(row = {}) {
+    const message = String(row.message || '');
+    const messageMatch = message.match(/正在注册母号\s+([^\s(（]+)/i);
+    if (messageMatch && /@/.test(messageMatch[1] || '')) {
+        return String(messageMatch[1]).trim();
+    }
+    try {
+        const payload = JSON.parse(String(row.raw_output || '{}'));
+        const active = Array.isArray(payload.activeSlots) ? payload.activeSlots : [];
+        for (const item of active) {
+            const email = String(item?.email || '').trim();
+            if (email && /@/.test(email)) return email;
+        }
+    } catch (_) { }
+    return '';
+}
+
+async function failRunningTasksAfterRestart() {
+    const runningMotherTasks = await runQuery(
+        `SELECT job_key, cdk_code, message, raw_output
+           FROM task_logs
+          WHERE status = 'running'
+            AND cdk_code LIKE 'MOTHER_BATCH_REGISTER:%'`
+    ).catch(() => []);
+
+    for (const row of runningMotherTasks) {
+        const email = extractMotherBatchActiveEmailFromTask(row);
+        if (!email) continue;
+        await runExecute(
+            `UPDATE pool_emails
+                SET in_use = 0,
+                    locked_at = NULL,
+                    locked_by = NULL,
+                    mother_register_fail_count = COALESCE(mother_register_fail_count, 0) + 1,
+                    mother_register_last_error = 'SERVICE_RESTART_INTERRUPTED',
+                    mother_register_failed_at = CURRENT_TIMESTAMP,
+                    mother_register_cooldown_until = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 120 MINUTE)
+              WHERE LOWER(email) = LOWER(?)
+                AND COALESCE(mother_registered, 0) = 0`,
+            [email]
+        ).catch(() => { });
+    }
+
+    const result = await runExecute(
+        `UPDATE task_logs
+         SET status = 'failed',
+             message = LEFT(CASE
+                 WHEN message IS NULL OR message = ''
+                     THEN '服务重启后任务已中止，请重新发起'
+                 ELSE CONCAT(message, '（服务重启后已中止，请重新发起）')
+             END, ${TASK_LOG_MESSAGE_MAX_CHARS}),
+             progress = GREATEST(progress, 100)
+         WHERE status = 'running'`
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+// 启动时先把所有 in_use 标记彻底重置（崩溃重启场景）
+async function resetAllAssetLocks() {
+    await Promise.all([
+        runExecute(`UPDATE phone_assets SET in_use = 0, locked_at = NULL, locked_by = NULL WHERE in_use = 1`),
+        runExecute(`UPDATE card_assets SET in_use = 0, locked_at = NULL, locked_by = NULL WHERE in_use = 1`),
+        runExecute(`UPDATE pool_emails SET in_use = 0, locked_at = NULL, locked_by = NULL WHERE product_success = 0 AND in_use = 1`),
+        runExecute(`UPDATE runtime_resource_scores SET in_use = 0, locked_at = NULL, locked_by = NULL WHERE in_use = 1`).catch(() => ({ affectedRows: 0 })),
+        runExecute(`DELETE FROM pool_email_code_resource_locks`).catch(() => ({ affectedRows: 0 }))
+    ]);
+}
+
+// 支持两种格式：
+//   1) Outlook/MS OAuth2:  email----password----client_id----refresh_token
+//   2) 邮箱 API:            email----https://example.com/query/email
+//   3) 简单密码:            email\tpassword   或   email password
+//   4) 主邮箱 IMAP 模式:    email
+function parseMailTxtImport(text) {
+    const lines = String(text || '').split(/\r?\n/);
+    const out = [];
+    let skipped = 0;
+
+    for (const raw of lines) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) {
+            continue;
+        }
+
+        let email = '';
+        let password = '';
+        let clientId = '';
+        let refreshToken = '';
+
+        if (line.includes('----')) {
+            const segs = line.split('----').map((s) => s.trim());
+            if (segs.length >= 4 && segs[0].includes('@')) {
+                email = segs[0].toLowerCase();
+                password = segs[1] || '';
+                clientId = segs[2] || '';
+                refreshToken = segs.slice(3).join('----').trim();
+            } else if (segs.length >= 2 && segs[0].includes('@')) {
+                email = segs[0].toLowerCase();
+                password = segs.slice(1).join('----').trim();
+            } else {
+                skipped += 1;
+                continue;
+            }
+        } else {
+            let parts = line.split('\t').map((s) => s.trim()).filter(Boolean);
+            if (parts.length < 2) {
+                parts = line.split(/\s+/).filter(Boolean);
+            }
+            if (parts.length < 1 || !parts[0].includes('@')) {
+                skipped += 1;
+                continue;
+            }
+            email = parts[0].toLowerCase();
+            password = parts.slice(1).join(' ').trim();
+        }
+
+        if (!email) {
+            skipped += 1;
+            continue;
+        }
+
+        password = normalizePoolEmailApiUrlValue(password);
+        out.push({ email, password, clientId, refreshToken });
+    }
+
+    return { rows: out, skipped };
+}
+
+async function bulkImportPoolEmails(text) {
+    const { rows, skipped } = parseMailTxtImport(text);
+    let applied = 0;
+    let oauthCount = 0;
+    let apiCount = 0;
+
+    await withTransaction(async (connection) => {
+        for (let i = 0; i < rows.length; i++) {
+            const { email, password, clientId, refreshToken } = rows[i];
+            const codeResourceKey = normalizePoolEmailCodeResourceKey(password);
+            if (refreshToken) {
+                oauthCount += 1;
+            }
+            if (/^https?:\/\//i.test(String(password || '').trim())) {
+                apiCount += 1;
+            }
+            await connection.execute(
+                `INSERT INTO pool_emails (email, password, client_id, refresh_token, sort_order, is_active, split_mother, split_child, code_resource_key,
+                                          pool_email_source, pool_email_requested_at, pool_email_expires_at)
+                 VALUES (?, ?, ?, ?, ?, 1, 1, 0, ?, '', NULL, NULL)
+                 ON DUPLICATE KEY UPDATE
+                    password = VALUES(password),
+                    code_resource_key = VALUES(code_resource_key),
+                    pool_email_source = '',
+                    pool_email_requested_at = NULL,
+                    pool_email_expires_at = NULL,
+                    client_id = CASE WHEN VALUES(client_id) <> '' THEN VALUES(client_id) ELSE pool_emails.client_id END,
+                    refresh_token = CASE WHEN VALUES(refresh_token) IS NOT NULL AND VALUES(refresh_token) <> ''
+                                         THEN VALUES(refresh_token)
+                                         ELSE pool_emails.refresh_token END,
+                    split_mother = CASE WHEN COALESCE(pool_emails.split_child, 0) = 1 THEN 0 ELSE 1 END,
+                    split_child = COALESCE(pool_emails.split_child, 0),
+                    is_active = 1`,
+                [email, password, clientId || '', refreshToken || null, i, codeResourceKey]
+            );
+            applied += 1;
+        }
+    });
+
+    return { applied, parsed: rows.length, skipped, oauthCount, apiCount };
+}
+
+async function listPoolEmails() {
+    const rows = await runQuery(
+        `SELECT pe.id, pe.email,
+                CASE WHEN LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%' THEN 1 ELSE 0 END AS has_api_url,
+                CASE WHEN LENGTH(TRIM(pe.password)) > 0
+                       AND LOWER(TRIM(pe.password)) NOT LIKE 'http://%'
+                       AND LOWER(TRIM(pe.password)) NOT LIKE 'https://%'
+                     THEN 1 ELSE 0 END AS has_password,
+                CASE WHEN pe.refresh_token IS NOT NULL AND LENGTH(TRIM(pe.refresh_token)) > 0 THEN 1 ELSE 0 END AS has_oauth,
+                pe.registered, pe.registered_at, pe.product_success, pe.product_success_at,
+                COALESCE(pe.mother_registered, 0) AS mother_registered,
+                pe.mother_registered_at,
+                CASE WHEN LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0 THEN 1 ELSE 0 END AS has_mother_password,
+                CASE WHEN LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mother_mfa,
+                COALESCE(pe.mother_exported, 0) AS mother_exported,
+                pe.mother_exported_at,
+                COALESCE(pe.mother_login_verified, 0) AS mother_login_verified,
+                pe.mother_login_verified_at,
+                COALESCE(pe.codex_usage_limit_type, '') AS codex_usage_limit_type,
+                COALESCE(pe.codex_usage_limit_marked, 0) AS codex_usage_limit_marked,
+                pe.codex_usage_limit_checked_at,
+                COALESCE(pe.split_mother, 0) AS split_mother,
+                COALESCE(pe.split_child, 0) AS split_child,
+                pe.split_parent_id,
+                pe.split_parent_email,
+                COALESCE(pe.split_index, 0) AS split_index,
+                pe.split_created_at,
+                (
+                    SELECT COUNT(*)
+                    FROM pool_emails child
+                    WHERE child.is_active = 1
+                      AND COALESCE(child.split_child, 0) = 1
+                      AND (
+                          child.split_parent_id = pe.id
+                          OR LOWER(COALESCE(child.split_parent_email, '')) = LOWER(pe.email)
+                      )
+                ) AS split_child_count,
+                pe.in_use, pe.locked_at, pe.is_active, pe.created_at,
+                COALESCE(pe.pool_email_source, '') AS pool_email_source,
+                pe.pool_email_requested_at, pe.pool_email_expires_at,
+                COALESCE(pe.mother_register_fail_count, 0) AS mother_register_fail_count,
+                COALESCE(pe.mother_register_last_error, '') AS mother_register_last_error,
+                pe.mother_register_failed_at,
+                pe.mother_register_cooldown_until,
+                CASE WHEN pe.mother_register_cooldown_until IS NOT NULL
+                       AND pe.mother_register_cooldown_until > CURRENT_TIMESTAMP
+                     THEN 1 ELSE 0 END AS mother_register_cooling,
+                COALESCE(pe.no_promo, 0) AS no_promo,
+                pe.no_promo_at,
+                CASE WHEN pa.id IS NOT NULL THEN 1 ELSE 0 END AS has_plus
+         FROM pool_emails pe
+         LEFT JOIN product_assets pa
+           ON LOWER(pa.email) = LOWER(pe.email)
+          AND COALESCE(pa.plus_confirmed, 0) = 1
+         LEFT JOIN sub_account_pool sap
+           ON sap.is_active = 1
+          AND (sap.source_pool_email_id = pe.id OR LOWER(sap.email) = LOWER(pe.email))
+         LEFT JOIN mother_account_pool mapool
+           ON mapool.is_active = 1
+          AND (mapool.source_pool_email_id = pe.id OR LOWER(mapool.email) = LOWER(pe.email))
+         WHERE pe.is_active = 1
+           AND sap.id IS NULL
+           AND mapool.id IS NULL
+         ORDER BY pe.id ASC`
+    );
+
+    return rows.map((row) => ({
+        id: row.id,
+        email: row.email,
+        has_password: Number(row.has_password || 0) === 1,
+        has_api_url: Number(row.has_api_url || 0) === 1,
+        has_oauth: Number(row.has_oauth || 0) === 1,
+        registered: Number(row.registered || 0) === 1,
+        registered_at: row.registered_at,
+        mother_registered: Number(row.mother_registered || 0) === 1,
+        mother_registered_at: row.mother_registered_at,
+        has_mother_password: Number(row.has_mother_password || 0) === 1,
+        has_mother_mfa: Number(row.has_mother_mfa || 0) === 1,
+        mother_exported: Number(row.mother_exported || 0) === 1,
+        mother_exported_at: row.mother_exported_at,
+        mother_login_verified: Number(row.mother_login_verified || 0) === 1,
+        mother_login_verified_at: row.mother_login_verified_at,
+        codex_usage_limit_type: row.codex_usage_limit_type || '',
+        codex_usage_limit_marked: Number(row.codex_usage_limit_marked || 0) === 1,
+        codex_usage_limit_checked_at: row.codex_usage_limit_checked_at,
+        split_mother: Number(row.split_mother || 0) === 1,
+        split_child: Number(row.split_child || 0) === 1,
+        split_parent_id: row.split_parent_id || null,
+        split_parent_email: row.split_parent_email || '',
+        split_index: Number(row.split_index || 0),
+        split_created_at: row.split_created_at,
+        split_child_count: Number(row.split_child_count || 0),
+        product_success: Number(row.product_success || 0) === 1,
+        product_success_at: row.product_success_at,
+        no_promo: Number(row.no_promo || 0) === 1,
+        no_promo_at: row.no_promo_at,
+        has_plus: Number(row.has_plus || 0) === 1,
+        in_use: Number(row.in_use || 0) === 1,
+        locked_at: row.locked_at,
+        pool_email_source: row.pool_email_source || '',
+        pool_email_requested_at: row.pool_email_requested_at,
+        pool_email_expires_at: row.pool_email_expires_at,
+        mother_register_fail_count: Number(row.mother_register_fail_count || 0),
+        mother_register_last_error: row.mother_register_last_error || '',
+        mother_register_failed_at: row.mother_register_failed_at,
+        mother_register_cooldown_until: row.mother_register_cooldown_until,
+        mother_register_cooling: Number(row.mother_register_cooling || 0) === 1,
+        created_at: row.created_at
+    }));
+}
+
+async function getPoolEmailCredentials(id) {
+    const rows = await runQuery(
+        `SELECT id, email, password, client_id, refresh_token, registered, is_active
+         FROM pool_emails
+         WHERE id = ?
+         LIMIT 1`,
+        [Number(id)]
+    );
+
+    const row = rows[0];
+    if (!row || Number(row.is_active || 0) !== 1) {
+        return null;
+    }
+
+    return {
+        id: row.id,
+        email: row.email,
+        password: row.password || '',
+        clientId: row.client_id || '',
+        refreshToken: row.refresh_token || '',
+        registered: Number(row.registered || 0) === 1
+    };
+}
+
+async function listMotherBatchCredentialExportRows(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
+        : [];
+    const where = [
+        'is_active = 1',
+        'COALESCE(mother_registered, 0) = 1',
+        'COALESCE(mother_login_verified, 0) = 1',
+        "LENGTH(TRIM(COALESCE(mother_password, ''))) > 0",
+        "LENGTH(TRIM(COALESCE(mother_mfa_link, ''))) > 0"
+    ];
+    const params = [];
+    if (normalizedIds.length > 0) {
+        where.push(`id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
+    }
+    const rows = await runQuery(
+        `SELECT id, email, mother_password, mother_mfa_link, mother_registered_at,
+                COALESCE(mother_exported, 0) AS mother_exported, mother_exported_at,
+                COALESCE(mother_login_verified, 0) AS mother_login_verified, mother_login_verified_at,
+                codex_usage_limit_type, codex_usage_limit_marked
+         FROM pool_emails
+         WHERE ${where.join(' AND ')}
+         ORDER BY id ASC`,
+        params
+    );
+    return rows.map((row) => ({
+        id: row.id,
+        email: row.email,
+        password: row.mother_password || '',
+        mfaLink: row.mother_mfa_link || '',
+        motherRegisteredAt: row.mother_registered_at,
+        motherExported: Number(row.mother_exported || 0) === 1,
+        motherExportedAt: row.mother_exported_at,
+        motherLoginVerified: Number(row.mother_login_verified || 0) === 1,
+        motherLoginVerifiedAt: row.mother_login_verified_at,
+        usageLimitType: row.codex_usage_limit_type || '',
+        usageLimitMarked: Number(row.codex_usage_limit_marked || 0) === 1
+    }));
+}
+
+async function markMotherBatchCredentialsExported(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    if (!normalizedIds.length) {
+        return 0;
+    }
+    const result = await runExecute(
+        `UPDATE pool_emails
+         SET mother_exported = 1,
+             mother_exported_at = CURRENT_TIMESTAMP
+         WHERE id IN (${normalizedIds.map(() => '?').join(', ')})`,
+        normalizedIds
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function deactivateDownflowPoolRecord(tableName, filter = {}) {
+    const id = Number(filter.id || filter.poolEmailId || filter.sourcePoolEmailId || 0);
+    const email = String(filter.email || '').trim();
+    if (!['mother_account_pool', 'sub_account_pool'].includes(tableName) || (!id && !email)) {
+        return 0;
+    }
+    const where = [];
+    const params = [];
+    if (id > 0) {
+        where.push('source_pool_email_id = ?');
+        params.push(id);
+    }
+    if (email) {
+        where.push('LOWER(email) = LOWER(?)');
+        params.push(email);
+    }
+    const result = await runExecute(
+        `UPDATE ${tableName}
+            SET is_active = 0,
+                updated_at = CURRENT_TIMESTAMP
+          WHERE is_active = 1
+            AND (${where.join(' OR ')})`,
+        params
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function syncWeeklyMotherAccountsToMotherPool(filter = {}) {
+    const id = Number(filter.id || filter.poolEmailId || filter.sourcePoolEmailId || 0);
+    const email = String(filter.email || '').trim();
+    const where = [
+        'pe.is_active = 1',
+        'COALESCE(pe.mother_registered, 0) = 1',
+        'COALESCE(pe.mother_login_verified, 0) = 1',
+        "(LOWER(TRIM(COALESCE(pe.codex_usage_limit_type, ''))) = 'weekly' OR COALESCE(pe.codex_usage_limit_marked, 0) = 1)",
+        "LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0",
+        "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0"
+    ];
+    const params = [];
+    if (id > 0) {
+        where.push('pe.id = ?');
+        params.push(id);
+    } else if (email) {
+        where.push('LOWER(pe.email) = LOWER(?)');
+        params.push(email);
+    }
+
+    const result = await runExecute(
+        `INSERT INTO mother_account_pool (
+             source_pool_email_id, email, password, mfa_link,
+             usage_limit_type, usage_limit_marked, login_verified,
+             source_registered_at, is_active
+         )
+         SELECT pe.id,
+                pe.email,
+                LEFT(COALESCE(pe.mother_password, ''), 255),
+                pe.mother_mfa_link,
+                'weekly',
+                1,
+                COALESCE(pe.mother_login_verified, 0),
+                pe.mother_registered_at,
+                1
+           FROM pool_emails pe
+          WHERE ${where.join(' AND ')}
+         ON DUPLICATE KEY UPDATE
+             source_pool_email_id = VALUES(source_pool_email_id),
+             password = VALUES(password),
+             mfa_link = VALUES(mfa_link),
+             usage_limit_type = 'weekly',
+             usage_limit_marked = 1,
+             login_verified = VALUES(login_verified),
+             source_registered_at = COALESCE(VALUES(source_registered_at), mother_account_pool.source_registered_at),
+             is_active = 1,
+             updated_at = CURRENT_TIMESTAMP`,
+        params
+    );
+    const affected = Number(result?.affectedRows || 0);
+    if (affected > 0) {
+        await deactivateDownflowPoolRecord('sub_account_pool', { id, email });
+    }
+    return affected;
+}
+
+async function syncMonthlyMotherAccountsToSubPool(filter = {}) {
+    const id = Number(filter.id || filter.poolEmailId || filter.sourcePoolEmailId || 0);
+    const email = String(filter.email || '').trim();
+    const where = [
+        'pe.is_active = 1',
+        'COALESCE(pe.mother_registered, 0) = 1',
+        'COALESCE(pe.mother_login_verified, 0) = 1',
+        "LOWER(TRIM(COALESCE(pe.codex_usage_limit_type, ''))) = 'monthly'",
+        "LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0",
+        "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0"
+    ];
+    const params = [];
+    if (id > 0) {
+        where.push('pe.id = ?');
+        params.push(id);
+    } else if (email) {
+        where.push('LOWER(pe.email) = LOWER(?)');
+        params.push(email);
+    }
+
+    const result = await runExecute(
+        `INSERT INTO sub_account_pool (
+             source_pool_email_id, email, password, mfa_link,
+             usage_limit_type, usage_limit_marked, login_verified,
+             source_registered_at, is_active
+         )
+         SELECT pe.id,
+                pe.email,
+                LEFT(COALESCE(pe.mother_password, ''), 255),
+                pe.mother_mfa_link,
+                'monthly',
+                COALESCE(pe.codex_usage_limit_marked, 0),
+                COALESCE(pe.mother_login_verified, 0),
+                pe.mother_registered_at,
+                1
+           FROM pool_emails pe
+          WHERE ${where.join(' AND ')}
+         ON DUPLICATE KEY UPDATE
+             source_pool_email_id = VALUES(source_pool_email_id),
+             password = VALUES(password),
+             mfa_link = VALUES(mfa_link),
+             usage_limit_type = 'monthly',
+             usage_limit_marked = VALUES(usage_limit_marked),
+             login_verified = VALUES(login_verified),
+             source_registered_at = COALESCE(VALUES(source_registered_at), sub_account_pool.source_registered_at),
+             is_active = 1,
+             updated_at = CURRENT_TIMESTAMP`,
+        params
+    );
+    const affected = Number(result?.affectedRows || 0);
+    if (affected > 0) {
+        await deactivateDownflowPoolRecord('mother_account_pool', { id, email });
+    }
+    return affected;
+}
+
+async function listMotherAccounts() {
+    await syncWeeklyMotherAccountsToMotherPool();
+    const rows = await runQuery(
+        `SELECT ma.id,
+                ma.source_pool_email_id,
+                ma.email,
+                CASE WHEN LENGTH(TRIM(COALESCE(ma.password, ''))) > 0 THEN 1 ELSE 0 END AS has_password,
+                CASE WHEN LENGTH(TRIM(COALESCE(ma.mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mfa,
+                COALESCE(ma.usage_limit_type, '') AS usage_limit_type,
+                COALESCE(ma.usage_limit_marked, 0) AS usage_limit_marked,
+                COALESCE(ma.login_verified, 0) AS login_verified,
+                ma.source_registered_at,
+                COALESCE(ma.exported, 0) AS exported,
+                ma.exported_at,
+                COALESCE(ma.is_active, 0) AS is_active,
+                ma.created_at,
+                ma.updated_at,
+                pe.email AS source_email
+           FROM mother_account_pool ma
+           LEFT JOIN pool_emails pe ON pe.id = ma.source_pool_email_id
+          WHERE ma.is_active = 1
+          ORDER BY ma.id ASC`
+    );
+    return rows.map((row) => ({
+        id: row.id,
+        source_pool_email_id: row.source_pool_email_id || null,
+        source_email: row.source_email || '',
+        email: row.email || '',
+        has_password: Number(row.has_password || 0) === 1,
+        has_mfa: Number(row.has_mfa || 0) === 1,
+        usage_limit_type: row.usage_limit_type || '',
+        usage_limit_marked: Number(row.usage_limit_marked || 0) === 1,
+        login_verified: Number(row.login_verified || 0) === 1,
+        source_registered_at: row.source_registered_at,
+        exported: Number(row.exported || 0) === 1,
+        exported_at: row.exported_at,
+        is_active: Number(row.is_active || 0) === 1,
+        created_at: row.created_at,
+        updated_at: row.updated_at
+    }));
+}
+
+async function listMotherAccountCredentialExportRows(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
+        : [];
+    if (!normalizedIds.length) {
+        return [];
+    }
+    const rows = await runQuery(
+        `SELECT id, email, password, mfa_link,
+                usage_limit_type, usage_limit_marked, login_verified,
+                source_registered_at, exported, exported_at
+           FROM mother_account_pool
+          WHERE is_active = 1
+            AND COALESCE(login_verified, 0) = 1
+            AND LENGTH(TRIM(COALESCE(password, ''))) > 0
+            AND LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0
+            AND id IN (${normalizedIds.map(() => '?').join(', ')})
+          ORDER BY id ASC`,
+        normalizedIds
+    );
+    return rows.map((row) => ({
+        id: row.id,
+        email: row.email || '',
+        password: row.password || '',
+        mfaLink: row.mfa_link || '',
+        usageLimitType: row.usage_limit_type || '',
+        usageLimitMarked: Number(row.usage_limit_marked || 0) === 1,
+        loginVerified: Number(row.login_verified || 0) === 1,
+        sourceRegisteredAt: row.source_registered_at,
+        exported: Number(row.exported || 0) === 1,
+        exportedAt: row.exported_at
+    }));
+}
+
+async function markMotherAccountCredentialsExported(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    if (!normalizedIds.length) {
+        return 0;
+    }
+    const result = await runExecute(
+        `UPDATE mother_account_pool
+            SET exported = 1,
+                exported_at = CURRENT_TIMESTAMP
+          WHERE id IN (${normalizedIds.map(() => '?').join(', ')})`,
+        normalizedIds
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function deactivateAccountPoolRows(tableName, ids = []) {
+    if (!['mother_account_pool', 'sub_account_pool'].includes(tableName)) {
+        throw new Error('invalid account pool table');
+    }
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    if (!normalizedIds.length) {
+        return { requested: 0, matched: 0, deleted: 0, sourceDeactivated: 0, downflowDeactivated: 0 };
+    }
+
+    return withTransaction(async (connection) => {
+        const rows = await runQuery(
+            `SELECT id, source_pool_email_id, email
+               FROM ${tableName}
+              WHERE is_active = 1
+                AND id IN (${normalizedIds.map(() => '?').join(', ')})`,
+            normalizedIds,
+            { connection }
+        );
+        const rowIds = rows.map((row) => Number(row.id)).filter((id) => Number.isInteger(id) && id > 0);
+        if (!rowIds.length) {
+            return { requested: normalizedIds.length, matched: 0, deleted: 0, sourceDeactivated: 0, downflowDeactivated: 0 };
+        }
+        const sourceIds = Array.from(new Set(rows
+            .map((row) => Number(row.source_pool_email_id || 0))
+            .filter((id) => Number.isInteger(id) && id > 0)));
+        const emails = Array.from(new Set(rows
+            .map((row) => String(row.email || '').trim().toLowerCase())
+            .filter(Boolean)));
+
+        const deletedResult = await runExecute(
+            `UPDATE ${tableName}
+                SET is_active = 0,
+                    updated_at = CURRENT_TIMESTAMP
+              WHERE id IN (${rowIds.map(() => '?').join(', ')})`,
+            rowIds,
+            { connection }
+        );
+
+        let sourceDeactivated = 0;
+        const sourceWhere = [];
+        const sourceParams = [];
+        if (sourceIds.length) {
+            sourceWhere.push(`id IN (${sourceIds.map(() => '?').join(', ')})`);
+            sourceParams.push(...sourceIds);
+        }
+        if (emails.length) {
+            sourceWhere.push(`LOWER(email) IN (${emails.map(() => '?').join(', ')})`);
+            sourceParams.push(...emails);
+        }
+        if (sourceWhere.length) {
+            const sourceResult = await runExecute(
+                `UPDATE pool_emails
+                    SET is_active = 0,
+                        in_use = 0,
+                        locked_at = NULL,
+                        locked_by = NULL
+                  WHERE ${sourceWhere.join(' OR ')}`,
+                sourceParams,
+                { connection }
+            );
+            sourceDeactivated = Number(sourceResult?.affectedRows || 0);
+        }
+
+        let downflowDeactivated = 0;
+        const downflowWhere = [];
+        const downflowParams = [];
+        if (sourceIds.length) {
+            downflowWhere.push(`source_pool_email_id IN (${sourceIds.map(() => '?').join(', ')})`);
+            downflowParams.push(...sourceIds);
+        }
+        if (emails.length) {
+            downflowWhere.push(`LOWER(email) IN (${emails.map(() => '?').join(', ')})`);
+            downflowParams.push(...emails);
+        }
+        if (downflowWhere.length) {
+            for (const downflowTable of ['mother_account_pool', 'sub_account_pool']) {
+                const downflowResult = await runExecute(
+                    `UPDATE ${downflowTable}
+                        SET is_active = 0,
+                            updated_at = CURRENT_TIMESTAMP
+                      WHERE is_active = 1
+                        AND (${downflowWhere.join(' OR ')})`,
+                    downflowParams,
+                    { connection }
+                );
+                downflowDeactivated += Number(downflowResult?.affectedRows || 0);
+            }
+        }
+
+        return {
+            requested: normalizedIds.length,
+            matched: rows.length,
+            deleted: Number(deletedResult?.affectedRows || 0),
+            sourceDeactivated,
+            downflowDeactivated
+        };
+    });
+}
+
+async function deleteMotherAccounts(ids = []) {
+    return deactivateAccountPoolRows('mother_account_pool', ids);
+}
+
+async function deleteSubAccounts(ids = []) {
+    return deactivateAccountPoolRows('sub_account_pool', ids);
+}
+
+async function listSubAccounts() {
+    await syncMonthlyMotherAccountsToSubPool();
+    const rows = await runQuery(
+        `SELECT sa.id,
+                sa.source_pool_email_id,
+                sa.email,
+                CASE WHEN LENGTH(TRIM(COALESCE(sa.password, ''))) > 0 THEN 1 ELSE 0 END AS has_password,
+                CASE WHEN LENGTH(TRIM(COALESCE(sa.mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mfa,
+                COALESCE(sa.usage_limit_type, '') AS usage_limit_type,
+                COALESCE(sa.usage_limit_marked, 0) AS usage_limit_marked,
+                COALESCE(sa.login_verified, 0) AS login_verified,
+                sa.source_registered_at,
+                COALESCE(sa.exported, 0) AS exported,
+                sa.exported_at,
+                COALESCE(sa.is_active, 0) AS is_active,
+                sa.created_at,
+                sa.updated_at,
+                pe.email AS source_email
+           FROM sub_account_pool sa
+           LEFT JOIN pool_emails pe ON pe.id = sa.source_pool_email_id
+          WHERE sa.is_active = 1
+          ORDER BY sa.id ASC`
+    );
+    return rows.map((row) => ({
+        id: row.id,
+        source_pool_email_id: row.source_pool_email_id || null,
+        source_email: row.source_email || '',
+        email: row.email || '',
+        has_password: Number(row.has_password || 0) === 1,
+        has_mfa: Number(row.has_mfa || 0) === 1,
+        usage_limit_type: row.usage_limit_type || '',
+        usage_limit_marked: Number(row.usage_limit_marked || 0) === 1,
+        login_verified: Number(row.login_verified || 0) === 1,
+        source_registered_at: row.source_registered_at,
+        exported: Number(row.exported || 0) === 1,
+        exported_at: row.exported_at,
+        is_active: Number(row.is_active || 0) === 1,
+        created_at: row.created_at,
+        updated_at: row.updated_at
+    }));
+}
+
+async function listSubAccountCredentialExportRows(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
+        : [];
+    if (!normalizedIds.length) {
+        return [];
+    }
+    const rows = await runQuery(
+        `SELECT id, email, password, mfa_link,
+                usage_limit_type, usage_limit_marked, login_verified,
+                source_registered_at, exported, exported_at
+           FROM sub_account_pool
+          WHERE is_active = 1
+            AND COALESCE(login_verified, 0) = 1
+            AND LENGTH(TRIM(COALESCE(password, ''))) > 0
+            AND LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0
+            AND id IN (${normalizedIds.map(() => '?').join(', ')})
+          ORDER BY id ASC`,
+        normalizedIds
+    );
+    return rows.map((row) => ({
+        id: row.id,
+        email: row.email || '',
+        password: row.password || '',
+        mfaLink: row.mfa_link || '',
+        usageLimitType: row.usage_limit_type || '',
+        usageLimitMarked: Number(row.usage_limit_marked || 0) === 1,
+        loginVerified: Number(row.login_verified || 0) === 1,
+        sourceRegisteredAt: row.source_registered_at,
+        exported: Number(row.exported || 0) === 1,
+        exportedAt: row.exported_at
+    }));
+}
+
+async function markSubAccountCredentialsExported(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    if (!normalizedIds.length) {
+        return 0;
+    }
+    const result = await runExecute(
+        `UPDATE sub_account_pool
+            SET exported = 1,
+                exported_at = CURRENT_TIMESTAMP
+          WHERE id IN (${normalizedIds.map(() => '?').join(', ')})`,
+        normalizedIds
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+
+function normalizePoolEmailSource(value) {
+    const source = String(value || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 32);
+    return source || '';
+}
+
+function normalizeSmsbowerTtlMinutes(value, fallback = 25) {
+    const n = Math.floor(Number(value));
+    if (!Number.isFinite(n) || n <= 0) {
+        return Math.max(1, Math.floor(Number(fallback) || 25));
+    }
+    return Math.max(1, Math.min(24 * 60, n));
+}
+
+async function cleanupExpiredSmsbowerPoolEmails(options = {}) {
+    const ids = Array.isArray(options.ids)
+        ? Array.from(new Set(options.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    return withTransaction(async (connection) => {
+        const where = [
+            "LOWER(COALESCE(pool_email_source, '')) = 'smsbower'",
+            'pool_email_expires_at IS NOT NULL',
+            'pool_email_expires_at <= CURRENT_TIMESTAMP',
+            'COALESCE(registered, 0) = 0',
+            'COALESCE(mother_registered, 0) = 0',
+            'COALESCE(product_success, 0) = 0',
+            '(in_use = 0 OR in_use IS NULL)'
+        ];
+        const params = [];
+        if (ids.length) {
+            where.push(`id IN (${ids.map(() => '?').join(', ')})`);
+            params.push(...ids);
+        }
+        const rows = await runQuery(
+            `SELECT id, email, code_resource_key
+               FROM pool_emails
+              WHERE ${where.join(' AND ')}
+              ORDER BY id ASC
+              LIMIT 500`,
+            params,
+            { connection }
+        );
+        const deleteIds = rows.map((row) => Number(row.id)).filter((id) => Number.isInteger(id) && id > 0);
+        if (!deleteIds.length) {
+            return { deleted: 0, ids: [], emails: [] };
+        }
+        const resourceKeys = Array.from(new Set(rows.map((row) => String(row.code_resource_key || '').trim()).filter(Boolean)));
+        const lockWhere = [`pool_email_id IN (${deleteIds.map(() => '?').join(', ')})`];
+        const lockParams = [...deleteIds];
+        if (resourceKeys.length) {
+            lockWhere.push(`resource_key IN (${resourceKeys.map(() => '?').join(', ')})`);
+            lockParams.push(...resourceKeys);
+        }
+        await runExecute(
+            `DELETE FROM pool_email_code_resource_locks WHERE ${lockWhere.join(' OR ')}`,
+            lockParams,
+            { connection }
+        ).catch(() => ({ affectedRows: 0 }));
+        const result = await runExecute(
+            `DELETE FROM pool_emails WHERE id IN (${deleteIds.map(() => '?').join(', ')})`,
+            deleteIds,
+            { connection }
+        );
+        return {
+            deleted: Number(result?.affectedRows || 0),
+            ids: deleteIds,
+            emails: rows.map((row) => row.email || '').filter(Boolean)
+        };
+    });
+}
+
+async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, splitModeInput = 'standard', options = {}) {
+    const rows = (Array.isArray(activations) ? activations : [])
+        .map((item) => ({
+            email: String(item?.email || item?.mail || '').trim().toLowerCase(),
+            codeUrl: normalizePoolEmailApiUrlValue(item?.codeUrl || item?.code_url || item?.password || '')
+        }))
+        .filter((item) => item.email && item.email.includes('@') && /^https?:\/\//i.test(item.codeUrl));
+    const splitCount = normalizePoolEmailSplitCount(splitCountInput, 5);
+    const splitMode = normalizePoolEmailSplitMode(splitModeInput);
+    const splitSuffix = normalizePoolEmailSplitSuffix(options.splitSuffix ?? options.split_suffix ?? DEFAULT_POOL_EMAIL_SPLIT_SUFFIX);
+    const poolEmailSource = normalizePoolEmailSource(options.source || options.provider || '');
+    const requestedAt = new Date();
+    const expiresAt = poolEmailSource === 'smsbower'
+        ? new Date(requestedAt.getTime() + normalizeSmsbowerTtlMinutes(options.ttlMinutes ?? options.ttl_minutes, 25) * 60 * 1000)
+        : null;
+    const result = {
+        requested: rows.length,
+        imported: 0,
+        mothers: 0,
+        childrenCreated: 0,
+        childrenExisting: 0,
+        splitCount,
+        splitMode,
+        splitSuffix,
+        skippedInvalid: 0
+    };
+    if (!rows.length) {
+        return result;
+    }
+
+    await withTransaction(async (connection) => {
+        for (let i = 0; i < rows.length; i += 1) {
+            const row = rows[i];
+            const codeResourceKey = normalizePoolEmailCodeResourceKey(row.codeUrl);
+            await connection.execute(
+                `INSERT INTO pool_emails (email, password, sort_order, is_active, split_mother, split_child,
+                                           split_parent_id, split_parent_email, split_index, code_resource_key,
+                                           pool_email_source, pool_email_requested_at, pool_email_expires_at)
+                 VALUES (?, ?, ?, 1, 1, 0, NULL, NULL, 0, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE
+                    password = VALUES(password),
+                    code_resource_key = VALUES(code_resource_key),
+                    pool_email_source = VALUES(pool_email_source),
+                    pool_email_requested_at = VALUES(pool_email_requested_at),
+                    pool_email_expires_at = VALUES(pool_email_expires_at),
+                    split_mother = CASE WHEN COALESCE(pool_emails.split_child, 0) = 1 THEN 0 ELSE 1 END,
+                    split_child = COALESCE(pool_emails.split_child, 0),
+                    is_active = 1`,
+                [row.email, row.codeUrl, i, codeResourceKey, poolEmailSource, requestedAt, expiresAt]
+            );
+            const [baseRows] = await connection.query(
+                `SELECT id, email, password, client_id, refresh_token, code_resource_key,
+                        pool_email_source, pool_email_requested_at, pool_email_expires_at
+                   FROM pool_emails
+                  WHERE LOWER(email) = LOWER(?)
+                  LIMIT 1
+                  FOR UPDATE`,
+                [row.email]
+            );
+            const base = baseRows[0];
+            if (!base) {
+                result.skippedInvalid += 1;
+                continue;
+            }
+            result.imported += 1;
+            if (splitCount <= 0) {
+                continue;
+            }
+            result.mothers += 1;
+
+            const childEmails = [];
+            for (let index = 1; index <= splitCount; index += 1) {
+                const addresses = buildPoolEmailSplitChildAddresses(base.email, index, splitCount, splitMode, splitSuffix);
+                for (const childEmail of addresses) {
+                    if (childEmail) {
+                        childEmails.push({ index, email: childEmail });
+                    }
+                }
+            }
+            if (childEmails.length < splitCount) {
+                result.skippedInvalid += 1;
+                continue;
+            }
+
+            const [existingRows] = await connection.query(
+                `SELECT LOWER(email) AS email
+                   FROM pool_emails
+                  WHERE LOWER(email) IN (${childEmails.map(() => '?').join(', ')})`,
+                childEmails.map((item) => item.email.toLowerCase())
+            );
+            const existingSet = new Set(existingRows.map((item) => String(item.email || '').toLowerCase()));
+
+            for (const child of childEmails) {
+                const existed = existingSet.has(child.email.toLowerCase());
+                await connection.execute(
+                    `INSERT INTO pool_emails (
+                         email, password, client_id, refresh_token, sort_order, is_active,
+                         split_mother, split_child, split_parent_id, split_parent_email, split_index, split_created_at,
+                         code_resource_key, pool_email_source, pool_email_requested_at, pool_email_expires_at
+                     )
+                     VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        password = VALUES(password),
+                        code_resource_key = VALUES(code_resource_key),
+                        pool_email_source = VALUES(pool_email_source),
+                        pool_email_requested_at = VALUES(pool_email_requested_at),
+                        pool_email_expires_at = VALUES(pool_email_expires_at),
+                        client_id = CASE WHEN VALUES(client_id) <> '' THEN VALUES(client_id) ELSE pool_emails.client_id END,
+                        refresh_token = CASE WHEN VALUES(refresh_token) IS NOT NULL AND VALUES(refresh_token) <> ''
+                                             THEN VALUES(refresh_token)
+                                             ELSE pool_emails.refresh_token END,
+                        split_mother = 0,
+                        split_child = 1,
+                        split_parent_id = VALUES(split_parent_id),
+                        split_parent_email = VALUES(split_parent_email),
+                        split_index = VALUES(split_index),
+                        split_created_at = COALESCE(pool_emails.split_created_at, CURRENT_TIMESTAMP),
+                        is_active = 1`,
+                    [
+                        child.email,
+                        base.password || row.codeUrl,
+                        base.client_id || '',
+                        base.refresh_token || null,
+                        child.index,
+                        base.id,
+                        base.email,
+                        child.index,
+                        base.code_resource_key || codeResourceKey,
+                        base.pool_email_source || poolEmailSource,
+                        base.pool_email_requested_at || requestedAt,
+                        base.pool_email_expires_at || expiresAt
+                    ]
+                );
+                if (existed) {
+                    result.childrenExisting += 1;
+                } else {
+                    result.childrenCreated += 1;
+                    existingSet.add(child.email.toLowerCase());
+                }
+            }
+        }
+    });
+
+    return result;
+}
+
+async function splitPoolEmails(ids = [], splitCountInput = 5, splitModeInput = 'standard', splitSuffixInput = DEFAULT_POOL_EMAIL_SPLIT_SUFFIX) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    const splitCount = normalizePoolEmailSplitCount(splitCountInput, 5);
+    const splitMode = normalizePoolEmailSplitMode(splitModeInput);
+    const splitSuffix = normalizePoolEmailSplitSuffix(splitSuffixInput);
+    const result = {
+        requested: normalizedIds.length,
+        mothers: 0,
+        created: 0,
+        existing: 0,
+        skippedChild: 0,
+        skippedInvalid: 0,
+        skippedMissing: 0,
+        splitCount,
+        splitMode,
+        splitSuffix
+    };
+    if (!normalizedIds.length || splitCount <= 0) {
+        return result;
+    }
+
+    await withTransaction(async (connection) => {
+        const [rows] = await connection.query(
+            `SELECT id, email, password, client_id, refresh_token, code_resource_key,
+                    pool_email_source, pool_email_requested_at, pool_email_expires_at,
+                    COALESCE(split_mother, 0) AS split_mother,
+                    COALESCE(split_child, 0) AS split_child
+             FROM pool_emails
+             WHERE is_active = 1
+               AND id IN (${normalizedIds.map(() => '?').join(', ')})
+             FOR UPDATE`,
+            normalizedIds
+        );
+        const rowsById = new Map(rows.map((row) => [Number(row.id), row]));
+        result.skippedMissing = normalizedIds.filter((id) => !rowsById.has(id)).length;
+
+        for (const id of normalizedIds) {
+            const row = rowsById.get(id);
+            if (!row) {
+                continue;
+            }
+            if (Number(row.split_child || 0) === 1) {
+                result.skippedChild += 1;
+                continue;
+            }
+            const codeResourceKey = row.code_resource_key || normalizePoolEmailCodeResourceKey(row.password);
+
+            const childEmails = [];
+            for (let index = 1; index <= splitCount; index += 1) {
+                const addresses = buildPoolEmailSplitChildAddresses(row.email, index, splitCount, splitMode, splitSuffix);
+                for (const childEmail of addresses) {
+                    if (childEmail) {
+                        childEmails.push({ index, email: childEmail });
+                    }
+                }
+            }
+            if (childEmails.length < splitCount) {
+                result.skippedInvalid += 1;
+                continue;
+            }
+
+            result.mothers += 1;
+            await connection.execute(
+                `UPDATE pool_emails
+                 SET split_mother = 1,
+                     split_child = 0,
+                     split_parent_id = NULL,
+                     split_parent_email = NULL,
+                     split_index = 0,
+                     code_resource_key = ?
+                 WHERE id = ?`,
+                [codeResourceKey, id]
+            );
+
+            const [existingRows] = await connection.query(
+                `SELECT LOWER(email) AS email
+                 FROM pool_emails
+                 WHERE LOWER(email) IN (${childEmails.map(() => '?').join(', ')})`,
+                childEmails.map((item) => item.email.toLowerCase())
+            );
+            const existingSet = new Set(existingRows.map((item) => String(item.email || '').toLowerCase()));
+
+            for (const child of childEmails) {
+                const existed = existingSet.has(child.email.toLowerCase());
+                await connection.execute(
+                    `INSERT INTO pool_emails (
+                         email, password, client_id, refresh_token, sort_order, is_active,
+                         split_mother, split_child, split_parent_id, split_parent_email, split_index, split_created_at,
+                         code_resource_key, pool_email_source, pool_email_requested_at, pool_email_expires_at
+                     )
+                     VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        password = VALUES(password),
+                        code_resource_key = VALUES(code_resource_key),
+                        pool_email_source = VALUES(pool_email_source),
+                        pool_email_requested_at = VALUES(pool_email_requested_at),
+                        pool_email_expires_at = VALUES(pool_email_expires_at),
+                        client_id = CASE WHEN VALUES(client_id) <> '' THEN VALUES(client_id) ELSE pool_emails.client_id END,
+                        refresh_token = CASE WHEN VALUES(refresh_token) IS NOT NULL AND VALUES(refresh_token) <> ''
+                                             THEN VALUES(refresh_token)
+                                             ELSE pool_emails.refresh_token END,
+                        split_mother = 0,
+                        split_child = 1,
+                        split_parent_id = VALUES(split_parent_id),
+                        split_parent_email = VALUES(split_parent_email),
+                        split_index = VALUES(split_index),
+                        split_created_at = COALESCE(pool_emails.split_created_at, CURRENT_TIMESTAMP),
+                        is_active = 1`,
+                    [
+                        child.email,
+                        row.password || '',
+                        row.client_id || '',
+                        row.refresh_token || null,
+                        child.index,
+                        id,
+                        row.email,
+                        child.index,
+                        codeResourceKey,
+                        row.pool_email_source || '',
+                        row.pool_email_requested_at || null,
+                        row.pool_email_expires_at || null
+                    ]
+                );
+                if (existed) {
+                    result.existing += 1;
+                } else {
+                    result.created += 1;
+                    existingSet.add(child.email.toLowerCase());
+                }
+            }
+        }
+    });
+
+    return result;
+}
+
+async function deletePoolEmail(id) {
+    await runExecute(`DELETE FROM pool_emails WHERE id = ?`, [Number(id)]);
+}
+
+async function clearPoolEmails() {
+    const result = await runExecute(`DELETE FROM pool_emails`);
+    return Number(result.affectedRows || 0);
+}
+
+async function clearPoolEmailMotherCooldown(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    if (!normalizedIds.length) {
+        return { requested: 0, cleared: 0, locksReleased: 0 };
+    }
+
+    return withTransaction(async (connection) => {
+        const idPlaceholders = normalizedIds.map(() => '?').join(', ');
+        const resourceRows = await runQuery(
+            `SELECT DISTINCT code_resource_key
+               FROM pool_emails
+              WHERE id IN (${idPlaceholders})
+                AND COALESCE(code_resource_key, '') <> ''`,
+            normalizedIds,
+            { connection }
+        );
+        const resourceKeys = resourceRows
+            .map((row) => String(row.code_resource_key || '').trim())
+            .filter(Boolean);
+
+        const updateResult = await runExecute(
+            `UPDATE pool_emails
+                SET mother_register_fail_count = 0,
+                    mother_register_last_error = '',
+                    mother_register_failed_at = NULL,
+                    mother_register_cooldown_until = NULL,
+                    in_use = 0,
+                    locked_at = NULL,
+                    locked_by = NULL
+              WHERE id IN (${idPlaceholders})`,
+            normalizedIds,
+            { connection }
+        );
+
+        const lockWhere = [`pool_email_id IN (${idPlaceholders})`];
+        const lockParams = [...normalizedIds];
+        if (resourceKeys.length) {
+            lockWhere.push(`resource_key IN (${resourceKeys.map(() => '?').join(', ')})`);
+            lockParams.push(...resourceKeys);
+        }
+        const lockResult = await runExecute(
+            `DELETE FROM pool_email_code_resource_locks
+              WHERE ${lockWhere.join(' OR ')}`,
+            lockParams,
+            { connection }
+        );
+
+        return {
+            requested: normalizedIds.length,
+            cleared: Number(updateResult?.affectedRows || 0),
+            locksReleased: Number(lockResult?.affectedRows || 0)
+        };
+    });
+}
+
+function normalizePoolEmailExcludedIds(excludedIds = []) {
+    return [...new Set(
+        (Array.isArray(excludedIds) ? excludedIds : [...(excludedIds || [])])
+            .map((id) => Number(id))
+            .filter((id) => Number.isInteger(id) && id > 0)
+    )];
+}
+
+async function releaseStalePoolEmailCodeResourceLocks() {
+    const staleThreshold = new Date(Date.now() - POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS);
+    const result = await runExecute(
+        `DELETE FROM pool_email_code_resource_locks
+         WHERE locked_at IS NULL OR locked_at < ?`,
+        [staleThreshold]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function releasePoolEmailCodeResourceLockForTarget(input = {}) {
+    const id = Number(input.id || input.poolEmailId || 0);
+    const email = String(input.email || '').trim();
+    if (!id && !email) {
+        return 0;
+    }
+    const where = [];
+    const params = [];
+    if (id > 0) {
+        where.push('crl.pool_email_id = ?');
+        params.push(id);
+    }
+    if (email) {
+        where.push('LOWER(pe.email) = LOWER(?)');
+        params.push(email);
+    }
+    const result = await runExecute(
+        `DELETE crl
+           FROM pool_email_code_resource_locks crl
+           LEFT JOIN pool_emails pe ON pe.id = crl.pool_email_id
+          WHERE ${where.join(' OR ')}`,
+        params
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function getPoolEmailReservationDiagnostics(excludedIds = []) {
+    const staleThreshold = new Date(Date.now() - ASSET_LOCK_STALE_MS);
+    const excludedPoolEmailIds = normalizePoolEmailExcludedIds(excludedIds);
+    const excludedSql = excludedPoolEmailIds.length > 0
+        ? ` AND pe.id NOT IN (${excludedPoolEmailIds.map(() => '?').join(', ')})`
+        : '';
+    const params = [
+        staleThreshold,
+        ...excludedPoolEmailIds,
+        ...excludedPoolEmailIds,
+        ...excludedPoolEmailIds,
+        staleThreshold,
+        ...excludedPoolEmailIds,
+        staleThreshold,
+        ...excludedPoolEmailIds,
+        staleThreshold,
+        ...excludedPoolEmailIds
+    ];
+    const rows = await runQuery(
+        `SELECT
+            COUNT(*) AS total,
+            COALESCE(SUM(pe.is_active = 1), 0) AS active,
+            COALESCE(SUM(pe.is_active = 1 AND pe.registered = 0), 0) AS unregistered,
+            COALESCE(SUM(pe.is_active = 1 AND pe.registered = 1), 0) AS registered,
+            COALESCE(SUM(pe.is_active = 1 AND pe.product_success = 1), 0) AS product_success,
+            COALESCE(SUM(pe.is_active = 1 AND COALESCE(pe.no_promo, 0) = 1), 0) AS no_promo,
+            COALESCE(SUM(
+                pe.is_active = 1
+                AND pe.product_success = 0
+                AND COALESCE(pe.no_promo, 0) = 0
+                AND pe.in_use = 1
+                AND pe.locked_at IS NOT NULL
+                AND pe.locked_at >= ?
+                ${excludedSql}
+            ), 0) AS locked,
+            COALESCE(SUM(
+                pe.is_active = 1
+                AND pe.product_success = 0
+                AND COALESCE(pe.no_promo, 0) = 0
+                AND EXISTS (
+                    SELECT 1
+                    FROM product_assets p
+                    WHERE LOWER(p.email) = LOWER(pe.email)
+                    LIMIT 1
+                )
+                ${excludedSql}
+            ), 0) AS product_asset_blocked,
+            COALESCE(SUM(
+                pe.is_active = 1
+                AND pe.product_success = 0
+                AND COALESCE(pe.no_promo, 0) = 0
+                AND EXISTS (
+                    SELECT 1
+                    FROM product_account_candidates pac
+                    WHERE (
+                        pac.pool_email_id = pe.id
+                        OR LOWER(pac.email) = LOWER(pe.email)
+                        OR LOWER(pac.pool_email) = LOWER(pe.email)
+                      )
+                      AND pac.status IN ('prepared', 'reserved')
+                    LIMIT 1
+                )
+                ${excludedSql}
+            ), 0) AS candidate_blocked,
+            COALESCE(SUM(
+                pe.is_active = 1
+                AND pe.product_success = 0
+                AND COALESCE(pe.no_promo, 0) = 0
+                AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM product_assets p
+                    WHERE LOWER(p.email) = LOWER(pe.email)
+                    LIMIT 1
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM product_account_candidates pac
+                    WHERE (
+                        pac.pool_email_id = pe.id
+                        OR LOWER(pac.email) = LOWER(pe.email)
+                        OR LOWER(pac.pool_email) = LOWER(pe.email)
+                      )
+                      AND pac.status IN ('prepared', 'reserved')
+                    LIMIT 1
+                )
+                ${excludedSql}
+            ), 0) AS eligible,
+            COALESCE(SUM(
+                pe.is_active = 1
+                AND pe.registered = 0
+                AND pe.product_success = 0
+                AND COALESCE(pe.no_promo, 0) = 0
+                AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM product_assets p
+                    WHERE LOWER(p.email) = LOWER(pe.email)
+                    LIMIT 1
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM product_account_candidates pac
+                    WHERE (
+                        pac.pool_email_id = pe.id
+                        OR LOWER(pac.email) = LOWER(pe.email)
+                        OR LOWER(pac.pool_email) = LOWER(pe.email)
+                      )
+                      AND pac.status IN ('prepared', 'reserved')
+                    LIMIT 1
+                )
+                ${excludedSql}
+            ), 0) AS eligible_unregistered,
+            COALESCE(SUM(
+                pe.is_active = 1
+                AND pe.product_success = 0
+                AND COALESCE(pe.no_promo, 0) = 0
+                AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM product_assets p
+                    WHERE LOWER(p.email) = LOWER(pe.email)
+                    LIMIT 1
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM product_account_candidates pac
+                    WHERE (
+                        pac.pool_email_id = pe.id
+                        OR LOWER(pac.email) = LOWER(pe.email)
+                        OR LOWER(pac.pool_email) = LOWER(pe.email)
+                      )
+                      AND pac.status IN ('prepared', 'reserved')
+                    LIMIT 1
+                )
+                AND COALESCE(pe.password, '') REGEXP '^https?://'
+                ${excludedSql}
+            ), 0) AS eligible_api_url
+         FROM pool_emails pe`,
+        params
+    );
+    const row = rows[0] || {};
+    return {
+        total: Number(row.total || 0),
+        active: Number(row.active || 0),
+        unregistered: Number(row.unregistered || 0),
+        registered: Number(row.registered || 0),
+        productSuccess: Number(row.product_success || 0),
+        noPromo: Number(row.no_promo || 0),
+        locked: Number(row.locked || 0),
+        productAssetBlocked: Number(row.product_asset_blocked || 0),
+        candidateBlocked: Number(row.candidate_blocked || 0),
+        eligible: Number(row.eligible || 0),
+        eligibleUnregistered: Number(row.eligible_unregistered || 0),
+        eligibleApiUrl: Number(row.eligible_api_url || 0),
+        excluded: excludedPoolEmailIds.length
+    };
+}
+
+async function reservePoolEmail(ownerKey = '', excludedIds = []) {
+    await cleanupExpiredSmsbowerPoolEmails().catch(() => ({ deleted: 0 }));
+    return withTransaction(async (connection) => {
+        const staleThreshold = new Date(Date.now() - ASSET_LOCK_STALE_MS);
+        const excludedPoolEmailIds = normalizePoolEmailExcludedIds(excludedIds);
+        const excludedSql = excludedPoolEmailIds.length > 0
+            ? ` AND pe.id NOT IN (${excludedPoolEmailIds.map(() => '?').join(', ')})`
+            : '';
+        const [masterImapRows] = await connection.query(
+            `SELECT config_key, config_value
+             FROM app_config
+             WHERE config_key IN ('pool_email_master_imap_enabled', 'pool_email_master_imap_user')`
+        );
+        const masterImapConfig = Object.fromEntries(masterImapRows.map((row) => [row.config_key, row.config_value]));
+        const masterImapDomain = String(masterImapConfig.pool_email_master_imap_enabled || '0') === '1'
+            ? String(masterImapConfig.pool_email_master_imap_user || '').trim().toLowerCase().split('@').pop()
+            : '';
+        const [rows] = await connection.query(
+            `SELECT pe.id, pe.email, pe.password, pe.client_id, pe.refresh_token, pe.registered
+             FROM pool_emails pe
+             LEFT JOIN product_assets p
+               ON LOWER(p.email) = LOWER(pe.email)
+             LEFT JOIN product_account_candidates pac
+               ON (
+                    pac.pool_email_id = pe.id
+                    OR LOWER(pac.email) = LOWER(pe.email)
+                    OR LOWER(pac.pool_email) = LOWER(pe.email)
+                  )
+              AND pac.status IN ('prepared', 'reserved')
+             WHERE pe.is_active = 1
+               AND pe.product_success = 0
+               AND COALESCE(pe.no_promo, 0) = 0
+               AND p.id IS NULL
+               AND pac.id IS NULL
+               AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
+               ${excludedSql}
+             ORDER BY
+               pe.registered DESC,
+               CASE
+                 WHEN ? <> '' AND LOWER(SUBSTRING_INDEX(pe.email, '@', -1)) = ? THEN 0
+                 ELSE 1
+               END,
+               pe.id ASC
+             LIMIT 1
+             FOR UPDATE SKIP LOCKED`,
+            [staleThreshold, ...excludedPoolEmailIds, masterImapDomain, masterImapDomain]
+        );
+
+        if (!rows.length) {
+            return null;
+        }
+
+        const row = rows[0];
+        await connection.query(
+            `UPDATE pool_emails
+             SET in_use = 1, locked_at = CURRENT_TIMESTAMP, locked_by = ?
+             WHERE id = ?`,
+            [String(ownerKey || '').slice(0, 64) || null, row.id]
+        );
+
+        return {
+            id: row.id,
+            email: row.email,
+            password: row.password || '',
+            clientId: row.client_id || '',
+            refreshToken: row.refresh_token || '',
+            registered: Number(row.registered || 0) === 1
+        };
+    });
+}
+
+async function listMotherBatchRegisterAvailablePoolEmailIds(limit = 10000) {
+    await cleanupExpiredSmsbowerPoolEmails().catch(() => ({ deleted: 0 }));
+    await releaseStalePoolEmailCodeResourceLocks().catch(() => 0);
+    const staleThreshold = new Date(Date.now() - ASSET_LOCK_STALE_MS);
+    const lockStaleThreshold = new Date(Date.now() - POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS);
+    const maxRows = Math.max(1, Math.min(100000, Math.floor(Number(limit) || 10000)));
+    const resourceExpr = "COALESCE(NULLIF(pe.code_resource_key, ''), SHA2(TRIM(pe.password), 256))";
+    const rows = await runQuery(
+        `SELECT pe.id
+           FROM pool_emails pe
+           LEFT JOIN pool_email_code_resource_locks crl
+             ON crl.resource_key = ${resourceExpr}
+            AND crl.locked_at >= ?
+          WHERE pe.is_active = 1
+            AND COALESCE(pe.mother_registered, 0) = 0
+            AND COALESCE(pe.no_promo, 0) = 0
+            AND (LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%')
+            AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
+            AND (pe.mother_register_cooldown_until IS NULL OR pe.mother_register_cooldown_until < CURRENT_TIMESTAMP)
+            AND crl.resource_key IS NULL
+          ORDER BY COALESCE(pe.mother_register_fail_count, 0) ASC, pe.id ASC
+          LIMIT ${maxRows}`,
+        [lockStaleThreshold, staleThreshold]
+    );
+    return rows.map((row) => Number(row.id)).filter((id) => Number.isInteger(id) && id > 0);
+}
+
+async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], options = {}) {
+    await cleanupExpiredSmsbowerPoolEmails().catch(() => ({ deleted: 0 }));
+    const staleThreshold = new Date(Date.now() - ASSET_LOCK_STALE_MS);
+    const excludedPoolEmailIds = normalizePoolEmailExcludedIds(excludedIds);
+    const allowedPoolEmailIds = normalizePoolEmailExcludedIds(options?.allowedIds || options?.ids || []);
+    const onlyAllowed = Boolean(options?.onlyAllowed);
+    if (onlyAllowed && allowedPoolEmailIds.length <= 0) {
+        return null;
+    }
+    const allowedSql = allowedPoolEmailIds.length > 0
+        ? ` AND pe.id IN (${allowedPoolEmailIds.map(() => '?').join(', ')})`
+        : '';
+    const excludedSql = excludedPoolEmailIds.length > 0
+        ? ` AND pe.id NOT IN (${excludedPoolEmailIds.map(() => '?').join(', ')})`
+        : '';
+    const ownerPrefix = String(ownerKey || 'mother-batch').trim() || 'mother-batch';
+    const reservationOwner = `${ownerPrefix}:${Date.now().toString(36)}:${crypto.randomBytes(3).toString('hex')}`.slice(0, 64);
+    const lockStaleThreshold = new Date(Date.now() - POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS);
+    const resourceExpr = "COALESCE(NULLIF(pe.code_resource_key, ''), SHA2(TRIM(pe.password), 256))";
+
+    await releaseStalePoolEmailCodeResourceLocks().catch(() => 0);
+
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+        const candidates = await runQuery(
+            `SELECT pe.id, pe.email, pe.password, pe.registered,
+                    ${resourceExpr} AS code_resource_key
+               FROM pool_emails pe
+               LEFT JOIN pool_email_code_resource_locks crl
+                 ON crl.resource_key = ${resourceExpr}
+                AND crl.locked_at >= ?
+              WHERE pe.is_active = 1
+                AND COALESCE(pe.mother_registered, 0) = 0
+                AND COALESCE(pe.no_promo, 0) = 0
+                AND (LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%')
+                AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
+                AND (pe.mother_register_cooldown_until IS NULL OR pe.mother_register_cooldown_until < CURRENT_TIMESTAMP)
+                AND crl.resource_key IS NULL
+                ${allowedSql}
+                ${excludedSql}
+              ORDER BY COALESCE(pe.mother_register_fail_count, 0) ASC, pe.id ASC
+              LIMIT 1`,
+            [lockStaleThreshold, staleThreshold, ...allowedPoolEmailIds, ...excludedPoolEmailIds]
+        );
+        const candidate = candidates[0];
+        if (!candidate) {
+            return null;
+        }
+        const codeResourceKey = String(candidate.code_resource_key || normalizePoolEmailCodeResourceKey(candidate.password)).trim();
+        if (!codeResourceKey) {
+            excludedPoolEmailIds.push(Number(candidate.id));
+            continue;
+        }
+
+        try {
+            await runExecute(
+                `INSERT INTO pool_email_code_resource_locks (resource_key, pool_email_id, locked_by, locked_at)
+                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
+                [codeResourceKey, candidate.id, reservationOwner]
+            );
+        } catch (_) {
+            continue;
+        }
+
+        const updateResult = await runExecute(
+            `UPDATE pool_emails
+                SET in_use = 1,
+                    locked_at = CURRENT_TIMESTAMP,
+                    locked_by = ?,
+                    code_resource_key = ?
+              WHERE id = ?
+                AND is_active = 1
+                AND COALESCE(mother_registered, 0) = 0
+                AND COALESCE(no_promo, 0) = 0
+                AND (in_use = 0 OR locked_at IS NULL OR locked_at < ?)
+                AND (mother_register_cooldown_until IS NULL OR mother_register_cooldown_until < CURRENT_TIMESTAMP)`,
+            [reservationOwner, codeResourceKey, candidate.id, staleThreshold]
+        );
+
+        if (Number(updateResult?.affectedRows || 0) <= 0) {
+            await runExecute(
+                `DELETE FROM pool_email_code_resource_locks
+                  WHERE resource_key = ? AND locked_by = ?`,
+                [codeResourceKey, reservationOwner]
+            ).catch(() => { });
+            continue;
+        }
+
+        return {
+            id: candidate.id,
+            email: candidate.email,
+            password: candidate.password || '',
+            registered: Number(candidate.registered || 0) === 1,
+            codeResourceKey
+        };
+    }
+
+    return null;
+}
+
+function getMotherBatchFailureCooldownMinutes(errorText = '') {
+    const text = String(errorText || '').toLowerCase();
+    if (text.includes('passwordless_not_available') || text.includes('passwordless_login')) {
+        return 24 * 60;
+    }
+    if (text.includes('rate_limit') || text.includes('too many requests') || text.includes('429')) {
+        return 60;
+    }
+    // Security 设置弹窗/按钮没打开通常是 ChatGPT 前端路由或弹窗加载的瞬时问题；
+    // 邮箱已经收过注册码、账号也可能已注册成功，不应按通用 add_password 冻结 120 分钟。
+    if (text.includes('add_password_button_not_found')) {
+        return 15;
+    }
+    if (text.includes('add_password') || text.includes('mfa') || text.includes('fresh_mfa_login_failed')) {
+        return 120;
+    }
+    if (text.includes('otp') || text.includes('验证码') || text.includes('verification code')) {
+        return 30;
+    }
+    return 15;
+}
+
+async function markPoolEmailMotherBatchFailure(input = {}) {
+    const id = Number(input.id || input.poolEmailId || 0);
+    if (!id) {
+        return { affectedRows: 0, cooldownMinutes: 0 };
+    }
+    const rawError = String(input.error || input.message || '').replace(/\s+/g, ' ').trim();
+    const errorText = rawError.slice(0, 255);
+    const cooldownMinutes = Math.max(
+        1,
+        Math.min(24 * 60, Math.floor(Number(input.cooldownMinutes) || getMotherBatchFailureCooldownMinutes(rawError)))
+    );
+    const result = await runExecute(
+        `UPDATE pool_emails
+         SET mother_register_fail_count = COALESCE(mother_register_fail_count, 0) + 1,
+             mother_register_last_error = ?,
+             mother_register_failed_at = CURRENT_TIMESTAMP,
+             mother_register_cooldown_until = TIMESTAMPADD(MINUTE, ?, CURRENT_TIMESTAMP),
+             in_use = 0,
+             locked_at = NULL,
+             locked_by = NULL
+         WHERE id = ?`,
+        [errorText, cooldownMinutes, id]
+    );
+    await releasePoolEmailCodeResourceLockForTarget({ id }).catch(() => 0);
+    const expiredCleanup = await cleanupExpiredSmsbowerPoolEmails({ ids: [id] }).catch(() => ({ deleted: 0 }));
+    return {
+        affectedRows: Number(result?.affectedRows || 0),
+        cooldownMinutes,
+        expiredDeleted: Number(expiredCleanup?.deleted || 0) > 0
+    };
+}
+
+async function releasePoolEmailReservation(id) {
+    if (!id) {
+        return;
+    }
+    await releasePoolEmailCodeResourceLockForTarget({ id }).catch(() => 0);
+
+    await runExecute(
+        `UPDATE pool_emails
+         SET in_use = 0, locked_at = NULL, locked_by = NULL
+         WHERE id = ?`,
+        [Number(id)]
+    );
+}
+
+async function touchPoolEmailReservation(id, ownerKey = '') {
+    if (!id) {
+        return;
+    }
+
+    await runExecute(
+        `UPDATE pool_emails
+         SET in_use = 1,
+             locked_at = CURRENT_TIMESTAMP,
+             locked_by = ?
+         WHERE id = ?
+           AND product_success = 0`,
+        [String(ownerKey || '').slice(0, 64) || null, Number(id)]
+    );
+}
+
+async function markPoolEmailRegistered(id) {
+    if (!id) {
+        return;
+    }
+
+    await runExecute(
+        `UPDATE pool_emails
+         SET registered = 1,
+             registered_at = COALESCE(registered_at, CURRENT_TIMESTAMP),
+             locked_at = CASE
+                 WHEN in_use = 1 THEN CURRENT_TIMESTAMP
+                 ELSE locked_at
+             END
+         WHERE id = ?`,
+        [Number(id)]
+    );
+}
+
+async function markPoolEmailMotherBatchResult(input = {}) {
+    const id = Number(input.id || input.poolEmailId || 0);
+    const email = String(input.email || '').trim();
+    if (!id && !email) {
+        return 0;
+    }
+    const limitType = String(input.usageLimitType || '').trim().toLowerCase().slice(0, 16);
+    const marked = input.usageLimitMarked ? 1 : 0;
+    const loginVerified = input.loginVerified ? 1 : 0;
+    const params = [
+        String(input.password || '').slice(0, 255),
+        String(input.mfaLink || ''),
+        loginVerified,
+        loginVerified,
+        limitType,
+        marked,
+        id || email
+    ];
+    const result = await runExecute(
+        id
+            ? `UPDATE pool_emails
+                 SET mother_registered = 1,
+                     mother_registered_at = COALESCE(mother_registered_at, CURRENT_TIMESTAMP),
+                     mother_password = ?,
+                     mother_mfa_link = ?,
+                     mother_exported = 0,
+                     mother_exported_at = NULL,
+                     mother_login_verified = ?,
+                     mother_login_verified_at = CASE WHEN ? = 1 THEN CURRENT_TIMESTAMP ELSE NULL END,
+                     codex_usage_limit_type = ?,
+                     codex_usage_limit_marked = ?,
+                     codex_usage_limit_checked_at = CURRENT_TIMESTAMP,
+                     mother_register_fail_count = 0,
+                     mother_register_last_error = '',
+                     mother_register_failed_at = NULL,
+                     mother_register_cooldown_until = NULL,
+                     registered = 1,
+                     registered_at = COALESCE(registered_at, CURRENT_TIMESTAMP),
+                     in_use = 0,
+                     locked_at = NULL,
+                     locked_by = NULL
+               WHERE id = ?`
+            : `UPDATE pool_emails
+                 SET mother_registered = 1,
+                     mother_registered_at = COALESCE(mother_registered_at, CURRENT_TIMESTAMP),
+                     mother_password = ?,
+                     mother_mfa_link = ?,
+                     mother_exported = 0,
+                     mother_exported_at = NULL,
+                     mother_login_verified = ?,
+                     mother_login_verified_at = CASE WHEN ? = 1 THEN CURRENT_TIMESTAMP ELSE NULL END,
+                     codex_usage_limit_type = ?,
+                     codex_usage_limit_marked = ?,
+                     codex_usage_limit_checked_at = CURRENT_TIMESTAMP,
+                     mother_register_fail_count = 0,
+                     mother_register_last_error = '',
+                     mother_register_failed_at = NULL,
+                     mother_register_cooldown_until = NULL,
+                     registered = 1,
+                     registered_at = COALESCE(registered_at, CURRENT_TIMESTAMP),
+                     in_use = 0,
+                     locked_at = NULL,
+                     locked_by = NULL
+               WHERE LOWER(email) = LOWER(?)`,
+        params
+    );
+    const affected = Number(result?.affectedRows || 0);
+    if (affected > 0) {
+        await releasePoolEmailCodeResourceLockForTarget({ id, email }).catch(() => 0);
+    }
+    if (affected > 0 && limitType === 'monthly' && loginVerified === 1) {
+        await syncMonthlyMotherAccountsToSubPool({ id, email });
+    } else if (affected > 0 && loginVerified === 1 && (limitType === 'weekly' || marked === 1)) {
+        await syncWeeklyMotherAccountsToMotherPool({ id, email });
+    }
+    return affected;
+}
+
+async function markPoolEmailProductSuccessByEmail(email) {
+    const targetEmail = String(email || '').trim();
+    if (!targetEmail) {
+        return 0;
+    }
+
+    const result = await runExecute(
+        `UPDATE pool_emails
+         SET product_success = 1,
+             product_success_at = COALESCE(product_success_at, CURRENT_TIMESTAMP),
+             registered = 1,
+             registered_at = COALESCE(registered_at, CURRENT_TIMESTAMP),
+             no_promo = 0,
+             no_promo_at = NULL,
+             in_use = 0,
+             locked_at = NULL,
+             locked_by = NULL
+         WHERE LOWER(email) = LOWER(?)`,
+        [targetEmail]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function markPoolEmailNoPromo(emailOrId) {
+    if (emailOrId == null || emailOrId === '') {
+        return 0;
+    }
+    const numeric = Number(emailOrId);
+    const isId = Number.isFinite(numeric) && numeric > 0;
+    const result = await runExecute(
+        isId
+            ? `UPDATE pool_emails
+                 SET no_promo = 1, no_promo_at = CURRENT_TIMESTAMP
+               WHERE id = ?`
+            : `UPDATE pool_emails
+                 SET no_promo = 1, no_promo_at = CURRENT_TIMESTAMP
+               WHERE LOWER(email) = LOWER(?)`,
+        [isId ? numeric : String(emailOrId).trim()]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function deactivatePoolEmail(id) {
+    if (!id) {
+        return 0;
+    }
+
+    const result = await runExecute(
+        `UPDATE pool_emails
+         SET is_active = 0,
+             in_use = 0,
+             locked_at = NULL,
+             locked_by = NULL
+         WHERE id = ?`,
+        [Number(id)]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+// 把 {session} 占位符替换成随机字符串，便于 Kookeey/Brightdata 等住宅代理走 sticky session
+function substituteProxySession(rawProxy) {
+    if (!rawProxy) {
+        return rawProxy;
+    }
+    if (!/\{session\}/i.test(rawProxy)) {
+        return rawProxy;
+    }
+    const sid = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    return rawProxy.replace(/\{session\}/gi, sid);
+}
+
+// 只取代理，不占用手机/卡资产；适合注册/协议提取这种只用代理的子流程
+// 支持 {session} 占位符；每次调用替换为新的随机 sticky session ID
+async function getActiveProxy(configKey = 'proxy') {
+    const key = String(configKey || 'proxy');
+    const rows = await runQuery(
+        `SELECT config_value FROM app_config WHERE config_key = ? LIMIT 1`,
+        [key]
+    );
+    const rawValue = String(rows[0]?.config_value || '');
+    if (isDirectProxyValue(rawValue)) {
+        return '';
+    }
+
+    const proxyList = rawValue
+        .split(/\r?\n/)
+        .map(p => p.trim())
+        .filter(p => p.length > 0 && !isDirectProxyValue(p));
+    if (!proxyList.length) {
+        return '';
+    }
+    const picked = proxyList[Math.floor(Math.random() * proxyList.length)];
+    return substituteProxySession(picked);
+}
+
+// 兼容旧调用：仅返回代理 + 资源快照，不再锁定（防止误用阻塞资产池）
+async function getRuntimeAssets() {
+    const [phoneRows, cardRows, proxy] = await Promise.all([
+        runQuery(
+            `SELECT phone, sms_api_key, usage_count
+             FROM phone_assets
+             WHERE is_active = 1
+             ORDER BY usage_count ASC, COALESCE(last_reserved_at, '1970-01-01') ASC, sort_order ASC, id ASC
+             LIMIT 1`
+        ),
+        runQuery(
+            `SELECT card_number, card_expiry, card_cvc,
+                    card_holder_name, billing_address, billing_city, billing_state, billing_zip, billing_country,
+                    usage_count
+             FROM card_assets
+             WHERE is_active = 1
+             ORDER BY usage_count ASC, COALESCE(last_reserved_at, '1970-01-01') ASC, sort_order ASC, id ASC
+             LIMIT 1`
+        ),
+        getActiveProxy()
+    ]);
+
+    const phoneRow = phoneRows[0];
+    const cardRow = cardRows[0];
+    return {
+        phone: phoneRow
+            ? { phone: phoneRow.phone, key: phoneRow.sms_api_key, usage_count: Number(phoneRow.usage_count || 0) }
+            : { phone: '未配置', key: '', usage_count: 0 },
+        card: cardRow
+            ? {
+                number: cardRow.card_number,
+                expiry: cardRow.card_expiry,
+                cvc: cardRow.card_cvc,
+                name: cardRow.card_holder_name || '',
+                address: cardRow.billing_address || '',
+                city: cardRow.billing_city || '',
+                state: cardRow.billing_state || '',
+                zip: cardRow.billing_zip || '',
+                country: cardRow.billing_country || '',
+                usage_count: Number(cardRow.usage_count || 0)
+            }
+            : { number: '', expiry: '', cvc: '', name: '', address: '', city: '', state: '', zip: '', country: '', usage_count: 0 },
+        proxy
+    };
+}
+
+async function incrementAssetSuccessCount({ phoneAssetId, cardAssetId, phone, cardNumber }) {
+    const tasks = [];
+
+    if (phoneAssetId) {
+        tasks.push(
+            runExecute(
+                `UPDATE phone_assets
+                 SET success_count = success_count + 1,
+                     sms_no_code_count = 0,
+                     paypal_rejected_count = 0
+                 WHERE id = ?`,
+                [Number(phoneAssetId)]
+            )
+        );
+    } else if (phone) {
+        tasks.push(
+            runExecute(
+                `UPDATE phone_assets
+                 SET success_count = success_count + 1,
+                     sms_no_code_count = 0,
+                     paypal_rejected_count = 0
+                 WHERE phone = ? AND is_active = 1`,
+                [String(phone)]
+            )
+        );
+    }
+
+    if (cardAssetId) {
+        tasks.push(
+            runExecute(
+                `UPDATE card_assets
+                 SET success_count = success_count + 1
+                 WHERE id = ?`,
+                [Number(cardAssetId)]
+            )
+        );
+    } else if (cardNumber) {
+        tasks.push(
+            runExecute(
+                `UPDATE card_assets
+                 SET success_count = success_count + 1
+                 WHERE card_number = ? AND is_active = 1`,
+                [String(cardNumber)]
+            )
+        );
+    }
+
+    if (tasks.length > 0) {
+        await Promise.all(tasks);
+    }
+}
+
+async function getAppConfigValue(configKey, fallbackValue = '') {
+    const rows = await runQuery(
+        `SELECT config_value
+         FROM app_config
+         WHERE config_key = ?
+         LIMIT 1`,
+        [String(configKey)]
+    );
+    return rows[0]?.config_value ?? fallbackValue;
+}
+
+async function setAppConfigValue(configKey, configValue) {
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+        [String(configKey), String(configValue ?? '')]
+    );
+}
+
+async function getMaxConcurrentActivations() {
+    const config = await getAdminData();
+    return config.config.max_concurrent_activations;
+}
+
+async function getMaxBackgroundConcurrent() {
+    const config = await getAdminData();
+    return config.config.max_background_concurrent;
+}
+
+async function getMaintenanceModeState() {
+    const rows = await runQuery(
+        `SELECT config_key, config_value
+         FROM app_config
+         WHERE config_key IN (?, ?)`,
+        ['maintenance_mode', 'maintenance_mode_drain']
+    );
+    const configMap = Object.fromEntries(rows.map((row) => [row.config_key, row.config_value]));
+    return {
+        enabled: String(configMap.maintenance_mode || '0') === '1',
+        drain: String(configMap.maintenance_mode_drain || '0') === '1'
+    };
+}
+
+async function setMaintenanceModeState(enabled, drain = false) {
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+        [
+            'maintenance_mode', enabled ? '1' : '0',
+            'maintenance_mode_drain', drain ? '1' : '0'
+        ]
+    );
+}
+
+async function getAdminAuthConfig() {
+    const rows = await runQuery(
+        `SELECT config_key, config_value
+         FROM app_config
+         WHERE config_key IN (?, ?)`,
+        ['admin_password_hash', 'admin_password_version']
+    );
+
+    const map = Object.fromEntries(rows.map((item) => [item.config_key, item.config_value]));
+
+    return {
+        passwordHash: String(map.admin_password_hash || ''),
+        passwordVersion: Math.max(1, Number(map.admin_password_version || 1))
+    };
+}
+
+async function updateAdminPassword(password) {
+    const nextHash = createPasswordHash(password);
+    const authConfig = await getAdminAuthConfig();
+    const nextVersion = Math.max(1, Number(authConfig.passwordVersion || 1)) + 1;
+
+    await withTransaction(async (connection) => {
+        await runExecute(
+            `INSERT INTO app_config (config_key, config_value)
+             VALUES (?, ?), (?, ?)
+             ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+            [
+                'admin_password_hash', nextHash,
+                'admin_password_version', String(nextVersion)
+            ],
+            { connection }
+        );
+    });
+
+    return {
+        passwordHash: nextHash,
+        passwordVersion: nextVersion
+    };
+}
+
+async function createTaskLog({ tokenPreview, cdkCode, phone, cardLast4, status, progress = 0 }) {
+    const now = new Date();
+    const displayTime = now.toLocaleString('zh-CN', { hour12: false });
+    const jobKey = `${now.getTime()}-${Math.random().toString(36).slice(2, 10)}`;
+    const message = normalizeTaskLogMessage(String(status) === 'running' ? '正在开通中' : null);
+
+    await runExecute(
+        `INSERT INTO task_logs (job_key, token_preview, cdk_code, phone, card_last4, status, message, progress, display_time, raw_output)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        [
+            jobKey,
+            String(tokenPreview),
+            cdkCode || null,
+            phone || null,
+            cardLast4 || null,
+            String(status),
+            message,
+            Number(progress || 0),
+            displayTime
+        ]
+    );
+
+    return { jobKey, displayTime };
+}
+
+async function getTaskStatus(jobKey) {
+    const rows = await runQuery(
+        `SELECT status, message, progress, raw_output, cdk_code, phone, card_last4
+         FROM task_logs
+         WHERE job_key = ?
+         LIMIT 1`,
+        [String(jobKey)]
+    );
+    return rows[0] || null;
+}
+
+async function listUpdateBlockingTasks(limit = 20) {
+    const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
+    const rows = await runQuery(
+        `SELECT job_key, cdk_code, status, message, progress, display_time, updated_at
+         FROM task_logs
+         WHERE status = 'running'
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ${safeLimit}`
+    );
+    return rows.map((row) => ({
+        jobKey: row.job_key,
+        cdkCode: row.cdk_code || '',
+        status: row.status || '',
+        message: row.message || '',
+        progress: Number(row.progress || 0),
+        displayTime: row.display_time || '',
+        updatedAt: row.updated_at || ''
+    }));
+}
+
+async function mutateTaskLogRawOutput(jobKey, mutator) {
+    const key = String(jobKey || '').trim();
+    if (!key) {
+        throw new Error('mutateTaskLogRawOutput requires jobKey');
+    }
+    if (typeof mutator !== 'function') {
+        throw new Error('mutateTaskLogRawOutput requires mutator');
+    }
+
+    return withTransaction(async (connection) => {
+        const rows = await runQuery(
+            `SELECT status, message, progress, raw_output, cdk_code, phone, card_last4
+             FROM task_logs
+             WHERE job_key = ?
+             LIMIT 1
+             FOR UPDATE`,
+            [key],
+            { connection }
+        );
+        const row = rows[0] || null;
+        if (!row) {
+            throw new Error(`任务不存在: ${key}`);
+        }
+
+        let payload = {};
+        if (row.raw_output) {
+            try {
+                payload = JSON.parse(row.raw_output);
+            } catch (_) {
+                payload = {};
+            }
+        }
+
+        const next = await mutator({
+            row,
+            payload: { ...payload }
+        });
+        const nextPayload = next?.payload == null ? payload : next.payload;
+        const nextRawOutput = next?.rawOutput == null
+            ? JSON.stringify(nextPayload)
+            : String(next.rawOutput);
+        const nextStatus = next?.status == null ? row.status : String(next.status);
+        const nextMessage = next?.message === undefined ? row.message : normalizeTaskLogMessage(next.message);
+        const nextProgress = next?.progress == null
+            ? Number(row.progress || 0)
+            : Math.max(0, Math.min(100, Number(next.progress) || 0));
+        const nextCdkCode = next?.cdkCode === undefined ? row.cdk_code : next.cdkCode;
+        const nextPhone = next?.phone === undefined ? row.phone : next.phone;
+        const nextCardLast4 = next?.cardLast4 === undefined ? row.card_last4 : next.cardLast4;
+
+        await runExecute(
+            `UPDATE task_logs
+             SET status = ?,
+                 message = ?,
+                 raw_output = ?,
+                 progress = ?,
+                 cdk_code = COALESCE(?, cdk_code),
+                 phone = COALESCE(?, phone),
+                 card_last4 = COALESCE(?, card_last4)
+             WHERE job_key = ?`,
+            [
+                nextStatus,
+                nextMessage,
+                nextRawOutput,
+                nextProgress,
+                nextCdkCode || null,
+                nextPhone || null,
+                nextCardLast4 || null,
+                key
+            ],
+            { connection }
+        );
+
+        return {
+            status: nextStatus,
+            message: nextMessage,
+            progress: nextProgress,
+            rawOutput: nextRawOutput,
+            payload: nextPayload,
+            result: next?.result
+        };
+    });
+}
+
+async function getRunningTaskByCdk(cdk) {
+    const rows = await runQuery(
+        `SELECT job_key, status, message, progress, updated_at
+         FROM task_logs
+         WHERE cdk_code = ?
+           AND status = 'running'
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 1`,
+        [String(cdk)]
+    );
+    return rows[0] || null;
+}
+
+async function deleteTaskLogByJobKey(jobKey) {
+    const key = String(jobKey || '').trim();
+    if (!key) {
+        return { deleted: 0 };
+    }
+    return withTransaction(async (connection) => {
+        const result = await runExecute('DELETE FROM task_logs WHERE job_key = ? LIMIT 1', [key], { connection });
+        const deleted = Number(result.affectedRows || 0);
+        if (deleted > 0) {
+            await runExecute('DELETE FROM task_event_logs WHERE job_key = ?', [key], { connection });
+        }
+        return { deleted };
+    });
+}
+
+async function listTaskEventLogs(jobKey, options = {}) {
+    const key = String(jobKey || '').trim();
+    if (!key) {
+        return { entries: [], hasMore: false, nextAfter: 0 };
+    }
+
+    const limit = Math.max(1, Math.min(5000, Number(options.limit || 2000) || 2000));
+    const afterId = Math.max(0, Number(options.afterId || 0) || 0);
+    const tail = Boolean(options.tail);
+    const params = [key];
+    let where = 'job_key = ?';
+    let orderBy = 'id ASC';
+
+    if (afterId > 0) {
+        where += ' AND id > ?';
+        params.push(afterId);
+    } else if (tail) {
+        orderBy = 'id DESC';
+    }
+
+    params.push(limit + 1);
+    const rows = await runQuery(
+        `SELECT id, job_key, level, source, message, created_at
+         FROM task_event_logs
+         WHERE ${where}
+         ORDER BY ${orderBy}
+         LIMIT ?`,
+        params
+    );
+
+    const hasMore = rows.length > limit;
+    const sliced = rows.slice(0, limit);
+    const entries = tail && afterId <= 0 ? sliced.reverse() : sliced;
+    const nextAfter = entries.length ? Number(entries[entries.length - 1].id || 0) : afterId;
+    return { entries, hasMore, nextAfter };
+}
+
+async function updateTaskLog(jobKey, { status, message, rawOutput, cdkCode, phone, cardLast4, progress }) {
+    const nextProgress = progress == null ? null : Number(progress);
+    const nextMessage = normalizeTaskLogMessage(message);
+    const normalizedCdkCode = String(cdkCode || '');
+    const allowProgressDecrease = (
+        normalizedCdkCode.startsWith('ADMIN_PRODUCT_GEN:')
+        || normalizedCdkCode.startsWith('PRODUCT_CANDIDATE_PREP:')
+        || normalizedCdkCode.startsWith('PRODUCT_STOCK_CTL:')
+        || normalizedCdkCode.startsWith('PRODUCT_PROTOCOL:')
+        || normalizedCdkCode.startsWith('PRODUCT_PROTOCOL_AUTO:')
+    ) ? 1 : 0;
+    await runExecute(
+        `UPDATE task_logs
+         SET status = ?,
+             message = COALESCE(?, message),
+             raw_output = COALESCE(?, raw_output),
+             progress = CASE
+                 WHEN ? = 1 THEN COALESCE(?, progress)
+                 ELSE GREATEST(progress, COALESCE(?, progress))
+             END,
+             cdk_code = COALESCE(?, cdk_code),
+             phone = COALESCE(?, phone),
+             card_last4 = COALESCE(?, card_last4)
+          WHERE job_key = ?`,
+        [
+            String(status),
+            nextMessage,
+            rawOutput || null,
+            allowProgressDecrease,
+            nextProgress,
+            nextProgress,
+            cdkCode || null,
+            phone || null,
+            cardLast4 || null,
+            String(jobKey)
+        ]
+    );
+}
+
+async function listProducts() {
+    const rows = await runQuery(
+        `SELECT p.id,
+                p.email,
+                p.imap_key,
+                COALESCE(
+                    p.claimed_cdk,
+                    (
+                        SELECT l.cdk_code
+                        FROM task_logs l
+                        WHERE l.status = 'success'
+                          AND l.cdk_code IS NOT NULL
+                          AND l.cdk_code <> ''
+                          AND l.message LIKE CONCAT('%', p.email, '%')
+                        ORDER BY l.created_at DESC, l.id DESC
+                        LIMIT 1
+                    )
+                ) AS claimed_cdk,
+                p.file_path,
+                p.status,
+                p.plus_confirmed,
+                p.shipped,
+                p.created_at,
+                CASE
+                    WHEN COALESCE(p.plus_confirmed, 0) = 1
+                     AND p.status = '正常'
+                     AND COALESCE(TRIM(p.file_path), '') <> ''
+                     AND COALESCE(p.is_active, 1) = 1
+                     AND COALESCE(p.shipped, 0) = 0
+                    THEN 1 ELSE 0
+                END AS deliverable_ready,
+                CASE
+                    WHEN COALESCE(p.plus_confirmed, 0) = 1
+                     AND p.status = '待协议'
+                     AND COALESCE(p.is_active, 1) = 1
+                     AND COALESCE(p.shipped, 0) = 0
+                    THEN 1 ELSE 0
+                END AS pending_protocol_ready
+         FROM product_assets p
+         ORDER BY p.id DESC`
+    );
+    return rows.map(row => ({
+        ...row,
+        plus_confirmed: Number(row.plus_confirmed || 0) === 1,
+        deliverable_ready: Number(row.deliverable_ready || 0) === 1,
+        pending_protocol_ready: Number(row.pending_protocol_ready || 0) === 1,
+        shipped: Number(row.shipped || 0) === 1,
+        time: new Date(row.created_at).toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-')
+    }));
+}
+
+async function listProductEmailApiExportRows(ids = []) {
+    const normalizedIds = [...new Set(
+        (Array.isArray(ids) ? ids : [])
+            .map((item) => Number(item))
+            .filter((item) => Number.isFinite(item) && item > 0)
+    )];
+
+    if (normalizedIds.length === 0) {
+        return [];
+    }
+
+    const placeholders = normalizedIds.map(() => '?').join(', ');
+    const rows = await runQuery(
+        `SELECT p.id,
+                p.email,
+                p.imap_key,
+                CASE
+                    WHEN LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'http://%'
+                      OR LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'https://%'
+                    THEN TRIM(pe.password)
+                    ELSE ''
+                END AS email_api_url,
+                CASE WHEN pe.id IS NULL THEN 0 ELSE 1 END AS is_pool_email
+         FROM product_assets p
+         LEFT JOIN pool_emails pe
+           ON LOWER(pe.email) = LOWER(p.email)
+          AND pe.is_active = 1
+         WHERE p.id IN (${placeholders})
+         ORDER BY p.id DESC`,
+        normalizedIds
+    );
+
+    const orderMap = new Map(normalizedIds.map((id, index) => [String(id), index]));
+    return rows
+        .map((row) => ({
+            id: row.id,
+            email: row.email,
+            imapKey: row.imap_key || '',
+            emailApiUrl: String(row.email_api_url || '').trim()
+        }))
+        .sort((a, b) => (orderMap.get(String(a.id)) ?? 999999) - (orderMap.get(String(b.id)) ?? 999999));
+}
+
+async function listProductProtocolRepairTargets(ids = []) {
+    const normalizedIds = [...new Set(
+        (Array.isArray(ids) ? ids : [])
+            .map((item) => Number(item))
+            .filter((item) => Number.isFinite(item) && item > 0)
+    )];
+
+    const whereClause = normalizedIds.length > 0
+        ? `p.id IN (${normalizedIds.map(() => '?').join(', ')})`
+        : `(p.status = '待协议' OR (p.status = '正常' AND COALESCE(TRIM(p.file_path), '') = ''))`;
+    const rows = await runQuery(
+        `SELECT p.id,
+                p.email,
+                p.password,
+                p.status,
+                p.file_path,
+                p.imap_key,
+                p.refresh_token,
+                p.session_token,
+                p.session_file_path,
+                CASE
+                    WHEN LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'http://%'
+                      OR LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'https://%'
+                    THEN TRIM(pe.password)
+                    ELSE ''
+                END AS email_api_url,
+                CASE WHEN pe.id IS NULL THEN 0 ELSE 1 END AS is_pool_email
+         FROM product_assets p
+         LEFT JOIN pool_emails pe
+            ON LOWER(pe.email) = LOWER(p.email)
+          AND pe.is_active = 1
+         WHERE ${whereClause}
+         ORDER BY p.id DESC`,
+        normalizedIds
+    );
+
+    const orderMap = new Map(normalizedIds.map((id, index) => [String(id), index]));
+    return rows
+        .map((row) => ({
+            id: row.id,
+            email: row.email,
+            status: row.status,
+            filePath: row.file_path || '',
+            password: row.password || '',
+            imapKey: row.imap_key || '',
+            refreshToken: row.refresh_token || '',
+            refresh_token: row.refresh_token || '',
+            sessionToken: row.session_token || '',
+            session_token: row.session_token || '',
+            sessionFilePath: row.session_file_path || '',
+            session_file_path: row.session_file_path || '',
+            emailApiUrl: String(row.email_api_url || '').trim(),
+            isPoolEmail: Number(row.is_pool_email || 0) === 1
+        }))
+        .sort((a, b) => {
+            if (normalizedIds.length === 0) return 0;
+            return (orderMap.get(String(a.id)) ?? 999999) - (orderMap.get(String(b.id)) ?? 999999);
+        });
+}
+
+async function listProductCredentialExportRows(ids = [], options = {}) {
+    const normalizedIds = [...new Set(
+        (Array.isArray(ids) ? ids : [])
+            .map((item) => Number(item))
+            .filter((item) => Number.isFinite(item) && item > 0)
+    )];
+    const targetStatus = String(options?.status || '').trim();
+
+    const conditions = [];
+    const params = [];
+    if (normalizedIds.length > 0) {
+        conditions.push(`p.id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
+    }
+    if (targetStatus) {
+        conditions.push('p.status = ?');
+        params.push(targetStatus);
+    }
+    if (!conditions.length) {
+        return [];
+    }
+
+    const rows = await runQuery(
+        `SELECT p.id,
+                p.email,
+                p.status,
+                p.file_path,
+                p.imap_key,
+                p.token,
+                p.refresh_token,
+                p.session_token,
+                p.account_id,
+                p.token_issued_at,
+                p.token_expires_at,
+                p.session_file_path,
+                p.shipped,
+                p.created_at,
+                CASE
+                    WHEN LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'http://%'
+                      OR LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'https://%'
+                    THEN TRIM(pe.password)
+                    ELSE ''
+                END AS email_api_url
+         FROM product_assets p
+         LEFT JOIN pool_emails pe
+           ON LOWER(pe.email) = LOWER(p.email)
+          AND pe.is_active = 1
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY p.id DESC`,
+        params
+    );
+
+    const orderMap = new Map(normalizedIds.map((id, index) => [String(id), index]));
+    return rows
+        .map((row) => ({
+            id: row.id,
+            email: row.email,
+            status: row.status,
+            filePath: row.file_path || '',
+            file_path: row.file_path || '',
+            imapKey: row.imap_key || '',
+            emailApiUrl: String(row.email_api_url || '').trim(),
+            token: row.token || '',
+            refreshToken: row.refresh_token || '',
+            refresh_token: row.refresh_token || '',
+            sessionToken: row.session_token || '',
+            session_token: row.session_token || '',
+            accountId: row.account_id || '',
+            account_id: row.account_id || '',
+            tokenIssuedAt: row.token_issued_at || null,
+            token_issued_at: row.token_issued_at || null,
+            tokenExpiresAt: row.token_expires_at || null,
+            token_expires_at: row.token_expires_at || null,
+            sessionFilePath: row.session_file_path || '',
+            session_file_path: row.session_file_path || '',
+            shipped: Boolean(row.shipped),
+            createdAt: row.created_at
+        }))
+        .sort((a, b) => {
+            if (normalizedIds.length === 0) return 0;
+            return (orderMap.get(String(a.id)) ?? 999999) - (orderMap.get(String(b.id)) ?? 999999);
+        });
+}
+
+async function getProductById(id) {
+    const rows = await runQuery(
+        `SELECT p.id,
+                p.email,
+                p.status,
+                p.file_path,
+                p.imap_key,
+                p.token,
+                p.refresh_token,
+                p.session_token,
+                p.account_id,
+                p.token_issued_at,
+                p.token_expires_at,
+                p.session_file_path,
+                p.shipped,
+                p.created_at,
+                CASE
+                    WHEN LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'http://%'
+                      OR LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'https://%'
+                    THEN TRIM(pe.password)
+                    ELSE ''
+                END AS email_api_url
+         FROM product_assets p
+         LEFT JOIN pool_emails pe
+           ON LOWER(pe.email) = LOWER(p.email)
+          AND pe.is_active = 1
+         WHERE p.id = ?
+         LIMIT 1`,
+        [Number(id)]
+    );
+    const row = rows[0] || null;
+    if (!row) return null;
+    return {
+        ...row,
+        filePath: row.file_path || '',
+        emailApiUrl: String(row.email_api_url || '').trim(),
+        refreshToken: row.refresh_token || '',
+        sessionToken: row.session_token || '',
+        accountId: row.account_id || '',
+        tokenIssuedAt: row.token_issued_at || null,
+        tokenExpiresAt: row.token_expires_at || null,
+        sessionFilePath: row.session_file_path || '',
+        shipped: Boolean(row.shipped)
+    };
+}
+
+async function getProductByEmail(email) {
+    const targetEmail = String(email || '').trim();
+    if (!targetEmail) {
+        return null;
+    }
+
+    const rows = await runQuery(
+        `SELECT p.id,
+                p.email,
+                p.status,
+                p.file_path,
+                p.imap_key,
+                p.token,
+                p.refresh_token,
+                p.session_token,
+                p.account_id,
+                p.token_issued_at,
+                p.token_expires_at,
+                p.session_file_path,
+                p.shipped,
+                p.created_at,
+                CASE
+                    WHEN LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'http://%'
+                      OR LOWER(TRIM(COALESCE(pe.password, ''))) LIKE 'https://%'
+                    THEN TRIM(pe.password)
+                    ELSE ''
+                END AS email_api_url
+         FROM product_assets p
+         LEFT JOIN pool_emails pe
+           ON LOWER(pe.email) = LOWER(p.email)
+          AND pe.is_active = 1
+         WHERE p.email = ?
+         LIMIT 1`,
+        [targetEmail]
+    );
+    const row = rows[0] || null;
+    if (!row) return null;
+    return {
+        ...row,
+        filePath: row.file_path || '',
+        emailApiUrl: String(row.email_api_url || '').trim(),
+        refreshToken: row.refresh_token || '',
+        sessionToken: row.session_token || '',
+        accountId: row.account_id || '',
+        tokenIssuedAt: row.token_issued_at || null,
+        tokenExpiresAt: row.token_expires_at || null,
+        sessionFilePath: row.session_file_path || '',
+        shipped: Boolean(row.shipped)
+    };
+}
+
+async function addProduct(email, filePath, password = null, token = null, imapKey = null, options = {}) {
+    const normalizedFilePath = String(filePath || '');
+    const plusConfirmed = options?.plusConfirmed || options?.plus_confirmed ? 1 : 0;
+    await runExecute(
+        `INSERT INTO product_assets (email, file_path, password, token, imap_key, status, plus_confirmed)
+         VALUES (?, ?, ?, ?, ?, CASE WHEN ? <> '' THEN '正常' ELSE '待协议' END, ?)
+         ON DUPLICATE KEY UPDATE
+             file_path = CASE WHEN COALESCE(VALUES(file_path), '') <> '' THEN VALUES(file_path) ELSE file_path END,
+             password = COALESCE(VALUES(password), password),
+             token = COALESCE(VALUES(token), token),
+             imap_key = COALESCE(VALUES(imap_key), imap_key),
+             status = CASE WHEN COALESCE(VALUES(file_path), '') <> '' THEN '正常' ELSE status END,
+             plus_confirmed = GREATEST(COALESCE(plus_confirmed, 0), VALUES(plus_confirmed))`,
+        [email, normalizedFilePath, password, token, imapKey, normalizedFilePath, plusConfirmed]
+    );
+    if (plusConfirmed) {
+        await markPoolEmailProductSuccessByEmail(email);
+    }
+}
+
+function cleanOptionalString(value) {
+    const text = String(value || '').trim();
+    return text ? text : null;
+}
+
+function cleanOptionalInteger(value) {
+    const number = Number(value || 0);
+    return Number.isFinite(number) && number > 0 ? Math.floor(number) : null;
+}
+
+function normalizeProductSessionCredentials(accessToken = null, credentials = {}) {
+    const token = cleanOptionalString(
+        credentials.accessToken
+        || credentials.access_token
+        || accessToken
+    );
+    const sessionToken = cleanOptionalString(
+        credentials.sessionToken
+        || credentials.session_token
+        || credentials.chatgptSessionToken
+        || credentials.chatgpt_session_token
+    );
+    const explicitRefreshToken = cleanOptionalString(
+        credentials.refreshToken
+        || credentials.refresh_token
+    );
+    const refreshToken = explicitRefreshToken || sessionToken || token;
+
+    return {
+        accessToken: token,
+        refreshToken,
+        sessionToken,
+        accountId: cleanOptionalString(credentials.accountId || credentials.account_id),
+        tokenIssuedAt: cleanOptionalInteger(credentials.tokenIssuedAt || credentials.token_issued_at),
+        tokenExpiresAt: cleanOptionalInteger(credentials.tokenExpiresAt || credentials.token_expires_at),
+        sessionFilePath: cleanOptionalString(credentials.sessionFilePath || credentials.session_file_path)
+    };
+}
+
+// 支付成功立即入库（占位）：file_path 留空，status='待协议'
+// 后续 oauth_login 拿到 RT 后再调用 markProductReadyByEmail() 升级为 '正常'
+async function upsertPendingProduct(email, accessToken = null, credentials = {}) {
+    if (!email) return;
+    const normalized = normalizeProductSessionCredentials(accessToken, credentials);
+    // 密码是 HTTP 协议提取（Python http_auth_tool）的必需参数，必须落库
+    const password = String(credentials?.password || '').trim() || null;
+    await runExecute(
+        `INSERT INTO product_assets (
+             email,
+             password,
+             token,
+             refresh_token,
+             session_token,
+             account_id,
+             token_issued_at,
+             token_expires_at,
+             session_file_path,
+             plus_confirmed,
+             status
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '待协议')
+         ON DUPLICATE KEY UPDATE
+             password = COALESCE(VALUES(password), password),
+             token = COALESCE(VALUES(token), token),
+             refresh_token = CASE
+                 WHEN VALUES(session_token) IS NOT NULL AND LENGTH(TRIM(VALUES(session_token))) > 0 THEN VALUES(refresh_token)
+                 WHEN refresh_token IS NULL OR LENGTH(TRIM(refresh_token)) = 0 THEN VALUES(refresh_token)
+                 ELSE refresh_token
+             END,
+             session_token = COALESCE(VALUES(session_token), session_token),
+             account_id = COALESCE(VALUES(account_id), account_id),
+             token_issued_at = COALESCE(VALUES(token_issued_at), token_issued_at),
+             token_expires_at = COALESCE(VALUES(token_expires_at), token_expires_at),
+             session_file_path = COALESCE(VALUES(session_file_path), session_file_path),
+             plus_confirmed = 1`,
+        [
+            String(email),
+            password,
+            normalized.accessToken,
+            normalized.refreshToken,
+            normalized.sessionToken,
+            normalized.accountId,
+            normalized.tokenIssuedAt,
+            normalized.tokenExpiresAt,
+            normalized.sessionFilePath
+        ]
+    );
+    await markPoolEmailProductSuccessByEmail(email);
+}
+
+// 协议提取成功后调用：补 file_path / imap_key，并把状态翻成 '正常'，使其可被 CDK 兑换
+async function markProductReadyByEmail(email, filePath = '', imapKey = null) {
+    if (!email) return;
+    const normalizedFilePath = String(filePath || '').trim();
+    if (!normalizedFilePath) {
+        throw new Error('Cannot mark product ready without protocol file path');
+    }
+    await runExecute(
+        `UPDATE product_assets
+         SET file_path = CASE WHEN ? <> '' THEN ? ELSE file_path END,
+             imap_key = COALESCE(?, imap_key),
+             status = '正常'
+         WHERE email = ?`,
+        [normalizedFilePath, normalizedFilePath, imapKey ? String(imapKey) : null, String(email)]
+    );
+}
+
+async function updateProductImapKeyByEmail(email, imapKey) {
+    await runExecute(
+        `UPDATE product_assets SET imap_key = ? WHERE email = ?`,
+        [imapKey ? String(imapKey) : null, String(email)]
+    );
+}
+
+async function updateProductClaimedCdkByEmail(email, claimedCdk) {
+    await runExecute(
+        `UPDATE product_assets SET claimed_cdk = ? WHERE email = ?`,
+        [claimedCdk ? String(claimedCdk) : null, String(email)]
+    );
+}
+
+async function deleteProduct(id) {
+    await runExecute(`DELETE FROM product_assets WHERE id = ?`, [id]);
+}
+
+async function updateProductStatus(id, status) {
+    await runExecute(`UPDATE product_assets SET status = ? WHERE id = ?`, [status, id]);
+}
+
+async function claimProductAccount(cdk) {
+    return withTransaction(async (connection) => {
+        // 1. 验证 CDK
+        const [cdkRows] = await connection.query(
+            `SELECT * FROM cdk_codes WHERE cdk_code = ? AND is_active = 1 AND used_at IS NULL AND type = '成品' FOR UPDATE`,
+            [cdk]
+        );
+        const cdkData = cdkRows[0];
+        if (!cdkData) {
+            throw new Error('CDK 无效、已使用或非成品激活码');
+        }
+
+        // 2. 查找可用成品账号
+        const [productRows] = await connection.query(
+            `SELECT * FROM product_assets
+             WHERE shipped = 0
+               AND status = '正常'
+               AND COALESCE(plus_confirmed, 0) = 1
+               AND COALESCE(TRIM(file_path), '') <> ''
+             ORDER BY id ASC
+             LIMIT 1
+             FOR UPDATE`
+        );
+        const product = productRows[0];
+        if (!product) {
+            throw new Error('当前成品号库暂时缺货，请联系客服补充');
+        }
+
+        // 3. 标记 CDK 已使用
+        await connection.query(
+            `UPDATE cdk_codes SET used_at = CURRENT_TIMESTAMP WHERE id = ?`,
+            [cdkData.id]
+        );
+
+        // 4. 标记成品号已出库
+        await connection.query(
+            `UPDATE product_assets SET shipped = 1, claimed_cdk = ? WHERE id = ?`,
+            [String(cdk), product.id]
+        );
+
+        // 5. 创建成功日志
+        const jobKey = `PROD-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        await connection.query(
+            `INSERT INTO task_logs (job_key, token_preview, cdk_code, status, message, progress, display_time)
+             VALUES (?, ?, ?, 'success', ?, 100, ?)`,
+            [
+                jobKey,
+                'PRODUCT_CLAIM',
+                cdk,
+                normalizeTaskLogMessage(`成品号兑换成功: ${product.email}`),
+                new Date().toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-')
+            ]
+        );
+
+        return {
+            email: product.email,
+            password: product.password,
+            token: product.token,
+            imapKey: product.imap_key || '',
+            jobKey
+        };
+    });
+}
+
+async function updateProductStatusByEmail(email, status) {
+    await runExecute(`UPDATE product_assets SET status = ? WHERE email = ?`, [status, email]);
+}
+
+async function updateProductStatusByEmails(emails, status) {
+    const normalizedEmails = [...new Set(
+        (Array.isArray(emails) ? emails : [])
+            .map((item) => String(item || '').trim().toLowerCase())
+            .filter(Boolean)
+    )];
+
+    if (normalizedEmails.length === 0) {
+        return 0;
+    }
+
+    const placeholders = normalizedEmails.map(() => '?').join(', ');
+    const result = await runExecute(
+        `UPDATE product_assets SET status = ? WHERE LOWER(email) IN (${placeholders})`,
+        [status, ...normalizedEmails]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function markProductShipped(id, shipped = 1) {
+    await runExecute(`UPDATE product_assets SET shipped = ? WHERE id = ?`, [shipped, id]);
+}
+
+async function markProductShippedByEmail(email, shipped = 1) {
+    await runExecute(`UPDATE product_assets SET shipped = ? WHERE email = ?`, [shipped, email]);
+}
+
+async function getClaimedProductDownloadInfo(cdk) {
+    const logRows = await runQuery(
+        `SELECT message, raw_output
+         FROM task_logs
+         WHERE cdk_code = ?
+           AND status = 'success'
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+        [String(cdk)]
+    );
+
+    const logRow = logRows[0] || null;
+    if (!logRow) {
+        return null;
+    }
+
+    const message = String(logRow.message || '');
+    let email = '';
+    let filePath = '';
+    let imapKey = '';
+
+    const messageMatch = message.match(/成品号(?:兑换|创建)成功:\s*(.+)$/);
+    if (messageMatch) {
+        email = String(messageMatch[1] || '').trim();
+    }
+
+    try {
+        const parsed = logRow.raw_output ? JSON.parse(logRow.raw_output) : null;
+        if (!email) {
+            email = String(parsed?.email || '').trim();
+        }
+        filePath = String(parsed?.sub2apiPath || parsed?.filePath || '').trim();
+        imapKey = String(parsed?.imapKey || '').trim();
+    } catch (_) { }
+
+    if (filePath && imapKey) {
+        return {
+            email,
+            filePath,
+            imapKey
+        };
+    }
+
+    if (!email) {
+        const claimedRows = await runQuery(
+            `SELECT email, imap_key, file_path
+             FROM product_assets
+             WHERE claimed_cdk = ?
+             ORDER BY id DESC
+             LIMIT 1`,
+            [String(cdk)]
+        );
+        const claimedProduct = claimedRows[0];
+        if (!claimedProduct || !claimedProduct.file_path) {
+            return null;
+        }
+        return {
+            email: claimedProduct.email,
+            filePath: filePath || claimedProduct.file_path,
+            imapKey: imapKey || claimedProduct.imap_key || ''
+        };
+    }
+
+    const productRows = await runQuery(
+        `SELECT email, imap_key, file_path, status, shipped
+         FROM product_assets
+         WHERE email = ?
+         ORDER BY id DESC
+         LIMIT 1`,
+        [email]
+    );
+    const product = productRows[0];
+    if (!product || !product.file_path) {
+        return null;
+    }
+
+    return {
+        email: product.email,
+        filePath: filePath || product.file_path,
+        imapKey: imapKey || product.imap_key || ''
+    };
+}
+
+module.exports = {
+    normalizeProductStockCountingMode,
+    normalizePoolEmailSplitSuffix,
+    ensureReady,
+    getAdminData,
+    getResumableAdminProductGeneration,
+    saveConfig,
+    getAdminAuthConfig,
+    updateAdminPassword,
+    listCdks,
+    markCdkShipped,
+    insertCdks,
+    deleteCdk,
+    verifyCdk,
+    verifyCdkDetails,
+    markCdkUsed,
+    markCdkUnused,
+    recordCdkFailure,
+    resetCdkFailure,
+    getActivationAttemptLimit,
+    recordActivationAttemptFailure,
+    resetActivationAttemptFailure,
+    deletePhoneAsset,
+    recordPhoneSmsNoCodeFailure,
+    recordPhonePaypalRejectedFailure,
+    resetPhoneSmsNoCodeFailures,
+    updatePhoneAssetStatus,
+    deleteCardAsset,
+    bulkImportPoolEmails,
+    importSmsbowerPoolEmails,
+    cleanupExpiredSmsbowerPoolEmails,
+    listPoolEmails,
+    getPoolEmailCredentials,
+    listMotherBatchCredentialExportRows,
+    markMotherBatchCredentialsExported,
+    syncWeeklyMotherAccountsToMotherPool,
+    listMotherAccounts,
+    listMotherAccountCredentialExportRows,
+    markMotherAccountCredentialsExported,
+    deleteMotherAccounts,
+    syncMonthlyMotherAccountsToSubPool,
+    listSubAccounts,
+    listSubAccountCredentialExportRows,
+    markSubAccountCredentialsExported,
+    deleteSubAccounts,
+    splitPoolEmails,
+    deletePoolEmail,
+    clearPoolEmails,
+    clearPoolEmailMotherCooldown,
+    getPoolEmailReservationDiagnostics,
+    reservePoolEmail,
+    listMotherBatchRegisterAvailablePoolEmailIds,
+    reserveMotherBatchPoolEmail,
+    markPoolEmailMotherBatchFailure,
+    releasePoolEmailReservation,
+    touchPoolEmailReservation,
+    markPoolEmailRegistered,
+    markPoolEmailMotherBatchResult,
+    markPoolEmailProductSuccessByEmail,
+    markPoolEmailNoPromo,
+    deactivatePoolEmail,
+    upsertProductAccountCandidate,
+    reserveProductAccountCandidate,
+    markProductAccountCandidateUsed,
+    releaseProductAccountCandidate,
+    recordRuntimeResourceOutcome,
+    getRuntimeResourceCooldown,
+    getProductAccountCandidateStats,
+    getProductStockStats,
+    getRuntimeAssets,
+    getRuntimeAssetAvailability,
+    reservePhoneAsset,
+    reserveRuntimeAssets,
+    releaseRuntimeAssets,
+    releaseStaleAssetLocks,
+    failRunningTasksAfterRestart,
+    resetAllAssetLocks,
+    getActiveProxy,
+    reserveActiveProxy,
+    releaseActiveProxy,
+    incrementAssetSuccessCount,
+    getAppConfigValue,
+    setAppConfigValue,
+    getMaxConcurrentActivations,
+    getMaxBackgroundConcurrent,
+    getMaintenanceModeState,
+    setMaintenanceModeState,
+    createTaskLog,
+    deleteTaskLogByJobKey,
+    enqueueTaskEventLog,
+    flushTaskEventLogs,
+    getTaskStatus,
+    listUpdateBlockingTasks,
+    mutateTaskLogRawOutput,
+    getRunningTaskByCdk,
+    listTaskEventLogs,
+    updateTaskLog,
+    listProducts,
+    listProductEmailApiExportRows,
+    listProductProtocolRepairTargets,
+    listProductCredentialExportRows,
+    getProductById,
+    getProductByEmail,
+    addProduct,
+    upsertPendingProduct,
+    markProductReadyByEmail,
+    updateProductImapKeyByEmail,
+    updateProductClaimedCdkByEmail,
+    deleteProduct,
+    updateProductStatus,
+    updateProductStatusByEmail,
+    updateProductStatusByEmails,
+    markProductShipped,
+    markProductShippedByEmail,
+    claimProductAccount,
+    getClaimedProductDownloadInfo,
+    connectionInfo: {
+        host: DB_HOST,
+        port: DB_PORT,
+        database: DB_NAME,
+        user: DB_USER
+    }
+};

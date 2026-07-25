@@ -1,0 +1,14 @@
+{
+  "name": "mail-api-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Standalone mailbox provider gateway for reusable email API wrapping.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "check": "node --check src/server.js && node --check src/lib/code.js && node --check src/lib/store.js && node --check src/lib/http.js && node --check src/providers/index.js && node --check src/providers/rapidapi-temp-gmail.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

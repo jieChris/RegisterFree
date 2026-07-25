@@ -1,0 +1,152 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: pplus-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-plus_papay_root_password}
+      MYSQL_DATABASE: ${DB_NAME:-plus_papay}
+    ports:
+      - "${MYSQL_PORT:-3307}:3306"
+    volumes:
+      - pplus_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    container_name: pplus-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_BIND_HOST:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - pplus_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pplus:latest
+    container_name: pplus-app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    shm_size: "2gb"
+    environment:
+      PORT: 3000
+      JSON_BODY_LIMIT: ${JSON_BODY_LIMIT:-15mb}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+      ADMIN_TOKEN_SECRET: ${ADMIN_TOKEN_SECRET:-}
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: ${DB_USER:-root}
+      DB_PASSWORD: ${DB_PASSWORD:-plus_papay_root_password}
+      DB_NAME: ${DB_NAME:-plus_papay}
+      DB_POOL_LIMIT: ${DB_POOL_LIMIT:-60}
+      PRODUCT_GENERATION_QUEUE_MODE: ${PRODUCT_GENERATION_QUEUE_MODE:-bullmq}
+      PRODUCT_GENERATION_QUEUE_ENABLED: ${PRODUCT_GENERATION_QUEUE_ENABLED:-1}
+      PRODUCT_GENERATION_QUEUE_REQUIRED: ${PRODUCT_GENERATION_QUEUE_REQUIRED:-1}
+      PRODUCT_GENERATION_REDIS_URL: ${PRODUCT_GENERATION_REDIS_URL:-redis://redis:6379}
+      PRODUCT_GENERATION_QUEUE_WORKER_ENABLED: ${PRODUCT_GENERATION_QUEUE_WORKER_ENABLED:-1}
+      PRODUCT_GENERATION_QUEUE_WORKER_CONCURRENCY: ${PRODUCT_GENERATION_QUEUE_WORKER_CONCURRENCY:-1}
+      PRODUCT_GENERATION_QUEUE_GRANULARITY: ${PRODUCT_GENERATION_QUEUE_GRANULARITY:-unit}
+      PRODUCT_CANDIDATE_POOL_ENABLED: ${PRODUCT_CANDIDATE_POOL_ENABLED:-1}
+      PRODUCT_CANDIDATE_AMOUNT_PRECHECK_ENABLED: ${PRODUCT_CANDIDATE_AMOUNT_PRECHECK_ENABLED:-1}
+      PRODUCT_STOCK_TARGET_READY: ${PRODUCT_STOCK_TARGET_READY:-0}
+      PRODUCT_CANDIDATE_TARGET_PREPARED: ${PRODUCT_CANDIDATE_TARGET_PREPARED:-3}
+      PRODUCT_STOCK_COUNTING_MODE: ${PRODUCT_STOCK_COUNTING_MODE:-balanced}
+      PRODUCT_STOCK_PENDING_CREDIT_TTL_MS: ${PRODUCT_STOCK_PENDING_CREDIT_TTL_MS:-1800000}
+      HEADFUL: ${HEADFUL:-0}
+      CHROMIUM_CHANNEL: ${CHROMIUM_CHANNEL:-}
+      REGISTRATION_MODE: ${REGISTRATION_MODE:-browser}
+      REGISTER_SESSION_ADDON_MODE: ${REGISTER_SESSION_ADDON_MODE:-1}
+      CHECKOUT_BILLING_COUNTRY: ${CHECKOUT_BILLING_COUNTRY:-US}
+      CHECKOUT_BILLING_CURRENCY: ${CHECKOUT_BILLING_CURRENCY:-USD}
+      PPLUS_DEFAULT_REGISTRATION_MODE: ${REGISTRATION_MODE:-browser}
+      PPLUS_DEFAULT_REGISTER_SESSION_ADDON_MODE: ${REGISTER_SESSION_ADDON_MODE:-1}
+      PPLUS_DEFAULT_CHECKOUT_BILLING_COUNTRY: ${CHECKOUT_BILLING_COUNTRY:-US}
+      PPLUS_DEFAULT_CHECKOUT_BILLING_CURRENCY: ${CHECKOUT_BILLING_CURRENCY:-USD}
+      HTTP_REGISTER_TOOL_ROOT: ${HTTP_REGISTER_TOOL_ROOT:-/opt/http_auth_tool}
+      PYTHON: /opt/pplus-venv/bin/python
+      PROXY: ${PROXY:-}
+      ORDER_PROXY: ${ORDER_PROXY:-}
+      REGISTER_PROXY: ${REGISTER_PROXY:-}
+      SMS_API_KEY: ${SMS_API_KEY:-}
+      INBOX_API_BASE: ${INBOX_API_BASE:-}
+      INBOX_EMAIL_DOMAINS: ${INBOX_EMAIL_DOMAINS:-}
+      RANDOM_EMAIL_DOMAIN: ${RANDOM_EMAIL_DOMAIN:-}
+      CLOUDMAIL_ENABLED: ${CLOUDMAIL_ENABLED:-0}
+      CLOUDMAIL_BASE_URL: ${CLOUDMAIL_BASE_URL:-}
+      CLOUDMAIL_PUBLIC_TOKEN: ${CLOUDMAIL_PUBLIC_TOKEN:-}
+      CLOUDMAIL_ADMIN_EMAIL: ${CLOUDMAIL_ADMIN_EMAIL:-}
+      CLOUDMAIL_ADMIN_PASSWORD: ${CLOUDMAIL_ADMIN_PASSWORD:-}
+      CLOUDMAIL_DOMAIN: ${CLOUDMAIL_DOMAIN:-}
+      CLOUDMAIL_SUBDOMAIN: ${CLOUDMAIL_SUBDOMAIN:-}
+      PAYPAL_PASSWORD: ${PAYPAL_PASSWORD:-}
+      CLIPROXY_PRE_PROXY_HOST: ${CLIPROXY_PRE_PROXY_HOST:-127.0.0.1}
+      CLIPROXY_PRE_PROXY_PORT: ${CLIPROXY_PRE_PROXY_PORT:-7897}
+      CLIPROXY_UPSTREAM_PROXY: ${CLIPROXY_UPSTREAM_PROXY:-}
+      DEBUG_PAUSE_ON_ERROR_MS: ${DEBUG_PAUSE_ON_ERROR_MS:-0}
+      PRODUCT_GENERATION_ABORT_ON_FATAL: ${PRODUCT_GENERATION_ABORT_ON_FATAL:-0}
+      ACCESS_DEACTIVATED_SYNC_ENABLED: ${ACCESS_DEACTIVATED_SYNC_ENABLED:-0}
+      IMAP_ADMIN_PASSWORD: ${IMAP_ADMIN_PASSWORD:-}
+      MAIL_GATEWAY_BASE_URL: ${MAIL_GATEWAY_BASE_URL:-http://mail-api-gateway:3100}
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    volumes:
+      - pplus_product_files:/app/product_files
+      - pplus_logs:/app/logs
+      - pplus_debug_screenshots:/app/debug_screenshots
+      - ./public/json-one-line.html:/app/public/json-one-line.html:ro
+      - ./public/json-batch-format.html:/app/public/json-batch-format.html:ro
+
+  mail-api-gateway:
+    build:
+      context: ./mail-api-gateway
+      dockerfile: Dockerfile
+    image: pplus-mail-api-gateway:latest
+    container_name: mail-api-gateway
+    restart: unless-stopped
+    environment:
+      PORT: 3100
+      HOST: 0.0.0.0
+      PUBLIC_BASE_URL: ${MAIL_GATEWAY_PUBLIC_BASE_URL:-http://mail-api-gateway:3100}
+      DATA_DIR: /app/data
+      MAIL_GATEWAY_API_KEY: ${MAIL_GATEWAY_API_KEY:-}
+      RAPIDAPI_KEY: ${RAPIDAPI_KEY:-}
+      RAPIDAPI_TEMP_GMAIL_HOST: ${RAPIDAPI_TEMP_GMAIL_HOST:-temp-gmail-api.p.rapidapi.com}
+      RAPIDAPI_TEMP_GMAIL_BASE_URL: ${RAPIDAPI_TEMP_GMAIL_BASE_URL:-https://temp-gmail-api.p.rapidapi.com}
+      DEFAULT_PROVIDER: ${MAIL_GATEWAY_DEFAULT_PROVIDER:-rapidapi_temp_gmail}
+      DEFAULT_MAIL_MODE: ${MAIL_GATEWAY_DEFAULT_MAIL_MODE:-plus}
+      DEFAULT_MESSAGE_COUNT: ${MAIL_GATEWAY_DEFAULT_MESSAGE_COUNT:-10}
+      REQUEST_TIMEOUT_MS: ${MAIL_GATEWAY_REQUEST_TIMEOUT_MS:-30000}
+    ports:
+      - "${MAIL_GATEWAY_PORT:-3100}:3100"
+    volumes:
+      - pplus_mail_gateway_data:/app/data
+
+volumes:
+  pplus_mysql_data:
+  pplus_redis_data:
+  pplus_product_files:
+  pplus_logs:
+  pplus_debug_screenshots:
+  pplus_mail_gateway_data:

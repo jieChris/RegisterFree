@@ -1,0 +1,250 @@
+# PPlus Docker Compose
+# 用途：直接部署已发布到私有 GHCR 的镜像。
+#
+# 启动：
+#   1) 复制 .env.docker.example 为 .env.docker
+#   2) 修改 .env.docker 里的密码、端口、PROXY 等
+#   3) docker compose -f docker-compose.deploy.yml --env-file .env.docker up -d
+#
+# 代理说明：
+#   常规只需要配置一个 PROXY。
+#   - 远程代理：PROXY=http://user:pass@host:port 或 socks5://user:pass@host:port
+#   - Windows 本机 Clash：PROXY=http://host.docker.internal:7897 或 socks5://host.docker.internal:7897
+#   - 不能在容器里写 127.0.0.1 访问 Windows 主机代理。
+#   - 多条代理、注册代理、支付链接单独代理，建议启动后在后台面板里配置。
+
+name: pplus
+
+services:
+  mysql:
+    # 内置 MySQL；不需要本机额外装数据库。
+    image: mysql:8.0
+    container_name: pplus-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+    environment:
+      # MySQL root 密码；DB_PASSWORD 建议和它保持一致，除非你自定义用户。
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-plus_papay_root_password}
+      # 自动创建的数据库名。
+      MYSQL_DATABASE: ${DB_NAME:-plus_papay}
+    ports:
+      # 宿主机访问 MySQL 的端口；只用于调试，应用容器内部固定走 mysql:3306。
+      - "${MYSQL_PORT:-3307}:3306"
+    volumes:
+      # 数据库持久化卷；删除 volume 会清空 Docker 版数据库。
+      - pplus_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    container_name: pplus-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      # 只绑定本机，供排查队列使用；应用容器内部固定走 redis:6379。
+      - "${REDIS_BIND_HOST:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
+    volumes:
+      # BullMQ 队列数据持久化卷；删除 volume 会清空等待/失败/完成队列记录。
+      - pplus_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  app:
+    # 默认拉取私有 GHCR 镜像；PPLUS_IMAGE 由 .env.docker 控制，更新时 updater 会改这个值。
+    image: ${PPLUS_IMAGE:-ghcr.io/yf9436/pplus-project:latest}
+    container_name: pplus-app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    shm_size: "2gb"
+    environment:
+      # 容器内部监听端口；一般不要改，宿主机端口改 APP_PORT。
+      PORT: 3000
+      # 请求体大小限制，导入大量资产时可适当调大。
+      JSON_BODY_LIMIT: ${JSON_BODY_LIMIT:-15mb}
+      PPLUS_IMAGE: ${PPLUS_IMAGE:-ghcr.io/yf9436/pplus-project:latest}
+      PPLUS_IMAGE_REPOSITORY: ${PPLUS_IMAGE_REPOSITORY:-ghcr.io/yf9436/pplus-project}
+      PPLUS_UPDATER_URL: ${PPLUS_UPDATER_URL:-http://updater:3005}
+      PPLUS_UPDATER_TOKEN: ${PPLUS_UPDATER_TOKEN:-}
+
+      # 后台登录密码；首次初始化空数据库时写入，已有数据库后请在后台改。
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+      # 登录 token 签名密钥；留空也能跑，生产建议填一串随机字符。
+      ADMIN_TOKEN_SECRET: ${ADMIN_TOKEN_SECRET:-}
+
+      # 应用连接内置 MySQL 的配置；使用本 compose 时通常不用改 DB_HOST/DB_PORT。
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: ${DB_USER:-root}
+      DB_PASSWORD: ${DB_PASSWORD:-plus_papay_root_password}
+      DB_NAME: ${DB_NAME:-plus_papay}
+      DB_POOL_LIMIT: ${DB_POOL_LIMIT:-60}
+
+      # 后台成品生产队列：Docker 部署默认启用 Redis/BullMQ。
+      PRODUCT_GENERATION_QUEUE_MODE: ${PRODUCT_GENERATION_QUEUE_MODE:-bullmq}
+      PRODUCT_GENERATION_QUEUE_ENABLED: ${PRODUCT_GENERATION_QUEUE_ENABLED:-1}
+      PRODUCT_GENERATION_QUEUE_REQUIRED: ${PRODUCT_GENERATION_QUEUE_REQUIRED:-1}
+      PRODUCT_GENERATION_REDIS_URL: ${PRODUCT_GENERATION_REDIS_URL:-redis://redis:6379}
+      PRODUCT_GENERATION_QUEUE_WORKER_ENABLED: ${PRODUCT_GENERATION_QUEUE_WORKER_ENABLED:-1}
+      PRODUCT_GENERATION_QUEUE_WORKER_CONCURRENCY: ${PRODUCT_GENERATION_QUEUE_WORKER_CONCURRENCY:-1}
+      # unit=每个成品尝试独立入队并原子汇总；batch=旧批次队列回退。
+      PRODUCT_GENERATION_QUEUE_GRANULARITY: ${PRODUCT_GENERATION_QUEUE_GRANULARITY:-unit}
+      PRODUCT_CANDIDATE_POOL_ENABLED: ${PRODUCT_CANDIDATE_POOL_ENABLED:-1}
+      PRODUCT_CANDIDATE_AMOUNT_PRECHECK_ENABLED: ${PRODUCT_CANDIDATE_AMOUNT_PRECHECK_ENABLED:-1}
+      PRODUCT_STOCK_TARGET_READY: ${PRODUCT_STOCK_TARGET_READY:-0}
+      PRODUCT_CANDIDATE_TARGET_PREPARED: ${PRODUCT_CANDIDATE_TARGET_PREPARED:-3}
+      PRODUCT_STOCK_COUNTING_MODE: ${PRODUCT_STOCK_COUNTING_MODE:-balanced}
+      PRODUCT_STOCK_PENDING_CREDIT_TTL_MS: ${PRODUCT_STOCK_PENDING_CREDIT_TTL_MS:-1800000}
+
+      # 注册模式：Docker 镜像已内置 HTTP/协议注册工具，推荐 http。
+      REGISTRATION_MODE: ${REGISTRATION_MODE:-http}
+      PPLUS_DEFAULT_REGISTRATION_MODE: ${REGISTRATION_MODE:-http}
+      HTTP_REGISTER_TOOL_ROOT: /opt/http_auth_tool
+      PYTHON: /opt/pplus-venv/bin/python
+
+      # 是否保存注册 session；必须开，补凭证导出要用 accessToken/sessionToken。
+      REGISTER_SESSION_ADDON_MODE: ${REGISTER_SESSION_ADDON_MODE:-1}
+      PPLUS_DEFAULT_REGISTER_SESSION_ADDON_MODE: ${REGISTER_SESSION_ADDON_MODE:-1}
+
+      # 账单国家和币种；默认 US/USD。
+      CHECKOUT_BILLING_COUNTRY: ${CHECKOUT_BILLING_COUNTRY:-US}
+      CHECKOUT_BILLING_CURRENCY: ${CHECKOUT_BILLING_CURRENCY:-USD}
+      PPLUS_DEFAULT_CHECKOUT_BILLING_COUNTRY: ${CHECKOUT_BILLING_COUNTRY:-US}
+      PPLUS_DEFAULT_CHECKOUT_BILLING_CURRENCY: ${CHECKOUT_BILLING_CURRENCY:-USD}
+
+      # 唯一常用代理参数：支付 / PayPal / Stripe / 激活阶段主代理。
+      # 首次初始化空库时会写入后台配置；已有数据库后请直接在后台面板改。
+      PROXY: ${PROXY:-}
+      ORDER_PROXY: ${ORDER_PROXY:-}
+      REGISTER_PROXY: ${REGISTER_PROXY:-}
+
+      # 接码和 PayPal 参数；也可以启动后在后台资产池里配置。
+      SMS_API_KEY: ${SMS_API_KEY:-}
+      PAYPAL_PASSWORD: ${PAYPAL_PASSWORD:-}
+
+      # 邮箱 API 可选项；不用邮箱 API 时留空。
+      INBOX_API_BASE: ${INBOX_API_BASE:-}
+      INBOX_EMAIL_DOMAINS: ${INBOX_EMAIL_DOMAINS:-}
+      RANDOM_EMAIL_DOMAIN: ${RANDOM_EMAIL_DOMAIN:-}
+
+      # CloudMail 域名邮箱来源；也可启动后在后台「系统配置 -> 邮箱来源」里配置。
+      CLOUDMAIL_ENABLED: ${CLOUDMAIL_ENABLED:-0}
+      CLOUDMAIL_BASE_URL: ${CLOUDMAIL_BASE_URL:-}
+      CLOUDMAIL_PUBLIC_TOKEN: ${CLOUDMAIL_PUBLIC_TOKEN:-}
+      CLOUDMAIL_ADMIN_EMAIL: ${CLOUDMAIL_ADMIN_EMAIL:-}
+      CLOUDMAIL_ADMIN_PASSWORD: ${CLOUDMAIL_ADMIN_PASSWORD:-}
+      CLOUDMAIL_DOMAIN: ${CLOUDMAIL_DOMAIN:-}
+      CLOUDMAIL_SUBDOMAIN: ${CLOUDMAIL_SUBDOMAIN:-}
+
+      # 调试和安全开关；正常部署保持默认。
+      HEADFUL: ${HEADFUL:-0}
+      BROWSER_VIEW_ENABLED: ${BROWSER_VIEW_ENABLED:-0}
+      BROWSER_VIEW_PORT: ${BROWSER_VIEW_PORT:-6080}
+      BROWSER_VIEW_CONTROL_ENABLED: ${BROWSER_VIEW_CONTROL_ENABLED:-1}
+      DEBUG_PAUSE_ON_ERROR_MS: ${DEBUG_PAUSE_ON_ERROR_MS:-0}
+      PRODUCT_GENERATION_ABORT_ON_FATAL: ${PRODUCT_GENERATION_ABORT_ON_FATAL:-0}
+      ACCESS_DEACTIVATED_SYNC_ENABLED: ${ACCESS_DEACTIVATED_SYNC_ENABLED:-0}
+      IMAP_ADMIN_PASSWORD: ${IMAP_ADMIN_PASSWORD:-}
+      # 封装邮箱 API 网关；后台邮箱管理 -> 封装API 默认使用这个内网地址。
+      MAIL_GATEWAY_BASE_URL: ${MAIL_GATEWAY_BASE_URL:-http://mail-api-gateway:3100}
+    ports:
+      # 后台访问端口，例如 APP_PORT=3001 时访问 http://127.0.0.1:3001/admin
+      - "${APP_PORT:-3000}:3000"
+      # 实时浏览器仅绑定宿主机本地；通过 SSH tunnel 访问。
+      - "127.0.0.1:${BROWSER_VIEW_PORT:-6080}:6080"
+    volumes:
+      # 成品协议、CPA、注册 session 持久化。
+      - pplus_product_files:/app/product_files
+      # 运行日志持久化。
+      - pplus_logs:/app/logs
+      # 浏览器异常截图持久化。
+      - pplus_debug_screenshots:/app/debug_screenshots
+      # 本地 JSON 转一行工具页面。
+      - ./public/json-one-line.html:/app/public/json-one-line.html:ro
+      # 本地一行 JSON 批量还原格式工具页面。
+      - ./public/json-batch-format.html:/app/public/json-batch-format.html:ro
+
+
+  mail-api-gateway:
+    # 独立封装邮箱 API 网关；RAPIDAPI_KEY/MAIL_GATEWAY_API_KEY 可写入 .env.docker。
+    build:
+      context: ./mail-api-gateway
+      dockerfile: Dockerfile
+    image: pplus-mail-api-gateway:latest
+    container_name: mail-api-gateway
+    restart: unless-stopped
+    environment:
+      PORT: 3100
+      HOST: 0.0.0.0
+      PUBLIC_BASE_URL: ${MAIL_GATEWAY_PUBLIC_BASE_URL:-http://mail-api-gateway:3100}
+      DATA_DIR: /app/data
+      MAIL_GATEWAY_API_KEY: ${MAIL_GATEWAY_API_KEY:-}
+      RAPIDAPI_KEY: ${RAPIDAPI_KEY:-}
+      RAPIDAPI_TEMP_GMAIL_HOST: ${RAPIDAPI_TEMP_GMAIL_HOST:-temp-gmail-api.p.rapidapi.com}
+      RAPIDAPI_TEMP_GMAIL_BASE_URL: ${RAPIDAPI_TEMP_GMAIL_BASE_URL:-https://temp-gmail-api.p.rapidapi.com}
+      DEFAULT_PROVIDER: ${MAIL_GATEWAY_DEFAULT_PROVIDER:-rapidapi_temp_gmail}
+      DEFAULT_MAIL_MODE: ${MAIL_GATEWAY_DEFAULT_MAIL_MODE:-plus}
+      DEFAULT_MESSAGE_COUNT: ${MAIL_GATEWAY_DEFAULT_MESSAGE_COUNT:-10}
+      REQUEST_TIMEOUT_MS: ${MAIL_GATEWAY_REQUEST_TIMEOUT_MS:-30000}
+    ports:
+      - "${MAIL_GATEWAY_PORT:-3100}:3100"
+    volumes:
+      - pplus_mail_gateway_data:/app/data
+
+  updater:
+    image: ${PPLUS_IMAGE:-ghcr.io/yf9436/pplus-project:latest}
+    container_name: pplus-updater
+    restart: unless-stopped
+    command: ["node", "updater-server.js"]
+    depends_on:
+      app:
+        condition: service_started
+    environment:
+      PPLUS_UPDATER_PORT: 3005
+      PPLUS_UPDATER_TOKEN: ${PPLUS_UPDATER_TOKEN:-}
+      PPLUS_DEPLOY_USERNAME: ${PPLUS_DEPLOY_USERNAME:-}
+      PPLUS_DEPLOY_TOKEN: ${PPLUS_DEPLOY_TOKEN:-}
+      PPLUS_IMAGE_REPOSITORY: ${PPLUS_IMAGE_REPOSITORY:-ghcr.io/yf9436/pplus-project}
+      PPLUS_GITHUB_OWNER: ${PPLUS_GITHUB_OWNER:-YF9436}
+      PPLUS_GITHUB_REPO: ${PPLUS_GITHUB_REPO:-pplus-project}
+      PPLUS_DEPLOY_DIR: /workspace/deploy
+      PPLUS_ENV_FILE: ${PPLUS_ENV_FILE:-.env.docker}
+      PPLUS_COMPOSE_FILE: ${PPLUS_COMPOSE_FILE:-docker-compose.deploy.yml}
+      PPLUS_APP_SERVICE: app
+      PPLUS_APP_HEALTH_URL: http://app:3000/healthz
+    volumes:
+      # updater 是唯一允许操作宿主机 Docker 的服务。
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 绑定部署目录，用于读取 compose 文件并只更新 .env.docker 里的 PPLUS_IMAGE。
+      - ${PPLUS_DEPLOY_HOST_DIR:-.}:/workspace/deploy
+      - pplus_updater_state:/var/lib/pplus-updater
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"const http=require('http');const req=http.get('http://127.0.0.1:3005/healthz',res=>process.exit(res.statusCode===200?0:1));req.on('error',()=>process.exit(1));req.setTimeout(3000,()=>{req.destroy();process.exit(1);});\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  pplus_mysql_data:
+  pplus_redis_data:
+  pplus_product_files:
+  pplus_logs:
+  pplus_debug_screenshots:
+  pplus_mail_gateway_data:
+  pplus_updater_state:

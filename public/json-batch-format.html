@@ -1,0 +1,548 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>批量 JSON 还原格式工具</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: rgba(15, 23, 42, .78);
+      --card-border: rgba(148, 163, 184, .22);
+      --text: #e5e7eb;
+      --muted: #94a3b8;
+      --accent: #34d399;
+      --accent-2: #38bdf8;
+      --danger: #fb7185;
+      --ok: #34d399;
+      --shadow: 0 24px 80px rgba(0, 0, 0, .35);
+      --radius: 22px;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: var(--text);
+      background:
+        radial-gradient(circle at 12% 18%, rgba(52, 211, 153, .20), transparent 32%),
+        radial-gradient(circle at 86% 8%, rgba(56, 189, 248, .24), transparent 34%),
+        linear-gradient(135deg, #020617 0%, #0f172a 55%, #111827 100%);
+      padding: 28px;
+    }
+
+    .wrap {
+      width: min(1180px, 100%);
+      margin: 0 auto;
+    }
+
+    header {
+      margin: 20px 0 22px;
+      display: flex;
+      gap: 18px;
+      align-items: flex-end;
+      justify-content: space-between;
+      flex-wrap: wrap;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(28px, 4vw, 46px);
+      letter-spacing: -0.04em;
+      line-height: 1.04;
+    }
+
+    .desc {
+      margin: 10px 0 0;
+      color: var(--muted);
+      line-height: 1.7;
+      max-width: 820px;
+    }
+
+    .badge {
+      border: 1px solid rgba(52, 211, 153, .32);
+      color: #bbf7d0;
+      background: rgba(16, 185, 129, .12);
+      border-radius: 999px;
+      padding: 9px 14px;
+      font-size: 14px;
+      white-space: nowrap;
+    }
+
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(18px);
+      overflow: hidden;
+    }
+
+    .toolbar {
+      padding: 16px;
+      border-bottom: 1px solid var(--card-border);
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    button, .file-label, select {
+      border-radius: 14px;
+      padding: 11px 16px;
+      color: white;
+      font-weight: 700;
+    }
+
+    button, .file-label {
+      border: 0;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      cursor: pointer;
+      box-shadow: 0 10px 25px rgba(52, 211, 153, .16);
+      transition: transform .15s ease, opacity .15s ease, filter .15s ease;
+      user-select: none;
+    }
+
+    button:hover, .file-label:hover { transform: translateY(-1px); filter: brightness(1.05); }
+    button:active, .file-label:active { transform: translateY(0); }
+    button.secondary, .file-label.secondary {
+      background: rgba(148, 163, 184, .16);
+      color: #e2e8f0;
+      border: 1px solid rgba(148, 163, 184, .18);
+      box-shadow: none;
+    }
+    button.danger {
+      background: rgba(251, 113, 133, .16);
+      color: #fecdd3;
+      border: 1px solid rgba(251, 113, 133, .24);
+      box-shadow: none;
+    }
+    button:disabled { opacity: .55; cursor: not-allowed; transform: none; }
+
+    select {
+      border: 1px solid rgba(148, 163, 184, .24);
+      background: rgba(2, 6, 23, .56);
+      color: #e2e8f0;
+      outline: none;
+    }
+
+    input[type="file"] { display: none; }
+
+    .spacer { flex: 1 1 auto; }
+
+    label.check {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 14px;
+      cursor: pointer;
+    }
+
+    label.check input { accent-color: var(--accent); }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      min-height: 560px;
+    }
+
+    .box {
+      display: flex;
+      min-width: 0;
+      flex-direction: column;
+    }
+
+    .box + .box { border-left: 1px solid var(--card-border); }
+
+    .box-head {
+      padding: 14px 16px;
+      color: #cbd5e1;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid rgba(148, 163, 184, .14);
+    }
+
+    .meta {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 13px;
+    }
+
+    textarea {
+      width: 100%;
+      flex: 1;
+      resize: vertical;
+      min-height: 480px;
+      border: 0;
+      outline: none;
+      padding: 16px;
+      color: #e5e7eb;
+      background: rgba(2, 6, 23, .44);
+      font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      tab-size: 2;
+    }
+
+    textarea::placeholder { color: #64748b; }
+
+    .status {
+      min-height: 46px;
+      padding: 12px 16px;
+      color: var(--muted);
+      border-top: 1px solid var(--card-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 14px;
+    }
+
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--danger); }
+
+    .hint {
+      margin: 18px 0 0;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.7;
+    }
+
+    code {
+      color: #bae6fd;
+      background: rgba(14, 165, 233, .10);
+      border: 1px solid rgba(14, 165, 233, .18);
+      padding: 1px 5px;
+      border-radius: 7px;
+    }
+
+    @media (max-width: 820px) {
+      body { padding: 18px; }
+      .grid { grid-template-columns: 1fr; }
+      .box + .box { border-left: 0; border-top: 1px solid var(--card-border); }
+      textarea { min-height: 300px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>批量 JSON 还原格式工具</h1>
+        <p class="desc">把多行“一行一个 JSON”的内容批量还原成正常缩进格式，也可以把这些一行 JSON 合并成标准 JSON 数组。全部在浏览器本地处理，不上传数据。</p>
+      </div>
+      <div class="badge">JSONL / 多个一行对象 / 格式化 / 合并数组</div>
+    </header>
+
+    <main class="panel">
+      <div class="toolbar">
+        <label class="file-label secondary" for="fileInput">上传文件</label>
+        <input id="fileInput" type="file" accept=".json,.jsonl,application/json,text/plain" />
+        <button id="arrayBtn">合并成正常 JSON 数组</button>
+        <button id="blocksBtn">每行还原成格式化段落</button>
+        <button id="prettyBtn" class="secondary">格式化完整 JSON</button>
+        <button id="copyBtn" class="secondary" disabled>复制结果</button>
+        <button id="downloadBtn" class="secondary" disabled>下载结果</button>
+        <button id="sampleBtn" class="secondary">填入示例</button>
+        <button id="clearBtn" class="danger">清空</button>
+        <span class="spacer"></span>
+        <select id="indentSelect" title="输出缩进空格数">
+          <option value="2" selected>2 空格缩进</option>
+          <option value="4">4 空格缩进</option>
+          <option value="0">Tab 缩进</option>
+        </select>
+        <label class="check" title="宽松处理常见错误：去掉代码块标记和对象/数组末尾多余逗号">
+          <input id="looseMode" type="checkbox" checked /> 宽松模式
+        </label>
+      </div>
+
+      <section class="grid">
+        <div class="box">
+          <div class="box-head">
+            <span>输入：一行一个 JSON</span>
+            <span id="inputMeta" class="meta">0 字符 / 0 行</span>
+          </div>
+          <textarea id="input" spellcheck="false" placeholder='粘贴内容，例如：&#10;{"name":"NNN 9225","platform":"openai","credentials":{"access_token":"at-xxx"}}&#10;{"name":"NNN 9226","platform":"openai","credentials":{"access_token":"at-yyy"}}'></textarea>
+        </div>
+
+        <div class="box">
+          <div class="box-head">
+            <span>输出：正常格式 JSON</span>
+            <span id="outputMeta" class="meta">0 字符 / 0 行</span>
+          </div>
+          <textarea id="output" spellcheck="false" readonly placeholder="转换结果会显示在这里"></textarea>
+        </div>
+      </section>
+
+      <div id="status" class="status">
+        <span>准备就绪</span>
+        <span>快捷键：Ctrl / Cmd + Enter 合并成数组，Ctrl / Cmd + Shift + Enter 每行格式化</span>
+      </div>
+    </main>
+
+    <p class="hint">用法：如果你有很多这种 <code>{...}</code> 单行，建议点击“合并成正常 JSON 数组”，会输出一个标准的 <code>[ {...}, {...} ]</code>。如果只想逐段美化查看，点击“每行还原成格式化段落”。</p>
+  </div>
+
+  <script>
+    const input = document.getElementById('input');
+    const output = document.getElementById('output');
+    const fileInput = document.getElementById('fileInput');
+    const arrayBtn = document.getElementById('arrayBtn');
+    const blocksBtn = document.getElementById('blocksBtn');
+    const prettyBtn = document.getElementById('prettyBtn');
+    const copyBtn = document.getElementById('copyBtn');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const sampleBtn = document.getElementById('sampleBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const looseMode = document.getElementById('looseMode');
+    const indentSelect = document.getElementById('indentSelect');
+    const inputMeta = document.getElementById('inputMeta');
+    const outputMeta = document.getElementById('outputMeta');
+    const status = document.getElementById('status');
+
+    const sampleLines = [
+      { name: 'NNN 9225', platform: 'openai', type: 'oauth', credentials: { access_token: 'at-example-redacted', auth_mode: 'personalAccessToken' }, concurrency: 10, priority: 1, rate_multiplier: 1, auto_pause_on_expired: true },
+      { name: 'NNN 9226', platform: 'openai', type: 'oauth', credentials: { access_token: 'at-example-redacted-2', auth_mode: 'personalAccessToken' }, concurrency: 10, priority: 1, rate_multiplier: 1, auto_pause_on_expired: true }
+    ];
+
+    function getIndent() {
+      return indentSelect.value === '0' ? '\t' : Number(indentSelect.value || 2);
+    }
+
+    function countLines(value) {
+      if (!value) return 0;
+      return String(value).split(/\r?\n/).length;
+    }
+
+    function setStatus(message, type = '') {
+      status.className = `status ${type}`.trim();
+      status.firstElementChild.textContent = message;
+    }
+
+    function refreshMeta() {
+      inputMeta.textContent = `${input.value.length} 字符 / ${countLines(input.value)} 行`;
+      outputMeta.textContent = `${output.value.length} 字符 / ${countLines(output.value)} 行`;
+      const hasOutput = output.value.length > 0;
+      copyBtn.disabled = !hasOutput;
+      downloadBtn.disabled = !hasOutput;
+    }
+
+    function normalizeText(text) {
+      let value = String(text || '').replace(/^\uFEFF/, '').trim();
+      if (!looseMode.checked) return value;
+      value = value.replace(/^```(?:json|jsonl)?\s*/i, '').replace(/\s*```$/i, '').trim();
+      value = value.replace(/,\s*([}\]])/g, '$1');
+      return value;
+    }
+
+    function splitNonEmptyLines(text) {
+      return normalizeText(text).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    }
+
+    function extractBalancedJsonValues(text) {
+      const source = normalizeText(text);
+      const items = [];
+      let start = -1;
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let rootOpen = '';
+
+      for (let i = 0; i < source.length; i += 1) {
+        const ch = source[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+
+        if (ch === '"') {
+          inString = true;
+          continue;
+        }
+
+        if (ch === '{' || ch === '[') {
+          if (depth === 0) {
+            start = i;
+            rootOpen = ch;
+          }
+          depth += 1;
+          continue;
+        }
+
+        if (ch === '}' || ch === ']') {
+          if (depth > 0) depth -= 1;
+          if (depth === 0 && start !== -1) {
+            const expectedClose = rootOpen === '{' ? '}' : ']';
+            if (ch === expectedClose) {
+              const fragment = source.slice(start, i + 1);
+              try {
+                items.push(JSON.parse(normalizeText(fragment)));
+              } catch (_) {}
+            }
+            start = -1;
+            rootOpen = '';
+          }
+        }
+      }
+      return items;
+    }
+
+    function parseBatch() {
+      const raw = normalizeText(input.value);
+      if (!raw) throw new Error('请先粘贴或上传内容');
+
+      // 如果本身就是完整 JSON，直接解析。
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [parsed];
+      } catch (_) {}
+
+      // 优先按“一行一个 JSON”解析。
+      const lines = splitNonEmptyLines(raw);
+      const items = [];
+      const errors = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        try {
+          items.push(JSON.parse(normalizeText(lines[i])));
+        } catch (error) {
+          errors.push(`第 ${i + 1} 行：${error.message}`);
+        }
+      }
+      if (items.length && errors.length === 0) return items;
+
+      // 兼容多个 {...}{...} 或逗号分隔但没有数组外壳的片段。
+      const fragments = extractBalancedJsonValues(raw);
+      if (fragments.length) return fragments;
+
+      if (errors.length) throw new Error(errors.slice(0, 3).join('；'));
+      throw new Error('没有找到可解析的 JSON');
+    }
+
+    function formatAsArray() {
+      try {
+        const items = parseBatch();
+        output.value = JSON.stringify(items, null, getIndent());
+        setStatus(`合并成功：共 ${items.length} 个 JSON，已输出标准数组`, 'ok');
+      } catch (error) {
+        output.value = '';
+        setStatus(`转换失败：${error.message}`, 'err');
+      }
+      refreshMeta();
+    }
+
+    function formatAsBlocks() {
+      try {
+        const items = parseBatch();
+        output.value = items.map((item) => JSON.stringify(item, null, getIndent())).join('\n\n');
+        setStatus(`格式化成功：共 ${items.length} 个 JSON 段落`, 'ok');
+      } catch (error) {
+        output.value = '';
+        setStatus(`转换失败：${error.message}`, 'err');
+      }
+      refreshMeta();
+    }
+
+    function prettyWholeJson() {
+      const raw = normalizeText(input.value);
+      if (!raw) {
+        output.value = '';
+        setStatus('请先粘贴或上传 JSON 内容', 'err');
+        refreshMeta();
+        return;
+      }
+      try {
+        output.value = JSON.stringify(JSON.parse(raw), null, getIndent());
+        setStatus('完整 JSON 格式化成功', 'ok');
+      } catch (error) {
+        output.value = '';
+        setStatus(`JSON 格式错误：${error.message}`, 'err');
+      }
+      refreshMeta();
+    }
+
+    async function copyResult() {
+      if (!output.value) return;
+      try {
+        await navigator.clipboard.writeText(output.value);
+        setStatus('已复制到剪贴板', 'ok');
+      } catch (_) {
+        output.select();
+        document.execCommand('copy');
+        setStatus('已复制到剪贴板', 'ok');
+      }
+    }
+
+    function downloadResult() {
+      if (!output.value) return;
+      const isArrayOutput = output.value.trim().startsWith('[');
+      const blob = new Blob([output.value], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = isArrayOutput ? 'formatted-array.json' : 'formatted-json-blocks.txt';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setStatus(`已生成下载文件 ${a.download}`, 'ok');
+    }
+
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      input.value = await file.text();
+      output.value = '';
+      setStatus(`已读取文件：${file.name}`);
+      refreshMeta();
+    });
+
+    arrayBtn.addEventListener('click', formatAsArray);
+    blocksBtn.addEventListener('click', formatAsBlocks);
+    prettyBtn.addEventListener('click', prettyWholeJson);
+    copyBtn.addEventListener('click', copyResult);
+    downloadBtn.addEventListener('click', downloadResult);
+    sampleBtn.addEventListener('click', () => {
+      input.value = sampleLines.map((item) => JSON.stringify(item)).join('\n');
+      output.value = '';
+      setStatus('已填入示例：一行一个 JSON');
+      refreshMeta();
+    });
+    clearBtn.addEventListener('click', () => {
+      input.value = '';
+      output.value = '';
+      fileInput.value = '';
+      setStatus('已清空');
+      refreshMeta();
+      input.focus();
+    });
+    input.addEventListener('input', () => {
+      output.value = '';
+      setStatus('内容已修改，点击按钮重新转换');
+      refreshMeta();
+    });
+    indentSelect.addEventListener('change', () => {
+      if (output.value) formatAsArray();
+    });
+    document.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        if (event.shiftKey) formatAsBlocks();
+        else formatAsArray();
+      }
+    });
+
+    refreshMeta();
+  </script>
+</body>
+</html>

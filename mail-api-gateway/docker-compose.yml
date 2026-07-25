@@ -1,0 +1,11 @@
+services:
+  mail-api-gateway:
+    build: .
+    container_name: mail-api-gateway
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./data:/app/data
