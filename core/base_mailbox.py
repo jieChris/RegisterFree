@@ -289,6 +289,11 @@ def create_mailbox(
             email_token_list=extra.get("purchased_email_token_list", ""),
             proxy=proxy,
         )
+    elif provider == "icloud_link":
+        return ICloudLinkMailbox(
+            email_link_list=extra.get("icloud_email_link_list", ""),
+            proxy=proxy,
+        )
     elif provider == "luckmail":
         return LuckMailMailbox(
             base_url=extra.get("luckmail_base_url") or "https://mails.luckyous.com/",
@@ -2081,6 +2086,264 @@ class MoeMailMailbox(BaseMailbox):
         )
 
 
+def _load_registered_emails() -> set[str]:
+    """读取本地账号库中已注册过的邮箱，失败时返回空集合。"""
+    try:
+        from sqlmodel import Session, select
+        from core.db import AccountModel, engine
+
+        with Session(engine) as session:
+            return {
+                str(row.email).strip()
+                for row in session.exec(select(AccountModel)).all()
+                if str(row.email or "").strip()
+            }
+    except Exception:
+        return set()
+
+
+class ICloudLinkMailbox(BaseMailbox):
+    """iCloud 已购邮箱：每行 `email----取码链接`，通过链接轮询并提取验证码。"""
+
+    def __init__(self, email_link_list: str = "", proxy=None):
+        super().__init__()
+        self._proxy = proxy
+        self.proxy = build_requests_proxy_config(proxy)
+        self._entries: list[dict[str, str]] = []
+        self._used = set()
+        self._session = None
+        self._email = ""
+        self._link = ""
+        self._parse_list(email_link_list)
+
+    def _parse_list(self, raw: str):
+        for raw_line in str(raw or "").strip().splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "----" not in line:
+                continue
+            email, link = line.split("----", 1)
+            email = email.strip()
+            link = link.strip()
+            if email and link:
+                self._entries.append({"email": email, "link": link})
+        self._log(f"[iCloudLink] 已加载 {len(self._entries)} 个 iCloud 邮箱")
+
+    def _get_session(self):
+        if self._session is None:
+            import requests
+
+            session = requests.Session()
+            session.headers.update(
+                {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/120.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "text/html,application/json,text/plain,*/*",
+                }
+            )
+            self._session = session
+        return self._session
+
+    def _render_link(self, link: str, email: str) -> str:
+        from urllib.parse import quote
+
+        encoded = quote(str(email or "").strip(), safe="")
+        return (
+            str(link or "")
+            .strip()
+            .replace("{{email}}", encoded)
+            .replace("{email}", encoded)
+        )
+
+    def _fetch_link(self, account: MailboxAccount) -> tuple[Any, str]:
+        link = (
+            account.account_id
+            or (account.extra or {}).get("link", "")
+            or self._link
+        )
+        if not link:
+            raise RuntimeError("iCloud 取码链接为空")
+
+        url = self._render_link(link, account.email)
+        response = self._get_session().get(
+            url,
+            timeout=15,
+            proxies=self.proxy,
+            allow_redirects=True,
+        )
+        response.raise_for_status()
+        text = response.text or ""
+
+        payload: Any = None
+        content_type = str(response.headers.get("content-type") or "").lower()
+        stripped = text.lstrip()
+        if "json" in content_type or stripped.startswith("{") or stripped.startswith("["):
+            try:
+                payload = response.json()
+            except Exception:
+                payload = None
+        return payload, text
+
+    def _payload_to_texts(self, payload: Any) -> list[str]:
+        if payload is None:
+            return []
+        if isinstance(payload, (str, int, float, bool)):
+            return [str(payload)]
+        if isinstance(payload, list):
+            texts: list[str] = []
+            for item in payload:
+                texts.extend(self._payload_to_texts(item))
+            return texts
+        if isinstance(payload, dict):
+            preferred_keys = (
+                "verification_code",
+                "verify_code",
+                "code",
+                "otp",
+                "pin",
+                "subject",
+                "text",
+                "content",
+                "body",
+                "html",
+                "message",
+                "data",
+                "mail",
+                "email",
+                "emails",
+                "mails",
+                "messages",
+                "items",
+                "list",
+            )
+            texts: list[str] = []
+            seen_keys = set()
+            for key in preferred_keys:
+                if key in payload:
+                    seen_keys.add(key)
+                    texts.extend(self._payload_to_texts(payload.get(key)))
+            for key, value in payload.items():
+                if key not in seen_keys:
+                    texts.extend(self._payload_to_texts(value))
+            return texts
+        return [str(payload)]
+
+    def _extract_code_from_response(
+        self,
+        payload: Any,
+        text: str,
+        code_pattern: str = None,
+        exclude_codes: set[str] | None = None,
+        seen_codes: set[str] | None = None,
+    ) -> Optional[str]:
+        exclude_codes = exclude_codes or set()
+        seen_codes = seen_codes or set()
+        candidates = self._payload_to_texts(payload) if payload is not None else []
+        candidates.append(text)
+        for candidate in candidates:
+            decoded = self._decode_raw_content(candidate)
+            code = self._safe_extract(decoded or candidate, code_pattern)
+            if not code:
+                continue
+            code = str(code).strip()
+            if code in exclude_codes or f"code:{code}" in seen_codes:
+                continue
+            return code
+        return None
+
+    def _fingerprints(self, payload: Any, text: str, code_pattern: str = None) -> set[str]:
+        import hashlib
+
+        fingerprints = set()
+        if text:
+            raw = text
+        elif payload is not None:
+            raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        else:
+            raw = ""
+        if raw:
+            fingerprints.add("body:" + hashlib.sha256(str(raw).encode("utf-8", errors="ignore")).hexdigest())
+        code = self._extract_code_from_response(payload, text, code_pattern)
+        if code:
+            fingerprints.add(f"code:{code}")
+        return fingerprints
+
+    def get_email(self) -> MailboxAccount:
+        registered_emails = _load_registered_emails()
+        registered_lower = {email.lower() for email in registered_emails}
+
+        for entry in self._entries:
+            key = entry["email"].strip()
+            if key and key.lower() not in self._used and key.lower() not in registered_lower:
+                self._used.add(key.lower())
+                self._email = entry["email"]
+                self._link = entry["link"]
+                self._log(f"[iCloudLink] 使用邮箱: {self._email}")
+                return MailboxAccount(
+                    email=self._email,
+                    account_id=self._link,
+                    extra={"provider": "icloud_link", "link": self._link},
+                )
+        raise RuntimeError(f"iCloud 邮箱已用完（共 {len(self._entries)} 个）")
+
+    def get_current_ids(self, account: MailboxAccount) -> set:
+        try:
+            payload, text = self._fetch_link(account)
+            return self._fingerprints(payload, text)
+        except Exception as e:
+            self._log(f"[iCloudLink] 初始化取码链接快照失败: {e}")
+            return set()
+
+    def wait_for_code(
+        self,
+        account: MailboxAccount,
+        keyword: str = "",
+        timeout: int = 120,
+        before_ids: set = None,
+        code_pattern: str = None,
+        **kwargs,
+    ) -> str:
+        seen = {str(item) for item in (before_ids or set()) if item}
+        exclude_codes = {str(c) for c in (kwargs.get("exclude_codes") or set()) if c}
+        self._log(f"[iCloudLink] 等验证码: {account.email}")
+
+        def poll_once() -> Optional[str]:
+            try:
+                payload, text = self._fetch_link(account)
+                fingerprints = self._fingerprints(payload, text, code_pattern)
+
+                body_fingerprints = {item for item in fingerprints if item.startswith("body:")}
+                code_fingerprints = {item for item in fingerprints if item.startswith("code:")}
+
+                # 页面内容未变化时跳过，避免把注册前页面里的旧验证码当作新验证码。
+                if body_fingerprints and body_fingerprints.issubset(seen):
+                    return None
+
+                code = self._extract_code_from_response(
+                    payload,
+                    text,
+                    code_pattern=code_pattern,
+                    exclude_codes=exclude_codes,
+                    seen_codes=seen,
+                )
+                seen.update(fingerprints)
+                if code:
+                    self._log(f"[iCloudLink] 收到验证码: {code}")
+                    return code
+                seen.update(code_fingerprints)
+            except Exception as e:
+                self._log(f"[iCloudLink] 轮询异常: {e}")
+            return None
+
+        return self._run_polling_wait(
+            timeout=timeout,
+            poll_interval=3,
+            poll_once=poll_once,
+            timeout_message=f"iCloudLink 等待验证码超时 ({timeout}s)",
+        )
+
 
 class PurchasedMailbox(BaseMailbox):
     """使用已购邮箱列表（邮箱+token），按顺序取用"""
@@ -2098,34 +2361,24 @@ class PurchasedMailbox(BaseMailbox):
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-            # Support formats: email----token or email----token
-            parts = line.split('----')
-            if len(parts) >= 2:
-                email = parts[0].strip()
-                token = parts[1].strip()
+            # Support format: email----token
+            if "----" in line:
+                email, token = line.split("----", 1)
+                email = email.strip()
+                token = token.strip()
                 if email and token:
                     self._entries.append({"email": email, "token": token})
         self._log(f"[Purchased] 已加载 {len(self._entries)} 个已购邮箱")
 
     def get_email(self) -> MailboxAccount:
         # 获取数据库中已注册的邮箱
-        try:
-            import sqlite3
-            from pathlib import Path
-            db_path = Path(r"C:\Users\58499\auto_reg\account_manager.db")
-            conn = sqlite3.connect(db_path)
-            cursor = conn.cursor()
-            cursor.execute("SELECT email FROM accounts")
-            registered_emails = {row[0] for row in cursor.fetchall()}
-            conn.close()
-        except Exception:
-            registered_emails = set()
+        registered_emails = {email.lower() for email in _load_registered_emails()}
         
         for entry in self._entries:
             key = entry['email']
             # 跳过已注册的邮箱和已使用的邮箱
-            if key not in self._used and key not in registered_emails:
-                self._used.add(key)
+            if key.lower() not in self._used and key.lower() not in registered_emails:
+                self._used.add(key.lower())
                 self._email = entry['email']
                 self._token = entry['token']
                 self._log(f"[Purchased] 使用邮箱: {self._email}")

@@ -18,19 +18,22 @@ logger = logging.getLogger(__name__)
 
 class EmailServiceAdapter:
     """\u5c06 V1 \u7684 email_service \u9002\u914d\u6210 V2 \u6240\u9700\u7684\u63a5\u7801\u63a5\u53e3\u3002"""
-    def __init__(self, email_service, email, log_fn):
+    def __init__(self, email_service, email, log_fn, used_codes=None):
         self.es = email_service
         self.email = email
         self.log_fn = log_fn
-        self._used_codes = set()
+        self._used_codes = used_codes if used_codes is not None else set()
 
     def wait_for_verification_code(self, email, timeout=60, otp_sent_at=None, exclude_codes=None):
         msg = f"\u6b63\u5728\u7b49\u5f85\u90ae\u7bb1 {email} \u7684\u9a8c\u8bc1\u7801 ({timeout}s)..."
         self.log_fn(msg)
+        merged_exclude_codes = set()
+        merged_exclude_codes.update(str(code) for code in self._used_codes if code)
+        merged_exclude_codes.update(str(code) for code in (exclude_codes or set()) if code)
         code = self.es.get_verification_code(
             timeout=timeout,
             otp_sent_at=otp_sent_at,
-            exclude_codes=exclude_codes or self._used_codes,
+            exclude_codes=merged_exclude_codes,
         )
         if code:
             self._used_codes.add(code)
@@ -59,6 +62,7 @@ class AccessTokenOnlyRegistrationEngine:
         self.email = None
         self.password = None
         self.logs = []
+        self._used_codes = set()
         
     def _log(self, message: str, level: str = "info"):
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -131,7 +135,12 @@ class AccessTokenOnlyRegistrationEngine:
                     self._log(f"注册信息: {first_name} {last_name}, 生日: {birthdate}")
 
                     # 使用包装器为底层客户端提供接码服务
-                    skymail_adapter = EmailServiceAdapter(self.email_service, email_addr, self._log)
+                    skymail_adapter = EmailServiceAdapter(
+                        self.email_service,
+                        email_addr,
+                        self._log,
+                        used_codes=self._used_codes,
+                    )
 
                     # 2. 初始化 V2 客户端
                     chatgpt_client = ChatGPTClient(

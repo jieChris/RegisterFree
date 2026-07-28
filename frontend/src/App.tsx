@@ -20,6 +20,8 @@ import ScheduledTasks from '@/pages/ScheduledTasks'
 import Proxies from '@/pages/Proxies'
 import Settings from '@/pages/Settings'
 import TaskHistory from '@/pages/TaskHistory'
+import Login from '@/pages/Login'
+import { apiFetch, getToken } from '@/lib/utils'
 import { darkTheme, lightTheme } from './theme'
 
 const { Sider, Content } = Layout
@@ -43,15 +45,34 @@ function AppContent() {
   }, [themeMode])
 
   useEffect(() => {
-    fetch('/api/platforms')
+    if (location.pathname === '/login') return
+    fetch('/api/auth/status')
       .then(r => r.json())
-      .then(d => setPlatforms((d || [])
+      .then(s => {
+        if (s?.has_password && !getToken()) {
+          navigate('/login')
+        }
+      })
+      .catch(() => {})
+  }, [location.pathname, navigate])
+
+  useEffect(() => {
+    if (location.pathname === '/login') return
+    const token = getToken()
+    if (!token) return
+    apiFetch('/platforms')
+      .then(d => setPlatforms((Array.isArray(d) ? d : [])
         .filter((p: any) => p.name !== 'tavily')
         .map((p: any) => ({ key: p.name, label: p.display_name }))))
-  }, [])
+      .catch(() => {})
+  }, [location.pathname, navigate])
 
   const isLight = themeMode === 'light'
   const currentTheme = isLight ? lightTheme : darkTheme
+
+  if (location.pathname === '/login') {
+    return <Login />
+  }
 
   const getSelectedKey = () => {
     const path = location.pathname

@@ -338,6 +338,8 @@ export default function ScheduledTasks() {
                 { value: 'moemail', label: 'MoeMail (sall.cc)' },
                 { value: 'freemail', label: 'Freemail (自建)' },
                 { value: 'luckmail', label: 'LuckMail' },
+                { value: 'purchased', label: '已购邮箱导入（LuckMail）' },
+                { value: 'icloud_link', label: 'iCloud 邮箱导入（链接取码）' },
                 { value: 'skymail', label: 'SkyMail (CloudMail)' },
                 { value: 'duckmail', label: 'DuckMail' },
                 { value: 'laoudo', label: 'Laoudo' },

@@ -161,3 +161,80 @@ class ConfigStore:
 
 
 config_store = ConfigStore()
+
+
+IMPORT_EMAIL_LIST_KEYS = {
+    "purchased_email_token_list",
+    "icloud_email_link_list",
+}
+
+
+def parse_import_email_lines(raw: str) -> list[tuple[str, str, str]]:
+    """解析 `email----secret` 形式的导入邮箱列表。
+
+    返回三元组: (email, secret, original_line)。
+    """
+    items: list[tuple[str, str, str]] = []
+    for raw_line in str(raw or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "----" not in line:
+            continue
+        email, secret = line.split("----", 1)
+        email = email.strip()
+        secret = secret.strip()
+        if email and secret:
+            items.append((email, secret, line))
+    return items
+
+
+def merge_import_email_list(existing: str, incoming: str) -> str:
+    """合并导入邮箱列表；同邮箱后导入的行覆盖旧行。"""
+    merged: dict[str, str] = {}
+    for email, _secret, line in parse_import_email_lines(existing):
+        merged[email.lower()] = line
+    for email, _secret, line in parse_import_email_lines(incoming):
+        merged[email.lower()] = line
+    return "\n".join(merged.values())
+
+
+def remove_email_from_config_list(email: str, config_key: str | None = None) -> dict:
+    """按邮箱地址从一个或多个导入邮箱列表中删除记录。"""
+    target_email = str(email or "").strip().lower()
+    if not target_email:
+        return {"success": False, "removed": 0, "keys": [], "message": "邮箱为空"}
+
+    keys = [config_key] if config_key else sorted(IMPORT_EMAIL_LIST_KEYS)
+    removed_total = 0
+    touched_keys: list[str] = []
+
+    for key in keys:
+        if key not in IMPORT_EMAIL_LIST_KEYS:
+            continue
+        raw = config_store.get(key, "")
+        if not raw:
+            continue
+
+        kept_lines: list[str] = []
+        removed = 0
+        for raw_line in str(raw or "").splitlines():
+            line = raw_line.strip()
+            if "----" in line:
+                item_email = line.split("----", 1)[0].strip().lower()
+                if item_email == target_email:
+                    removed += 1
+                    continue
+            kept_lines.append(raw_line)
+
+        if removed:
+            config_store.set(key, "\n".join(kept_lines).strip())
+            removed_total += removed
+            touched_keys.append(key)
+
+    return {
+        "success": removed_total > 0,
+        "removed": removed_total,
+        "keys": touched_keys,
+        "message": (
+            f"已删除邮箱: {email}" if removed_total > 0 else f"未找到邮箱: {email}"
+        ),
+    }

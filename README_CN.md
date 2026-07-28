@@ -243,6 +243,7 @@ PROXY_URL=http://username:password@ip:port
 MOEMAIL_API_KEY=your_api_key
 SKYMAIL_API_KEY=your_api_key
 SKYMAIL_DOMAIN=your_domain
+ICLOUD_EMAIL_LINK_LIST=user@icloud.com----https://your-code-link.example/path?email={email}
 ```
 
 ### 邮箱服务
@@ -250,6 +251,8 @@ SKYMAIL_DOMAIN=your_domain
 | 服务 | 标识 | 说明 | 需要配置 |
 |------|------|------|---------|
 | **LuckMail** | `luckmail` | 基于 API 的临时邮箱服务 | 是 |
+| **已购邮箱导入** | `purchased` | 导入 LuckMail 已购邮箱，格式 `邮箱----token` | 是 |
+| **iCloud 邮箱导入** | `icloud_link` | 导入 iCloud 邮箱，格式 `邮箱----取码链接`，通过链接轮询验证码 | 是 |
 | **MoeMail** | `moemail` | 默认选项，自动注册临时邮箱 | 是 |
 | **TempMail.lol** | `tempmail_lol` | 临时邮箱，部分地区可能需要代理 | 否 |
 | **SkyMail (CloudMail)** | `skymail` | 通过 API/Token/域名使用 | 是 |

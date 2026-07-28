@@ -77,6 +77,25 @@ app = FastAPI(title="Account Manager", version="1.0.0", lifespan=lifespan)
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
+    try:
+        from api.auth import get_client_ip, is_ip_banned
+
+        client_ip = get_client_ip(request)
+        banned, ban_item = is_ip_banned(client_ip)
+        if banned:
+            import time
+
+            until_text = time.strftime(
+                "%Y-%m-%d %H:%M:%S UTC",
+                time.gmtime(float(ban_item.get("until") or 0)),
+            )
+            return JSONResponse(
+                {"detail": f"IP 已封禁至 {until_text}"},
+                status_code=403,
+            )
+    except Exception:
+        pass
+
     if path.startswith("/api/auth/") or not path.startswith("/api/"):
         return await call_next(request)
     from core.config_store import config_store as _cs
@@ -130,7 +149,20 @@ if os.path.isdir(_static_dir):
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def spa_fallback(full_path: str):
-        return FileResponse(os.path.join(_static_dir, "index.html"))
+        target = os.path.abspath(os.path.join(_static_dir, full_path))
+        static_root = os.path.abspath(_static_dir)
+        if target.startswith(static_root + os.sep) and os.path.isfile(target):
+            return FileResponse(target)
+        return FileResponse(
+            os.path.join(_static_dir, "index.html"),
+            headers={
+                # SPA 入口文件必须每次重新校验，否则启用登录/鉴权后，
+                # 浏览器可能继续执行旧版 index-*.js，表现为页面空白或一直加载。
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
 
 
 if __name__ == "__main__":

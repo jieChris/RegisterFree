@@ -1,26 +1,22 @@
 from fastapi import APIRouter
 from pydantic import BaseModel
-from core.config_store import config_store
+from core.config_store import (
+    IMPORT_EMAIL_LIST_KEYS,
+    config_store,
+    merge_import_email_list,
+    remove_email_from_config_list,
+)
 
 router = APIRouter(prefix="/config", tags=["config"])
 class EmailDeleteRequest(BaseModel):
     email: str
+    config_key: str = "purchased_email_token_list"
 
 @router.post("/delete-email")
 def delete_email(req: EmailDeleteRequest):
-    """从已购邮箱列表中删除指定邮箱"""
-    from core.config_store import config_store
-    
-    email_list = config_store.get("purchased_email_token_list", "")
-    if not email_list:
-        return {"success": False, "message": "邮箱列表为空"}
-    
-    lines = email_list.split("\n")
-    new_lines = [line for line in lines if not line.startswith(req.email + "----")]
-    new_email_list = "\n".join(new_lines)
-    
-    config_store.set("purchased_email_token_list", new_email_list)
-    return {"success": True, "message": f"已删除邮箱: {req.email}"}
+    """从导入邮箱列表中删除指定邮箱"""
+    result = remove_email_from_config_list(req.email, req.config_key)
+    return result
 
 
 CONFIG_KEYS = [
@@ -75,6 +71,7 @@ CONFIG_KEYS = [
     "luckmail_api_key",
     "luckmail_email_type",
     "luckmail_domain",
+    "icloud_email_link_list",
     "cpa_api_url",
     "cpa_api_key",
     "cpa_cleanup_enabled",
@@ -123,5 +120,13 @@ def get_config():
 def update_config(body: ConfigUpdate):
     # 只允许更新已知 key
     safe = {k: v for k, v in body.data.items() if k in CONFIG_KEYS}
+    for key in IMPORT_EMAIL_LIST_KEYS:
+        if key in safe:
+            incoming = str(safe.get(key) or "").strip()
+            if incoming:
+                safe[key] = merge_import_email_list(config_store.get(key, ""), incoming)
+            else:
+                # 导入框为空时保留已导入列表，避免单纯保存其他配置导致列表被清空。
+                safe.pop(key, None)
     config_store.set_many(safe)
     return {"ok": True, "updated": list(safe.keys())}

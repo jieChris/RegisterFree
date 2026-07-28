@@ -29,7 +29,7 @@ const EmailList: React.FC<EmailListProps> = ({ configKey }) => {
     try {
       await apiFetch('/config/delete-email', {
         method: 'POST',
-        body: JSON.stringify({ email }),
+        body: JSON.stringify({ email, config_key: configKey }),
       });
       
       message.success('已删除邮箱: ' + email);

@@ -85,6 +85,8 @@ export default function RegisterTaskPage() {
         luckmail_api_key: cfg.luckmail_api_key || '',
         luckmail_email_type: cfg.luckmail_email_type || '',
         luckmail_domain: cfg.luckmail_domain || '',
+        purchased_email_token_list: cfg.purchased_email_token_list || '',
+        icloud_email_link_list: cfg.icloud_email_link_list || '',
         // 自动上传配置
         cpa_api_url: cfg.cpa_api_url || '',
         cpa_api_key: cfg.cpa_api_key || '',
@@ -146,6 +148,8 @@ export default function RegisterTaskPage() {
       luckmail_api_key: values.luckmail_api_key,
       luckmail_email_type: values.luckmail_email_type,
       luckmail_domain: values.luckmail_domain,
+      purchased_email_token_list: values.purchased_email_token_list,
+      icloud_email_link_list: values.icloud_email_link_list,
       yescaptcha_key: values.yescaptcha_key,
       solver_url: values.solver_url,
       // 自动上传配置
@@ -293,6 +297,8 @@ export default function RegisterTaskPage() {
             <Select
               options={[
                 { value: 'luckmail', label: 'LuckMail' },
+                { value: 'purchased', label: '已购邮箱导入（LuckMail）' },
+                { value: 'icloud_link', label: 'iCloud 邮箱导入（链接取码）' },
                 { value: 'moemail', label: 'MoeMail (sall.cc)' },
                 { value: 'tempmail_lol', label: 'TempMail.lol' },
                 { value: 'skymail', label: 'SkyMail (CloudMail)' },
@@ -440,6 +446,24 @@ export default function RegisterTaskPage() {
                 <Input placeholder="outlook.com" />
               </Form.Item>
             </>
+          )}
+          {mailProvider === 'purchased' && (
+            <Form.Item
+              name="purchased_email_token_list"
+              label="LuckMail 已购邮箱列表"
+              extra="每行一个：邮箱----token。留空时使用全局配置里的已导入列表。"
+            >
+              <Input.TextArea rows={4} placeholder="example@outlook.com----token" />
+            </Form.Item>
+          )}
+          {mailProvider === 'icloud_link' && (
+            <Form.Item
+              name="icloud_email_link_list"
+              label="iCloud 邮箱链接列表"
+              extra="每行一个：邮箱----取码链接。链接可包含 {email} 占位符，系统会自动替换并轮询取码。"
+            >
+              <Input.TextArea rows={4} placeholder="example@icloud.com----https://your-code-link.example/path?email={email}" />
+            </Form.Item>
           )}
         </Card>
 

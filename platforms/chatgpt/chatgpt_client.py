@@ -807,7 +807,20 @@ class ChatGPTClient:
             else:
                 error_msg = r.text[:200]
                 self._log(f"创建失败: {r.status_code} - {error_msg}")
-                return False, f"HTTP {r.status_code}"
+                error_detail = error_msg
+                try:
+                    error_payload = r.json()
+                    error_obj = error_payload.get("error") if isinstance(error_payload, dict) else None
+                    if isinstance(error_obj, dict):
+                        error_code = str(error_obj.get("code") or "").strip()
+                        error_message = str(error_obj.get("message") or "").strip()
+                        if error_code and error_message:
+                            error_detail = f"{error_code}: {error_message}"
+                        elif error_code or error_message:
+                            error_detail = error_code or error_message
+                except Exception:
+                    pass
+                return False, f"HTTP {r.status_code}: {error_detail}"
 
         except Exception as e:
             self._log(f"创建异常: {e}")

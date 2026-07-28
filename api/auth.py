@@ -11,7 +11,7 @@ import struct
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
@@ -129,6 +129,153 @@ def verify_totp(secret: str, code: str) -> bool:
 _pending_2fa: dict[str, float] = {}  # temp_token -> expires_at
 
 
+# ── IP ban / login throttling ─────────────────────────────────────────────────
+
+def _json_cfg_get(key: str, default):
+    raw = _cfg().get(key, "")
+    if not raw:
+        return default
+    try:
+        value = _json.loads(raw)
+        return value if isinstance(value, type(default)) else default
+    except Exception:
+        return default
+
+
+def _json_cfg_set(key: str, value) -> None:
+    _cfg().set(key, _json.dumps(value, ensure_ascii=False))
+
+
+def _int_cfg(key: str, default: int) -> int:
+    try:
+        value = int(_cfg().get(key, str(default)) or default)
+        return value if value > 0 else default
+    except Exception:
+        return default
+
+
+def get_client_ip(request: Request) -> str:
+    """Resolve client IP. Proxy headers are honored only when explicitly enabled."""
+    if os.getenv("APP_TRUST_PROXY_HEADERS", "").lower() in {"1", "true", "yes"}:
+        forwarded = str(request.headers.get("x-forwarded-for") or "").split(",", 1)[0].strip()
+        if forwarded:
+            return forwarded
+        real_ip = str(request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip
+    return request.client.host if request.client else ""
+
+
+def _ban_settings() -> dict:
+    return {
+        "max_failures": _int_cfg("auth_ban_max_failures", int(os.getenv("AUTH_BAN_MAX_FAILURES", "5"))),
+        "ban_minutes": _int_cfg("auth_ban_minutes", int(os.getenv("AUTH_BAN_MINUTES", "60"))),
+    }
+
+
+def _load_bans() -> dict:
+    bans = _json_cfg_get("auth_banned_ips_json", {})
+    now = time.time()
+    changed = False
+    for ip in list(bans.keys()):
+        try:
+            until = float((bans.get(ip) or {}).get("until") or 0)
+        except Exception:
+            until = 0
+        if until <= now:
+            bans.pop(ip, None)
+            changed = True
+    if changed:
+        _json_cfg_set("auth_banned_ips_json", bans)
+    return bans
+
+
+def _save_bans(bans: dict) -> None:
+    _json_cfg_set("auth_banned_ips_json", bans)
+
+
+def _load_failures() -> dict:
+    return _json_cfg_get("auth_failed_logins_json", {})
+
+
+def _save_failures(failures: dict) -> None:
+    _json_cfg_set("auth_failed_logins_json", failures)
+
+
+def is_ip_banned(ip: str) -> tuple[bool, dict]:
+    ip = str(ip or "").strip()
+    if not ip:
+        return False, {}
+    bans = _load_bans()
+    item = bans.get(ip) or {}
+    try:
+        until = float(item.get("until") or 0)
+    except Exception:
+        until = 0
+    if until > time.time():
+        return True, item
+    return False, {}
+
+
+def assert_not_banned(request: Request) -> str:
+    ip = get_client_ip(request)
+    banned, item = is_ip_banned(ip)
+    if banned:
+        until_text = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(item.get("until") or 0)))
+        raise HTTPException(status_code=403, detail=f"IP 已封禁至 {until_text}")
+    return ip
+
+
+def _record_login_failure(ip: str, reason: str) -> None:
+    ip = str(ip or "").strip()
+    if not ip:
+        return
+    settings = _ban_settings()
+    now = time.time()
+    failures = _load_failures()
+    item = failures.get(ip) or {"count": 0, "first_at": now}
+    item["count"] = int(item.get("count") or 0) + 1
+    item["last_at"] = now
+    item["reason"] = reason
+    failures[ip] = item
+
+    if item["count"] >= settings["max_failures"]:
+        bans = _load_bans()
+        bans[ip] = {
+            "until": now + settings["ban_minutes"] * 60,
+            "created_at": now,
+            "reason": reason,
+            "failures": item["count"],
+        }
+        _save_bans(bans)
+        failures.pop(ip, None)
+    _save_failures(failures)
+
+
+def _clear_login_failures(ip: str) -> None:
+    ip = str(ip or "").strip()
+    if not ip:
+        return
+    failures = _load_failures()
+    if ip in failures:
+        failures.pop(ip, None)
+        _save_failures(failures)
+
+
+def _format_ban_item(ip: str, item: dict) -> dict:
+    until = float(item.get("until") or 0)
+    created_at = float(item.get("created_at") or 0)
+    return {
+        "ip": ip,
+        "until": until,
+        "until_text": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(until)) if until else "",
+        "created_at": created_at,
+        "created_at_text": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(created_at)) if created_at else "",
+        "reason": item.get("reason", ""),
+        "failures": item.get("failures", 0),
+    }
+
+
 # ── Schemas ────────────────────────────────────────────────────────────────────
 
 class LoginRequest(BaseModel):
@@ -154,23 +301,41 @@ class EnableTotpRequest(BaseModel):
     code: str
 
 
+class BanIpRequest(BaseModel):
+    ip: str
+    minutes: int = 60
+    reason: str = "manual"
+
+
+class UnbanIpRequest(BaseModel):
+    ip: str
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @router.get("/status")
-def auth_status():
+def auth_status(request: Request):
     cfg = _cfg()
+    ip = get_client_ip(request)
+    banned, ban_item = is_ip_banned(ip)
     return {
         "has_password": bool(cfg.get("auth_password_hash", "")),
         "has_totp": bool(cfg.get("auth_totp_secret", "")),
+        "client_ip": ip,
+        "client_banned": banned,
+        "client_ban": _format_ban_item(ip, ban_item) if banned else None,
+        "ban_settings": _ban_settings(),
     }
 
 
 @router.post("/setup")
 def setup_password(
+    request: Request,
     body: SetupPasswordRequest,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
 ):
     """Set initial password, or update it only when the caller is already authenticated."""
+    ip = assert_not_banned(request)
     if not body.password or len(body.password) < 6:
         raise HTTPException(status_code=400, detail="密码至少需要 6 位")
     cfg = _cfg()
@@ -179,6 +344,7 @@ def setup_password(
             raise HTTPException(status_code=401, detail="未认证")
         verify_token(credentials.credentials)
     cfg.set("auth_password_hash", _hash_pw(body.password))
+    _clear_login_failures(ip)
     token = create_token()
     return {"ok": True, "access_token": token, "token_type": "bearer"}
 
@@ -197,36 +363,102 @@ def disable_auth(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_
 
 
 @router.post("/login")
-def login(body: LoginRequest):
+def login(request: Request, body: LoginRequest):
+    ip = assert_not_banned(request)
     cfg = _cfg()
     stored = cfg.get("auth_password_hash", "")
     if not stored:
         raise HTTPException(status_code=403, detail="no_password_set")
     if not hmac.compare_digest(_hash_pw(body.password), stored):
+        _record_login_failure(ip, "password")
+        banned, item = is_ip_banned(ip)
+        if banned:
+            until_text = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(item.get("until") or 0)))
+            raise HTTPException(status_code=403, detail=f"密码错误次数过多，IP 已封禁至 {until_text}")
         raise HTTPException(status_code=401, detail="密码错误")
     totp_secret = cfg.get("auth_totp_secret", "")
     if totp_secret:
         temp = secrets.token_hex(24)
         _pending_2fa[temp] = time.time() + 300  # 5 min expiry
         return {"requires_2fa": True, "temp_token": temp}
+    _clear_login_failures(ip)
     token = create_token()
     return {"requires_2fa": False, "access_token": token, "token_type": "bearer"}
 
 
 @router.post("/verify-totp")
-def verify_totp_route(body: TotpVerifyRequest):
+def verify_totp_route(request: Request, body: TotpVerifyRequest):
+    ip = assert_not_banned(request)
     expiry = _pending_2fa.get(body.temp_token)
     if not expiry or time.time() > expiry:
+        _record_login_failure(ip, "2fa_temp_token")
         raise HTTPException(status_code=401, detail="临时令牌无效或已过期，请重新登录")
     cfg = _cfg()
     secret = cfg.get("auth_totp_secret", "")
     if not secret:
         raise HTTPException(status_code=400, detail="2FA 未启用")
     if not verify_totp(secret, body.code):
+        _record_login_failure(ip, "2fa")
+        banned, item = is_ip_banned(ip)
+        if banned:
+            until_text = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(item.get("until") or 0)))
+            raise HTTPException(status_code=403, detail=f"验证码错误次数过多，IP 已封禁至 {until_text}")
         raise HTTPException(status_code=400, detail="验证码错误")
     _pending_2fa.pop(body.temp_token, None)
+    _clear_login_failures(ip)
     token = create_token()
     return {"access_token": token, "token_type": "bearer"}
+
+
+@router.get("/bans", dependencies=[Depends(require_auth)])
+def list_bans():
+    bans = _load_bans()
+    failures = _load_failures()
+    return {
+        "now": time.time(),
+        "settings": _ban_settings(),
+        "items": [_format_ban_item(ip, item) for ip, item in sorted(bans.items())],
+        "failures": [
+            {
+                "ip": ip,
+                "count": int((item or {}).get("count") or 0),
+                "first_at": (item or {}).get("first_at", 0),
+                "last_at": (item or {}).get("last_at", 0),
+                "reason": (item or {}).get("reason", ""),
+            }
+            for ip, item in sorted(failures.items())
+        ],
+    }
+
+
+@router.post("/ban", dependencies=[Depends(require_auth)])
+def ban_ip(body: BanIpRequest):
+    ip = str(body.ip or "").strip()
+    if not ip:
+        raise HTTPException(status_code=400, detail="IP 不能为空")
+    minutes = max(int(body.minutes or 60), 1)
+    now = time.time()
+    bans = _load_bans()
+    bans[ip] = {
+        "until": now + minutes * 60,
+        "created_at": now,
+        "reason": body.reason or "manual",
+        "failures": 0,
+    }
+    _save_bans(bans)
+    _clear_login_failures(ip)
+    return {"ok": True, "item": _format_ban_item(ip, bans[ip])}
+
+
+@router.post("/unban", dependencies=[Depends(require_auth)])
+def unban_ip(body: UnbanIpRequest):
+    ip = str(body.ip or "").strip()
+    bans = _load_bans()
+    existed = ip in bans
+    bans.pop(ip, None)
+    _save_bans(bans)
+    _clear_login_failures(ip)
+    return {"ok": True, "removed": existed}
 
 
 @router.post("/logout")

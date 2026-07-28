@@ -20,6 +20,7 @@ import EmailList from '@/components/EmailList'
 const SELECT_FIELDS: Record<string, { label: string; value: string }[]> = {
   mail_provider: [
     { label: '已购邮箱导入（LuckMail 已购）', value: 'purchased' },
+    { label: 'iCloud 邮箱导入（链接取码）', value: 'icloud_link' },
     { label: 'LuckMail（订单接码 / 已购邮箱）', value: 'luckmail' },
     { label: 'Laoudo（固定邮箱）', value: 'laoudo' },
     { label: 'TempMail.lol（自动生成）', value: 'tempmail_lol' },
@@ -196,6 +197,27 @@ const TAB_ITEMS = [
         desc: '当前已导入的邮箱，注册成功后会自动删除',
         type: 'custom',
         component: <EmailList configKey="purchased_email_token_list" />,
+      },
+      {
+        title: 'iCloud 邮箱导入',
+        provider: 'icloud_link',
+        desc: '导入 iCloud 邮箱+取码链接，注册时按顺序取用；链接返回 HTML / JSON / 纯文本均可自动提取验证码',
+        fields: [
+          {
+            key: 'icloud_email_link_list',
+            label: '邮箱列表（每行一个：邮箱----取码链接）',
+            type: 'textarea',
+            rows: 4,
+            placeholder: 'example@icloud.com----https://your-code-link.example/path?email={email}',
+          },
+        ],
+      },
+      {
+        title: 'iCloud 邮箱列表',
+        provider: 'icloud_link',
+        desc: '当前已导入的 iCloud 邮箱，注册成功后会自动删除',
+        type: 'custom',
+        component: <EmailList configKey="icloud_email_link_list" />,
       },
       {
         title: 'LuckMail',
@@ -883,12 +905,19 @@ type TotpSetupState = 'idle' | 'setup'
 
 function SecurityPanel() {
   const { message: msg } = App.useApp()
-  const [status, setStatus] = useState<{ has_password: boolean; has_totp: boolean } | null>(null)
+  const [status, setStatus] = useState<{
+    has_password: boolean
+    has_totp: boolean
+    client_ip?: string
+    ban_settings?: { max_failures: number; ban_minutes: number }
+  } | null>(null)
+  const [banData, setBanData] = useState<any>(null)
   const [loading, setLoading] = useState(false)
 
   const [enableForm] = Form.useForm()
   const [pwForm] = Form.useForm()
   const [codeForm] = Form.useForm()
+  const [banForm] = Form.useForm()
 
   const [totpSetupState, setTotpSetupState] = useState<TotpSetupState>('idle')
   const [totpSecret, setTotpSecret] = useState('')
@@ -898,7 +927,20 @@ function SecurityPanel() {
     try {
       const s = await apiFetch('/auth/status')
       setStatus(s)
+      if (s?.has_password) {
+        try {
+          setBanData(await apiFetch('/auth/bans'))
+        } catch {}
+      }
     } catch {}
+  }
+
+  const loadBans = async () => {
+    try {
+      setBanData(await apiFetch('/auth/bans'))
+    } catch (e: any) {
+      msg.error(e.message)
+    }
   }
 
   useEffect(() => { loadStatus() }, [])
@@ -997,6 +1039,43 @@ function SecurityPanel() {
       await apiFetch('/auth/2fa/disable', { method: 'POST' })
       msg.success('双因素认证已关闭')
       await loadStatus()
+    } catch (e: any) {
+      msg.error(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleManualBan = async (values: { ip: string; minutes?: string; reason?: string }) => {
+    setLoading(true)
+    try {
+      await apiFetch('/auth/ban', {
+        method: 'POST',
+        body: JSON.stringify({
+          ip: values.ip,
+          minutes: Number(values.minutes || 60),
+          reason: values.reason || 'manual',
+        }),
+      })
+      msg.success('IP 已封禁')
+      banForm.resetFields()
+      await loadBans()
+    } catch (e: any) {
+      msg.error(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleUnban = async (ip: string) => {
+    setLoading(true)
+    try {
+      await apiFetch('/auth/unban', {
+        method: 'POST',
+        body: JSON.stringify({ ip }),
+      })
+      msg.success('已解封')
+      await loadBans()
     } catch (e: any) {
       msg.error(e.message)
     } finally {
@@ -1117,6 +1196,79 @@ function SecurityPanel() {
               </Space>
             )}
           </Card>
+
+          <Card
+            title="IP 封禁"
+            extra={<Button size="small" loading={loading} onClick={loadBans}>刷新</Button>}
+          >
+            <Space direction="vertical" style={{ width: '100%' }} size={12}>
+              <Typography.Text type="secondary">
+                当前 IP：{status?.client_ip || '-'}；登录失败 {status?.ban_settings?.max_failures || 5} 次后自动封禁 {status?.ban_settings?.ban_minutes || 60} 分钟。
+              </Typography.Text>
+
+              <Form form={banForm} layout="inline" onFinish={handleManualBan} initialValues={{ minutes: '60', reason: 'manual' }}>
+                <Form.Item name="ip" rules={[{ required: true, message: '请输入 IP' }]}>
+                  <Input placeholder="手动封禁 IP" style={{ width: 180 }} />
+                </Form.Item>
+                <Form.Item name="minutes">
+                  <Input type="number" min={1} placeholder="分钟" style={{ width: 90 }} />
+                </Form.Item>
+                <Form.Item name="reason">
+                  <Input placeholder="原因" style={{ width: 140 }} />
+                </Form.Item>
+                <Form.Item>
+                  <Button type="primary" htmlType="submit" loading={loading}>封禁</Button>
+                </Form.Item>
+              </Form>
+
+              <div>
+                <Typography.Text strong>当前封禁列表</Typography.Text>
+                {(banData?.items || []).length === 0 ? (
+                  <div style={{ marginTop: 8 }}>
+                    <Typography.Text type="secondary">暂无封禁 IP</Typography.Text>
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                    {banData.items.map((item: any) => (
+                      <div
+                        key={item.ip}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 12,
+                          padding: 10,
+                          border: '1px solid rgba(127,127,127,0.2)',
+                          borderRadius: 8,
+                        }}
+                      >
+                        <div>
+                          <Typography.Text copyable style={{ fontFamily: 'monospace' }}>{item.ip}</Typography.Text>
+                          <div style={{ fontSize: 12, color: '#7a8ba3' }}>
+                            至 {item.until_text}；原因：{item.reason || '-'}；失败次数：{item.failures || 0}
+                          </div>
+                        </div>
+                        <Button danger size="small" onClick={() => handleUnban(item.ip)} loading={loading}>解封</Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {(banData?.failures || []).length > 0 ? (
+                <div>
+                  <Typography.Text strong>失败计数</Typography.Text>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+                    {banData.failures.map((item: any) => (
+                      <Typography.Text key={item.ip} type="secondary" style={{ fontSize: 12 }}>
+                        {item.ip}: {item.count} 次（{item.reason || '-'}）
+                      </Typography.Text>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </Space>
+          </Card>
         </>
       )}
     </div>
@@ -1177,6 +1329,7 @@ export default function Settings() {
         cfworker_domain: domains.length > 0 ? '' : values.cfworker_domain,
         cfworker_random_subdomain: values.cfworker_random_subdomain,
         purchased_email_token_list: '',  // 清空邮箱列表 textarea
+        icloud_email_link_list: '',  // 清空 iCloud 导入 textarea
       })
       message.success('保存成功')
       setSaved(true)

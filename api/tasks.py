@@ -204,6 +204,19 @@ def _run_register(task_id: str, req: RegisterTaskRequest):
                         if merged_extra.get("luckmail_base_url"):
                             account.extra.setdefault("luckmail_base_url", merged_extra.get("luckmail_base_url"))
                 saved_account = save_account(account)
+                if merged_extra.get("mail_provider") in {"purchased", "icloud_link"}:
+                    try:
+                        from core.config_store import remove_email_from_config_list
+
+                        import_key = {
+                            "purchased": "purchased_email_token_list",
+                            "icloud_link": "icloud_email_link_list",
+                        }.get(merged_extra.get("mail_provider"))
+                        cleanup_result = remove_email_from_config_list(account.email, import_key)
+                        if cleanup_result.get("removed"):
+                            _log(task_id, f"[OK] 已从导入邮箱列表删除: {account.email}")
+                    except Exception as cleanup_error:
+                        _log(task_id, f"[WARN] 删除导入邮箱记录失败: {cleanup_error}")
                 if _proxy: proxy_pool.report_success(_proxy)
                 _log(task_id, f"[OK] 注册成功: {account.email}")
                 _save_task_log(req.platform, account.email, "success")
