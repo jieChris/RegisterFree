@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """母号批量注册单账号链路。
 
-流程：邮箱 API 取码 -> HTTP 注册 -> 设置 12 位随机字母数字密码 -> 开启 Authenticator MFA -> 全新登录态验证密码+MFA -> Codex 用量周期判断。
+基础流程：邮箱 API 取码 -> HTTP 注册 -> 在邮箱验证码阶段选择“使用密码继续”并设置 12 位随机字母数字密码 -> 输入邮箱验证码 -> 注册完毕。
+可选流程：若传入 --enable-mfa，则注册完毕并登录后进入设置页开启 Authenticator MFA，再用全新登录态验证密码+MFA 可登录。
 输出最后一行固定为 __MOTHER_BATCH_RESULT__{json}，供 Node 后台解析。
 """
 import argparse
@@ -263,6 +264,10 @@ def ensure_url(raw):
     return url
 
 
+def is_truthy(value):
+    return str(value or '').strip().lower() in {'1', 'true', 'yes', 'y', 'on'}
+
+
 def load_json(path):
     try:
         return json.loads(Path(path).read_text(encoding='utf-8'))
@@ -277,7 +282,7 @@ def write_json(path, payload):
 
 
 def get_register_password_step_status(trace_path):
-    """返回注册阶段是否真实完成密码步骤；未完成时才后续 Security 补密码。"""
+    """返回是否在邮箱验证码前真实完成注册密码步骤。"""
     path = Path(trace_path)
     if not path.exists():
         return {'completed': False, 'detail': 'trace_missing'}
@@ -293,7 +298,10 @@ def get_register_password_step_status(trace_path):
         stage = str(item.get('stage') or '')
         if stage == 'http_register_password_step_skipped':
             skipped_reason = str(item.get('reason') or '')
-        if stage == 'http_register_password_before_otp_fallback_to_otp':
+        if stage in {
+            'http_register_password_before_otp_fallback_to_otp',
+            'http_register_password_before_otp_required_failed',
+        }:
             skipped_reason = str(item.get('reason') or 'password_before_otp_fallback_to_otp')
         if stage == 'http_register_password_before_otp_page_invalid':
             last_password_error = str(item.get('reason') or 'password_before_otp_page_invalid')
@@ -316,7 +324,7 @@ def get_register_password_step_status(trace_path):
                 password_ok = True
             if stage == 'http_register_password_before_otp_not_applied':
                 last_password_error = str(item.get('reason') or 'password_before_otp_not_applied')
-        if stage == 'password_submitted' and not skipped_reason:
+        if stage == 'password_submitted' and item.get('detail') == 'before_email_otp' and not skipped_reason:
             password_ok = True
     if skipped_reason and not password_request_seen:
         return {'completed': False, 'detail': skipped_reason}
@@ -851,7 +859,7 @@ async def recover_register_missing_access_token(args, paths, result, attempts=No
 
 
 async def run_register_bridge(args, paths):
-    log('步骤1/6：HTTP 注册。')
+    log('步骤1：HTTP 注册。')
     pxy = proxy_url(args)
     log('注册代理模式: ' + ('proxy(register_proxy)' if pxy else 'direct'))
     env = os.environ.copy()
@@ -865,6 +873,7 @@ async def run_register_bridge(args, paths):
         'PPLUS_HTTP_REGISTER_OTP_INTERVAL_SECONDS': str(args.otp_interval_seconds),
         'AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE': env.get('AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE', 'chrome136') or 'chrome136',
         'AIO_HTTP_REGISTER_DIRECT_CREATE_ACCOUNT': env.get('AIO_HTTP_REGISTER_DIRECT_CREATE_ACCOUNT', '0') or '0',
+        'PPLUS_REGISTER_PASSWORD_BEFORE_EMAIL_OTP': '1',
         'OPENAI_HTTP_REGISTER_PROXY_URL': pxy,
         'OAI_HTTP_REGISTER_PROXY_URL': pxy,
         'MOTHER_BATCH_REGISTER_PROXY': pxy,
@@ -1027,10 +1036,30 @@ async def run_cf_ares_warmup(args, paths, *, input_state_path=None):
     return result
 
 
+def prefer_http_tool_paths():
+    """Put configured HTTP toolcore before the bundled fallback on sys.path."""
+    bundled_root = Path.cwd() / 'docker' / 'http_auth_tool'
+    configured_root = Path(str(os.environ.get('HTTP_REGISTER_TOOL_ROOT') or '').strip() or bundled_root)
+    roots = []
+    for root in (bundled_root, configured_root):
+        root = Path(root)
+        if root not in roots:
+            roots.append(root)
+    # insert fallback first, configured last so configured ends up with highest precedence
+    for root in roots:
+        for path in (root, root / '_toolcore'):
+            text = str(path)
+            if text in sys.path:
+                try:
+                    sys.path.remove(text)
+                except ValueError:
+                    pass
+            sys.path.insert(0, text)
+
+
 async def run_recent_login(args, paths):
-    log('步骤3/6：密码 recent-auth 登录。')
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool'))
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool' / '_toolcore'))
+    log('密码登录刷新：recent-auth 登录。')
+    prefer_http_tool_paths()
     import _toolcore.chatgpt_login_http as login_mod
     from _toolcore.chatgpt_login_http import ChatGptHttpLoginProfile, ChatGptHttpLoginConfig, run_chatgpt_http_login
 
@@ -1187,7 +1216,7 @@ async def verify_existing_target_password(args, paths, last_error):
 
 
 async def run_security_add_password(args, paths):
-    log('步骤2/6：打开 Security 页面设置 12 位随机字母数字密码。')
+    log('步骤2：打开 Security 页面设置 12 位随机字母数字密码。')
     node_bin = os.environ.get('NODE_BIN') or os.environ.get('NODE') or 'node'
     max_attempts = 3
     last_error = ''
@@ -1274,13 +1303,12 @@ async def run_security_add_password(args, paths):
 
 
 async def run_fresh_mfa_login(args, paths, mfa_secret):
-    """使用全新登录态验证：保存的密码 + 当前 MFA secret 必须能真实登录。"""
-    log('步骤4/6：全新登录态验证随机密码 + MFA。')
+    """使用全新登录态验证：注册阶段保存的密码 + 当前 MFA secret 必须能真实登录。"""
+    log('可选 MFA：全新登录态验证随机密码 + MFA。')
     secret = str(mfa_secret or '').strip()
     if not secret:
         raise RuntimeError('FRESH_MFA_LOGIN_FAILED missing_mfa_secret')
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool'))
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool' / '_toolcore'))
+    prefer_http_tool_paths()
     import _toolcore.chatgpt_login_http as login_mod
     from _toolcore.chatgpt_login_http import ChatGptHttpLoginProfile, ChatGptHttpLoginConfig, run_chatgpt_http_login
 
@@ -1387,8 +1415,7 @@ async def api_req(ctx, method, url, token, body=None):
 
 async def session_token_from_state(storage_state_path, proxy=''):
     """从当前 ChatGPT storage_state/cookies 刷新出可用 accessToken。"""
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool'))
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool' / '_toolcore'))
+    prefer_http_tool_paths()
     from _toolcore.codex_oauth import _build_http_provider_request_context, _request_with_context
     ctx = _build_http_provider_request_context(
         storage_state_path=str(storage_state_path),
@@ -1424,15 +1451,14 @@ async def session_token_from_state(storage_state_path, proxy=''):
 
 
 async def enable_mfa(args, paths, state, bridge_result):
-    log('步骤3/6：开启 Authenticator app MFA。')
+    log('可选 MFA：开启 Authenticator app MFA。')
     state_path = paths.get('mfa_base_state') or paths.get('recent_state') or paths.get('storage_state') or ''
     pxy = proxy_url(args)
     token = await session_token_from_state(state_path, pxy)
     token = token or dig_token(state) or dig_token(bridge_result) or dig_token(load_json(paths['session_artifact']))
     if not token:
         raise RuntimeError('NO_ACCESS_TOKEN')
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool'))
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool' / '_toolcore'))
+    prefer_http_tool_paths()
     from _toolcore.codex_oauth import _build_http_provider_request_context
     ctx = _build_http_provider_request_context(storage_state_path=str(state_path), proxy_url=pxy, impersonate=os.environ.get('AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE', 'chrome136') or 'chrome136')
     try:
@@ -1487,9 +1513,8 @@ async def enable_mfa(args, paths, state, bridge_result):
 
 
 async def check_codex_usage(args, paths, token):
-    log('步骤5/6：检查 Codex analytics 用量周期。')
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool'))
-    sys.path.insert(0, str(Path.cwd() / 'docker' / 'http_auth_tool' / '_toolcore'))
+    log('可选检查：检查 Codex analytics 用量周期。')
+    prefer_http_tool_paths()
     from _toolcore.codex_oauth import _build_http_provider_request_context
     ctx = _build_http_provider_request_context(storage_state_path=str(paths.get('fresh_verify_state') or paths['recent_state']), proxy_url=proxy_url(args), impersonate=os.environ.get('AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE', 'chrome136') or 'chrome136')
     try:
@@ -1535,6 +1560,10 @@ async def main():
     parser.add_argument('--otp-timeout-seconds', type=float, default=180)
     parser.add_argument('--otp-interval-seconds', type=float, default=2)
     parser.add_argument('--proxy', default=os.environ.get('MOTHER_BATCH_REGISTER_PROXY') or os.environ.get('OPENAI_HTTP_REGISTER_PROXY_URL') or os.environ.get('OAI_HTTP_REGISTER_PROXY_URL') or '')
+    parser.add_argument('--resume-registered', action='store_true', help='从已创建账号 checkpoint 恢复，跳过重复 HTTP 注册')
+    parser.add_argument('--resume-password-known', action='store_true', help='checkpoint 中已有已验证/已设置的当前密码')
+    parser.add_argument('--mfa-link', default='', help='checkpoint 中已保存的 MFA 链接')
+    parser.add_argument('--enable-mfa', action='store_true', help='注册完成后继续添加 Authenticator MFA 并验证可登录')
     args = parser.parse_args()
     args.email = str(args.email or '').strip().lower()
     args.code_url = ensure_url(args.code_url)
@@ -1589,7 +1618,13 @@ async def main():
         'passwordSetBeforeMfa': False,
         'passwordDerivedFromMfa': False,
         'passwordUsesFullMfaSecret': False,
+        'passwordSetDuringRegistration': False,
         'freshLoginVerified': False,
+        'mfaRequested': bool(args.enable_mfa),
+        'mfaSkipped': not bool(args.enable_mfa),
+        'registrationCompleted': False,
+        'usageLimitType': '',
+        'usageLimitMarked': False,
         'savedAt': '',
     }
 
@@ -1599,44 +1634,67 @@ async def main():
         proxy_bridge = start_account_proxy_bridge(args, manual_dir, safe_email, stamp)
         result['proxyBridgeEnabled'] = bool(getattr(args, 'proxy_bridge_enabled', False))
         result['proxyBridgeLocal'] = str(getattr(args, 'proxy', '') or '') if getattr(args, 'proxy_bridge_enabled', False) else ''
-        log('最终密码使用 12 位随机字母+数字；链路顺序为先设置密码，再开启 MFA。')
-        bridge_result = await run_register_bridge(args, paths)
-        result['bridgeResult'] = bridge_result
-        password_status = get_register_password_step_status(paths['trace'])
-        result['registerPasswordStep'] = password_status
+        if args.enable_mfa:
+            log('最终密码使用 12 位随机字母+数字；链路顺序为注册完成后再开启 MFA 并验证可登录。')
+        else:
+            log('最终密码使用 12 位随机字母+数字；基础链路为提取邮箱 -> HTTP 注册 -> 使用密码继续 -> 输入邮箱验证码 -> 注册完毕。')
+
+        checkpoint_mfa_link = str(getattr(args, 'mfa_link', '') or '').strip()
+        checkpoint_mfa_secret = extract_mfa_secret_from_link_or_value(checkpoint_mfa_link)
+        if args.resume_registered:
+            resume_label = '密码/MFA 阶段' if args.enable_mfa else '密码阶段'
+            log(f'检测到数据库 checkpoint：账号已创建，跳过重复 HTTP 注册，直接从{resume_label}恢复。')
+            result['resumeRegisteredCheckpoint'] = True
+            bridge_result = {
+                'success': True,
+                'stage': 'checkpoint_resume',
+                'errorCode': '',
+                'message': '从母号 checkpoint 恢复，跳过重复注册',
+                'email': args.email,
+                'storageStatePath': str(paths['storage_state']),
+                'sessionArtifactPath': str(paths['session_artifact']),
+            }
+            result['bridgeResult'] = bridge_result
+            password_status = {
+                'completed': bool(args.resume_password_known),
+                'detail': 'checkpoint_password_known' if args.resume_password_known else 'checkpoint_registered_without_password'
+            }
+            result['registerPasswordStep'] = password_status
+            if checkpoint_mfa_secret:
+                result['checkpointMfaLinkPresent'] = True
+        else:
+            bridge_result = await run_register_bridge(args, paths)
+            result['bridgeResult'] = bridge_result
+            result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            write_json(args.result_path, result)
+            password_status = get_register_password_step_status(paths['trace'])
+            result['registerPasswordStep'] = password_status
+
         if password_status.get('completed'):
             result['registerPasswordVerified'] = True
             args.current_password = args.initial_password
             result['passwordSetBeforeMfa'] = True
-            result['passwordSetMethod'] = 'register'
-            log('注册阶段已完成 12 位随机密码设置；继续开启 MFA。')
+            result['passwordSetDuringRegistration'] = True
+            result['passwordSetMethod'] = 'checkpoint' if args.resume_registered else 'register_before_email_otp'
+            if args.resume_registered:
+                log('checkpoint 已保存当前 12 位密码，跳过 Security 添加密码。')
+            else:
+                if args.enable_mfa:
+                    log('邮箱验证码前已完成 12 位随机密码设置；验证码注册完成后继续可选 MFA 流程。')
+                else:
+                    log('邮箱验证码前已完成 12 位随机密码设置；验证码注册完成后基础流程可直接完成。')
         else:
-            args.current_password = ''
-            log('注册阶段未完成真实密码步骤：' + str(password_status.get('detail') or '') + '，先进入 Security 设置 12 位随机密码。')
-            cf_warmup = await run_cf_ares_warmup(args, paths, input_state_path=paths['storage_state'])
-            if isinstance(cf_warmup, dict):
-                result['cfAresWarmup'] = {
-                    'success': bool(cf_warmup.get('success')),
-                    'exitIp': cf_warmup.get('exitIp') or '',
-                    'cfCookieNames': cf_warmup.get('cfCookieNames') or [],
-                    'mergedCookieNames': cf_warmup.get('mergedCookieNames') or [],
-                    'challengeStillVisible': bool(cf_warmup.get('challengeStillVisible')),
-                    'error': redact(cf_warmup.get('error') or ''),
-                }
-                if cf_warmup.get('success') and paths.get('cf_ares_effective_state'):
-                    result['storageStatePath'] = str(paths['storage_state'])
-            password_set = await run_security_add_password(args, paths)
-            result['passwordAddedViaSecurity'] = True
-            result['passwordSetBeforeMfa'] = True
-            result['passwordSetMethod'] = 'security'
-            password_state_path = Path(password_set.get('storageStatePath') or paths['password_set_state'])
-            paths['password_effective_state'] = password_state_path
-            result['passwordSetResult'] = {
-                'success': bool(password_set.get('success')),
-                'alreadySet': bool(password_set.get('alreadySet')),
-                'storageStatePath': str(password_state_path),
-                'verifiedByPasswordLoginAfterTimeout': bool(password_set.get('verifiedByPasswordLoginAfterTimeout')),
-            }
+            result['passwordSetBeforeMfa'] = False
+            result['passwordSetDuringRegistration'] = False
+            result['passwordRegistrationRequired'] = True
+            password_detail = str(password_status.get('detail') or 'password_submit_not_observed')
+            log(
+                ('checkpoint 仅确认账号已创建' if args.resume_registered else '注册流程未在邮箱验证码前完成密码设置')
+                + f'：{password_detail}，拒绝在注册完成后再补设置密码。'
+            )
+            raise RuntimeError(f'REGISTER_PASSWORD_BEFORE_EMAIL_OTP_FAILED {password_detail}')
+        result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        write_json(args.result_path, result)
 
         state = load_json(paths['storage_state'])
         if not password_status.get('completed'):
@@ -1647,10 +1705,59 @@ async def main():
             result['recentLoginStatePath'] = str(effective_password_state)
         else:
             paths['mfa_base_state'] = paths['storage_state']
-        mfa = await enable_mfa(args, paths, state, bridge_result)
+
+        if not args.enable_mfa:
+            result.update({
+                'success': True,
+                'registrationCompleted': True,
+                'registrationCompletedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                'mfaRequested': False,
+                'mfaSkipped': True,
+                'mfaLink': '',
+                'mfaSecret': '',
+                'mfaAlreadyEnabled': False,
+                'freshLoginVerified': False,
+                'usageLimitType': '',
+                'usageLimitMarked': False,
+                'password': args.password,
+                'passwordDerivedFromMfa': False,
+                'passwordUsesFullMfaSecret': False,
+                'savedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            })
+            write_json(args.result_path, result)
+            latest = manual_dir / f'latest-{safe_email}.json'
+            write_json(latest, result)
+            log('基础注册流程完成，已保存邮箱和 12 位随机密码。')
+            public_result = dict(result)
+            public_result.pop('bridgeResult', None)
+            public_result.pop('mfaSecret', None)
+            public_result.pop('codeUrl', None)
+            public_result.pop('usage', None)
+            print('__MOTHER_BATCH_RESULT__' + json.dumps(public_result, ensure_ascii=False), flush=True)
+            return
+
+        if args.resume_registered and args.resume_password_known and not checkpoint_mfa_secret and not dig_token(state):
+            try:
+                log('checkpoint storage_state 未直接命中 accessToken，先用已保存密码刷新登录态再开启 MFA。')
+                state = await run_recent_login(args, paths)
+                paths['mfa_base_state'] = paths['recent_state']
+                result['recentLoginStatePath'] = str(paths['recent_state'])
+            except Exception as login_error:
+                log('checkpoint 密码登录刷新失败，继续尝试使用现有 storage_state 开启 MFA: ' + redact(login_error))
+
+        if checkpoint_mfa_secret:
+            mfa = {
+                'mfaLink': checkpoint_mfa_link,
+                'mfaSecret': checkpoint_mfa_secret,
+                'alreadyEnabled': True,
+                'accessToken': dig_token(state) or dig_token(load_json(paths['session_artifact'])),
+            }
+            log('checkpoint 已保存 MFA 链接，跳过重复开启 MFA，直接做全新登录验证。')
+        else:
+            mfa = await enable_mfa(args, paths, state, bridge_result)
         result.update({
-            'mfaLink': mfa.get('mfaLink') or '',
-            'mfaSecret': mfa.get('mfaSecret') or '',
+            'mfaLink': mfa.get('mfaLink') or checkpoint_mfa_link,
+            'mfaSecret': mfa.get('mfaSecret') or checkpoint_mfa_secret,
             'mfaAlreadyEnabled': bool(mfa.get('alreadyEnabled')),
             'mfaEnabledAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         })
@@ -1661,18 +1768,28 @@ async def main():
         result['passwordDerivedFromMfa'] = False
         result['passwordUsesFullMfaSecret'] = False
         log('MFA 已开启，保持 12 位随机密码不变，开始全新登录验证。')
+        result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        write_json(args.result_path, result)
         verified_state = await run_fresh_mfa_login(args, paths, mfa.get('mfaSecret') or '')
         verified_token = dig_token(verified_state)
         result['freshLoginVerified'] = True
         result['freshLoginVerifiedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-        usage = await check_codex_usage(args, paths, verified_token or mfa['accessToken'])
-        result.update(usage)
+        if is_truthy(os.environ.get('PPLUS_MOTHER_BATCH_CHECK_CODEX_USAGE') or '1'):
+            usage = await check_codex_usage(args, paths, verified_token or mfa.get('accessToken') or '')
+            result.update(usage)
+        else:
+            result.update({'usageLimitType': '', 'usageLimitMarked': False})
+            log('已按环境变量配置跳过 Codex analytics 用量周期判断。')
+        result['registrationCompleted'] = True
+        result['registrationCompletedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        result['mfaRequested'] = True
+        result['mfaSkipped'] = False
         result['success'] = True
         result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         write_json(args.result_path, result)
         latest = manual_dir / f'latest-{safe_email}.json'
         write_json(latest, result)
-        log('步骤6/6：保存结果。')
+        log('MFA 可选流程完成，已保存结果。')
         public_result = dict(result)
         public_result.pop('bridgeResult', None)
         public_result.pop('mfaSecret', None)

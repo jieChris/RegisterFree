@@ -115,6 +115,8 @@ services:
       REGISTRATION_MODE: ${REGISTRATION_MODE:-http}
       PPLUS_DEFAULT_REGISTRATION_MODE: ${REGISTRATION_MODE:-http}
       HTTP_REGISTER_TOOL_ROOT: /opt/http_auth_tool
+      # 母号 MFA 验登后检查 Codex analytics 用量周期，用于 weekly/monthly 自动分池。
+      PPLUS_MOTHER_BATCH_CHECK_CODEX_USAGE: ${PPLUS_MOTHER_BATCH_CHECK_CODEX_USAGE:-1}
       PYTHON: /opt/pplus-venv/bin/python
 
       # 是否保存注册 session；必须开，补凭证导出要用 accessToken/sessionToken。

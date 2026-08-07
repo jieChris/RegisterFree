@@ -36,3 +36,9 @@ ALTER TABLE product_assets
 -- 4. 保险兜底：如果唯一索引不存在，补上
 ALTER TABLE product_assets
     ADD UNIQUE KEY IF NOT EXISTS uniq_product_assets_email (email);
+
+-- 5. 邮箱池母号注册失败原因双语标注
+ALTER TABLE pool_emails
+    ADD COLUMN IF NOT EXISTS mother_register_failure_code VARCHAR(64) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS mother_register_failure_en VARCHAR(128) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS mother_register_failure_zh VARCHAR(128) NOT NULL DEFAULT '';

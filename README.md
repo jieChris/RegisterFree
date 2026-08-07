@@ -10,7 +10,14 @@
 ![Playwright](https://img.shields.io/badge/Playwright-1.59-2EAD33?logo=playwright&logoColor=white)
 ![Status](https://img.shields.io/badge/status-experimental-orange)
 
-仓库：<https://github.com/YF9436/pplus-project>
+仓库：<https://github.com/jieChris/FreeAccSign>
+
+当前标注：**完整可用可MFA，未测并发**。
+
+部署文档：
+
+- [完整部署文档](DEPLOYMENT.md)
+- [给 AI Agent 的一键部署指令](AI_ONE_CLICK_DEPLOY.md)
 
 ---
 

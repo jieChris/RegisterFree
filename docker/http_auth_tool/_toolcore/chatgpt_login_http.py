@@ -579,8 +579,29 @@ def _is_blocked_response(*, response_url: str, text: str) -> bool:
     return any(marker in merged for marker in _BLOCK_PAGE_MARKERS)
 
 
+def _error_scan_text(*, response_url: str, text: str) -> str:
+    """Return text safe for broad error-marker matching.
+
+    The auth UI now preloads chunks such as `AuthApiFailure-*.js` on normal
+    `/log-in` pages.  Scanning the raw HTML therefore false-positives on the
+    `authapifailure` marker and aborts before the register flow starts.  Keep
+    URL/API-body matching intact, but strip non-visible HTML resources first.
+    """
+
+    body = str(text or "")
+    stripped = body.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return "\n".join([str(response_url or ""), body]).lower()
+
+    visible = re.sub(r"(?is)<script\b[^>]*>.*?</script\s*>", " ", body)
+    visible = re.sub(r"(?is)<style\b[^>]*>.*?</style\s*>", " ", visible)
+    visible = re.sub(r"(?is)<link\b[^>]*>", " ", visible)
+    visible = re.sub(r"(?is)<[^>]+>", " ", visible)
+    return "\n".join([str(response_url or ""), visible]).lower()
+
+
 def _is_error_response(*, response_url: str, text: str) -> bool:
-    merged = "\n".join([str(response_url or ""), str(text or "")]).lower()
+    merged = _error_scan_text(response_url=response_url, text=text)
     return any(marker in merged for marker in _ERROR_TEXT_MARKERS)
 
 

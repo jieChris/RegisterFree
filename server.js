@@ -6087,6 +6087,10 @@ const MOTHER_BATCH_REGISTER_MAX_CONCURRENCY = Math.max(1, Math.min(20, Number(pr
 const MOTHER_BATCH_REGISTER_MAX_EXTRA_ATTEMPTS = Math.max(0, Math.min(200, Number(process.env.MOTHER_BATCH_REGISTER_MAX_EXTRA_ATTEMPTS || 10) || 10));
 const MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES = Math.max(1, Number(process.env.MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES || 10) || 10);
 const MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES = Math.max(0, Math.min(20, Number(process.env.MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES || 5) || 5));
+const MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS = Math.max(
+    10 * 60 * 1000,
+    Math.min(3 * 60 * 60 * 1000, Number(process.env.MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS || 60 * 60 * 1000) || 60 * 60 * 1000)
+);
 const MOTHER_BATCH_REGISTER_PROXY_FAILURE_COOLDOWN_MINUTES = Math.max(1, Math.min(24 * 60, Number(process.env.MOTHER_BATCH_REGISTER_PROXY_FAILURE_COOLDOWN_MINUTES || 15) || 15));
 const MOTHER_BATCH_REGISTER_PROXY_WAIT_MS = Math.max(0, Math.min(10 * 60 * 1000, Number(process.env.MOTHER_BATCH_REGISTER_PROXY_WAIT_MS || 60 * 1000) || 60 * 1000));
 const MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_ENABLED = !/^(0|false|off|no)$/i.test(String(process.env.MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_ENABLED || '1').trim());
@@ -6241,6 +6245,16 @@ function normalizeMotherBatchRegisterMode(value) {
 function normalizeMotherBatchRegisterConcurrency(value) {
     const n = Math.floor(Number(value) || 1);
     return Math.max(1, Math.min(MOTHER_BATCH_REGISTER_MAX_CONCURRENCY, n));
+}
+
+function normalizeMotherBatchEnableMfa(value) {
+    if (value === true) {
+        return true;
+    }
+    if (value === false || value == null || value === '') {
+        return false;
+    }
+    return ['1', 'true', 'yes', 'y', 'on'].includes(String(value).trim().toLowerCase());
 }
 
 function normalizeMotherBatchAutoEmailApiProvider(value) {
@@ -6425,7 +6439,78 @@ function isMotherBatchRandomPassword(value) {
         && /\d/.test(password);
 }
 
-async function runMotherBatchRegisterSingle({ task, slot, password, onStop, childSet = null, logPrefix = '', registerProxyPick = null }) {
+function hasMotherBatchMfaLink(value) {
+    const text = String(value || '').trim();
+    return Boolean(text) && (
+        /^https?:\/\/2fa\.live\/tok\/[A-Z2-7=]{16,}/i.test(text)
+        || /^otpauth:\/\//i.test(text)
+        || /(?:secret=|\/tok\/)[A-Z2-7=]{16,}/i.test(text)
+    );
+}
+
+function extractMotherBatchPartialCheckpoint(partialResult = null, fallbackPassword = '') {
+    const result = partialResult && typeof partialResult === 'object' ? partialResult : {};
+    const registerPasswordStep = result.registerPasswordStep && typeof result.registerPasswordStep === 'object'
+        ? result.registerPasswordStep
+        : {};
+    const mfaLink = String(result.mfaLink || result.mfa_link || '').trim();
+    const candidatePassword = String(result.password || fallbackPassword || '').trim();
+    const passwordKnown = isMotherBatchRandomPassword(candidatePassword) && (
+        Boolean(result.registerPasswordVerified)
+        || Boolean(result.passwordAddedViaSecurity)
+        || Boolean(result.passwordSetBeforeMfa)
+        || Boolean(registerPasswordStep.completed)
+        || Boolean(result.freshLoginVerified)
+        || hasMotherBatchMfaLink(mfaLink)
+    );
+    // 母号流程要求“邮箱验证码前已设置随机密码”。只保存“已创建账号”
+    // 但没有 mother_password 的 checkpoint 会在下次运行时秒进 resume，
+    // 然后被 mother_batch_register.py 以 checkpoint_registered_without_password 拒绝。
+    // 因此 partial checkpoint 只有在密码/MFA 登录材料可恢复时才标记 registered。
+    const registered = Boolean(passwordKnown);
+    return {
+        registered,
+        password: passwordKnown ? candidatePassword : '',
+        mfaLink: hasMotherBatchMfaLink(mfaLink) ? mfaLink : '',
+        loginVerified: Boolean(result.freshLoginVerified),
+        usageLimitType: String(result.usageLimitType || '').trim().toLowerCase(),
+        usageLimitMarked: Boolean(result.usageLimitMarked),
+        stage: String(result.savedAt ? 'partial_result' : '')
+    };
+}
+
+async function checkpointMotherBatchPartialResult({ task, slot, partialResult, fallbackPassword = '', reason = '' }) {
+    const checkpoint = extractMotherBatchPartialCheckpoint(partialResult, fallbackPassword);
+    if (!checkpoint.registered && !checkpoint.password && !checkpoint.mfaLink && !checkpoint.loginVerified) {
+        return null;
+    }
+    const affected = await store.markPoolEmailMotherBatchCheckpoint({
+        id: slot.id,
+        email: slot.email,
+        registered: checkpoint.registered,
+        password: checkpoint.password,
+        mfaLink: checkpoint.mfaLink,
+        loginVerified: checkpoint.loginVerified,
+        usageLimitType: checkpoint.usageLimitType,
+        usageLimitMarked: checkpoint.usageLimitMarked
+    }).catch((error) => {
+        logTask(task.jobKey, `母号 checkpoint 保存失败 ${slot.email}: ${error.message}`, 'warn');
+        return 0;
+    });
+    if (affected > 0) {
+        if (checkpoint.registered) slot.registered = true;
+        if (checkpoint.password) slot.motherPassword = checkpoint.password;
+        if (checkpoint.mfaLink) slot.motherMfaLink = checkpoint.mfaLink;
+        if (checkpoint.loginVerified) slot.motherLoginVerified = true;
+        logTask(
+            task.jobKey,
+            `母号流程 checkpoint 已保存 ${slot.email}: registered=${checkpoint.registered ? 1 : 0}, password=${checkpoint.password ? 1 : 0}, mfa=${checkpoint.mfaLink ? 1 : 0}${reason ? `, reason=${reason}` : ''}`
+        );
+    }
+    return { ...checkpoint, affectedRows: affected };
+}
+
+async function runMotherBatchRegisterSingle({ task, slot, password, enableMfa = false, onStop, childSet = null, logPrefix = '', registerProxyPick = null }) {
     const resultDir = path.join(__dirname, 'logs', 'mother_batch_register');
     fs.mkdirSync(resultDir, { recursive: true });
     const resultPath = path.join(resultDir, `${slot.email}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.json`);
@@ -6450,6 +6535,27 @@ async function runMotherBatchRegisterSingle({ task, slot, password, onStop, chil
         '--pool-email-id', String(slot.id || 0),
         '--result-path', resultPath
     ];
+    if (enableMfa) {
+        args.push('--enable-mfa');
+    }
+    logTask(
+        task.jobKey,
+        `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}母号注册流程：提邮箱 -> 注册账号 -> 使用密码继续 -> 输入验证码注册 -> 注册完毕${enableMfa ? ' -> 添加 MFA -> 验证可登录 -> 注册完毕' : '（跳过 MFA）'}。`
+    );
+    const resumePasswordKnown = isMotherBatchRandomPassword(slot.motherPassword || '') && String(slot.motherPassword || '').trim() === String(password || '').trim();
+    const resumeRegistered = Boolean(resumePasswordKnown);
+    if (resumeRegistered) {
+        args.push('--resume-registered');
+        if (resumePasswordKnown) {
+            args.push('--resume-password-known');
+        }
+        if (hasMotherBatchMfaLink(slot.motherMfaLink || '')) {
+            args.push('--mfa-link', String(slot.motherMfaLink || '').trim());
+        }
+        logTask(task.jobKey, `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}检测到母号 checkpoint，跳过重复注册（registered=${slot.registered ? 1 : 0}, password=${resumePasswordKnown ? 1 : 0}, mfa=${hasMotherBatchMfaLink(slot.motherMfaLink || '') ? 1 : 0}）。`);
+    } else if (slot.registered && !slot.motherPassword && !slot.motherMfaLink && !slot.motherLoginVerified) {
+        logTask(task.jobKey, `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}检测到旧版坏 checkpoint（registered=1 但无母号密码/MFA），不再跳过 HTTP 注册。`, 'warn');
+    }
     if (registerProxy) {
         args.push('--proxy', registerProxy);
         const exitIpText = registerProxyPick?.proxyExitIp ? `，出口IP ${registerProxyPick.proxyExitIp}` : '';
@@ -6478,6 +6584,30 @@ async function runMotherBatchRegisterSingle({ task, slot, password, onStop, chil
         let stdoutBuffer = '';
         let stderrBuffer = '';
         let finalResult = null;
+        let timedOut = false;
+        const killChildTree = (signal = 'SIGTERM') => {
+            const pid = Number(child.pid || 0);
+            if (pid > 0) {
+                try {
+                    execFileSync('sh', ['-lc', `pkill -${signal.replace(/^SIG/, '')} -P ${pid} 2>/dev/null || true`], { stdio: 'ignore' });
+                } catch (_) { }
+            }
+            try {
+                child.kill(signal);
+            } catch (_) { }
+        };
+        const timeout = setTimeout(() => {
+            timedOut = true;
+            const timeoutMinutes = Math.round(MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS / 60000);
+            logTask(
+                task.jobKey,
+                `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}母号注册子进程超过 ${timeoutMinutes} 分钟未退出，已强制结束并释放 worker`,
+                'warn'
+            );
+            killChildTree('SIGTERM');
+            setTimeout(() => killChildTree('SIGKILL'), 10000).unref?.();
+        }, MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS);
+        timeout.unref?.();
         const handleLine = (line, source = 'stdout') => {
             const raw = String(line || '').trimEnd();
             if (!raw) return;
@@ -6508,21 +6638,32 @@ async function runMotherBatchRegisterSingle({ task, slot, password, onStop, chil
         child.stdout.on('data', (chunk) => consume(chunk, 'stdout'));
         child.stderr.on('data', (chunk) => consume(chunk, 'stderr'));
         child.on('error', (error) => {
+            clearTimeout(timeout);
             if (childSet && typeof childSet.delete === 'function') {
                 childSet.delete(child);
             }
             reject(error);
         });
         child.on('close', (code, signal) => {
+            clearTimeout(timeout);
             if (childSet && typeof childSet.delete === 'function') {
                 childSet.delete(child);
             }
             if (stdoutBuffer) handleLine(stdoutBuffer, 'stdout');
             if (stderrBuffer) handleLine(stderrBuffer, 'stderr');
+            if (!finalResult) {
+                try {
+                    if (fs.existsSync(resultPath)) {
+                        finalResult = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+                    }
+                } catch (_) { }
+            }
             if (code === 0 && finalResult?.success) {
                 resolve({ ...finalResult, resultPath });
             } else {
-                const message = finalResult?.error || `母号批量注册子进程退出 code=${code} signal=${signal || ''}`;
+                const message = timedOut
+                    ? `MOTHER_BATCH_CHILD_TIMEOUT 母号批量注册子进程超过 ${Math.round(MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS / 60000)} 分钟未退出，已强制结束`
+                    : (finalResult?.error || `母号批量注册子进程退出 code=${code} signal=${signal || ''}`);
                 const error = new Error(redactMotherBatchLog(message));
                 error.result = finalResult || null;
                 error.resultPath = resultPath;
@@ -6735,6 +6876,8 @@ async function startMotherBatchRegisterTask(options = {}) {
     const concurrency = normalizeMotherBatchRegisterConcurrency(options.concurrency);
     const autoAcquireEmailApi = mode === 'auto' && (options.autoAcquireEmailApi === true || String(options.autoAcquireEmailApi || '').trim() === '1');
     const autoAcquireEmailApiProvider = normalizeMotherBatchAutoEmailApiProvider(options.autoAcquireEmailApiProvider || options.emailApiProvider || 'smsbower');
+    const enableMfa = normalizeMotherBatchEnableMfa(options.enableMfa);
+    const registerFlowText = enableMfa ? '基础注册 + 可选 MFA 验登' : '基础注册（不添加 MFA）';
     const maxAttempts = mode === 'continuous'
         ? targetCount
         : Math.max(targetCount, targetCount + MOTHER_BATCH_REGISTER_MAX_EXTRA_ATTEMPTS);
@@ -6742,7 +6885,7 @@ async function startMotherBatchRegisterTask(options = {}) {
         tokenPreview: 'MOTHER_BATCH_REGISTER',
         cdkCode: `MOTHER_BATCH_REGISTER:${mode === 'continuous' ? 'C' : 'A'}:${targetCount || 0}:W${concurrency}`,
         status: 'running',
-        message: '母号批量注册任务准备启动',
+        message: `母号批量注册任务准备启动（${registerFlowText}）`,
         progress: 1
     });
 
@@ -6786,6 +6929,8 @@ async function startMotherBatchRegisterTask(options = {}) {
         currentPoolCount: mode === 'continuous' ? continuousPoolEmailIdSet.size : null,
         concurrency,
         maxAttempts,
+        enableMfa,
+        registerFlowText,
         autoAcquireEmailApi,
         autoAcquireEmailApiProvider,
         apiAutoAcquireAttemptCount,
@@ -6939,7 +7084,10 @@ async function startMotherBatchRegisterTask(options = {}) {
         };
 
         const processSlot = async (slot, workerIndex, attemptNo) => {
-            const password = generateSafeAccountPassword(12);
+            const checkpointPassword = String(slot.motherPassword || '').trim();
+            const password = isMotherBatchRandomPassword(checkpointPassword)
+                ? checkpointPassword
+                : generateSafeAccountPassword(12);
             const activeSlotKey = Number(slot.id || 0) || `${workerIndex}:${attemptNo}`;
             activeSlots.set(activeSlotKey, {
                 id: Number(slot.id || 0),
@@ -6948,7 +7096,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                 attemptNo,
                 startedAt: new Date().toISOString()
             });
-            await updateProgress(`并发 ${concurrency} · worker ${workerIndex} 正在注册母号 ${slot.email} (${attemptNo})`);
+            await updateProgress(`并发 ${concurrency} · worker ${workerIndex} 正在注册母号 ${slot.email} (${attemptNo}) · ${enableMfa ? '含 MFA 验登' : '不添加 MFA'}`);
             try {
                 let result = null;
                 const excludedProxyKeys = new Set();
@@ -6990,6 +7138,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                             task,
                             slot,
                             password,
+                            enableMfa,
                             onStop: () => { aborted = true; },
                             childSet: activeChildren,
                             logPrefix,
@@ -7001,6 +7150,13 @@ async function startMotherBatchRegisterTask(options = {}) {
                         break;
                     } catch (error) {
                         const shouldSwitchProxy = Boolean(proxyPick?.proxy) && isMotherBatchRegisterProxyFailure(error);
+                        const checkpoint = await checkpointMotherBatchPartialResult({
+                            task,
+                            slot,
+                            partialResult: error.result,
+                            fallbackPassword: password,
+                            reason: shouldSwitchProxy ? 'proxy_failure_before_retry' : 'single_failure'
+                        });
                         if (shouldSwitchProxy) {
                             const proxyKey = String(proxyPick.proxyResourceKey || '').trim();
                             if (proxyKey) {
@@ -7035,23 +7191,33 @@ async function startMotherBatchRegisterTask(options = {}) {
                 if (!isMotherBatchRandomPassword(finalPassword)) {
                     throw new Error('母号注册未使用 12 位随机字母+数字密码，拒绝标记成功');
                 }
+                if (!result.registrationCompleted) {
+                    throw new Error('母号注册流程未到“输入验证码注册/注册完毕”，拒绝标记成功');
+                }
                 if (!result.passwordSetBeforeMfa || !(result.registerPasswordVerified || result.passwordAddedViaSecurity)) {
-                    throw new Error('母号注册未在开启 MFA 前完成密码设置，拒绝标记成功');
+                    throw new Error(enableMfa
+                        ? '母号注册未在开启 MFA 前完成密码设置，拒绝标记成功'
+                        : '母号注册未完成 12 位随机密码设置，拒绝标记成功');
                 }
-                if (!result.freshLoginVerified) {
-                    throw new Error('母号注册未通过全新登录态的随机密码+MFA 验证，拒绝标记成功');
+                const finalMfaLink = String(result.mfaLink || '').trim();
+                const finalLoginVerified = enableMfa ? Boolean(result.freshLoginVerified) : false;
+                if (enableMfa && !finalLoginVerified) {
+                    throw new Error('母号注册已勾选 MFA，但未通过全新登录态的随机密码+MFA 验证，拒绝标记成功');
                 }
-                if (!String(result.mfaLink || '').trim()) {
-                    throw new Error('母号注册未保存可用 MFA 链接，拒绝标记成功');
+                if (enableMfa && !finalMfaLink) {
+                    throw new Error('母号注册已勾选 MFA，但未保存可用 MFA 链接，拒绝标记成功');
                 }
-                const limitType = String(result.usageLimitType || '').trim().toLowerCase();
-                const marked = Boolean(result.usageLimitMarked);
+                const marked = enableMfa && Boolean(result.usageLimitMarked);
+                // 未开启 Codex analytics 用量判断时 usageLimitType 为空；成功 MFA 验登账号
+                // 默认按 monthly 下放到子号号池，只有明确 weekly/marked 才进母号号池。
+                const rawLimitType = enableMfa ? String(result.usageLimitType || '').trim().toLowerCase() : '';
+                const limitType = enableMfa ? (rawLimitType || (finalLoginVerified && !marked ? 'monthly' : '')) : '';
                 await store.markPoolEmailMotherBatchResult({
                     id: slot.id,
                     email: slot.email,
                     password: finalPassword,
-                    mfaLink: result.mfaLink || '',
-                    loginVerified: Boolean(result.freshLoginVerified),
+                    mfaLink: finalMfaLink,
+                    loginVerified: finalLoginVerified,
                     usageLimitType: limitType,
                     usageLimitMarked: marked
                 });
@@ -7065,13 +7231,17 @@ async function startMotherBatchRegisterTask(options = {}) {
                 results.push({
                     email: slot.email,
                     password: finalPassword,
-                    mfaLink: result.mfaLink || '',
+                    mfaLink: finalMfaLink,
+                    enableMfa,
+                    loginVerified: finalLoginVerified,
                     usageLimitType: limitType,
                     usageLimitMarked: marked,
                     resultPath: result.resultPath || ''
                 });
                 await updateProgress(
-                    `母号注册成功 ${slot.email} · ${limitType || 'unknown'}${marked ? ' · 已标记 weekly' : ' · 未标记'}`,
+                    enableMfa
+                        ? `母号注册成功 ${slot.email} · MFA 已验证${limitType ? ` · ${limitType}` : ''}${marked ? ' · 已标记 weekly' : ' · 未标记'}`
+                        : `母号注册成功 ${slot.email} · 已完成邮箱验证码注册和随机密码设置 · 未添加 MFA`,
                     null
                 );
             } catch (error) {
@@ -7083,6 +7253,13 @@ async function startMotherBatchRegisterTask(options = {}) {
                     return;
                 }
                 lastError = error.message || String(error || '');
+                await checkpointMotherBatchPartialResult({
+                    task,
+                    slot,
+                    partialResult: error.result,
+                    fallbackPassword: password,
+                    reason: 'final_failure'
+                });
                 if (isMotherBatchRegisterProxyFailure(error)) {
                     proxyInfrastructureFailureCount += 1;
                     skippedIds.add(Number(slot.id));
@@ -7212,8 +7389,8 @@ async function startMotherBatchRegisterTask(options = {}) {
 
         try {
             await updateProgress(mode === 'continuous'
-                ? `母号持续注册任务已启动，按当前邮箱池可用 ${targetCount} 个执行，并发 ${concurrency}`
-                : `母号批量注册任务已启动，并发 ${concurrency}${autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`);
+                ? `母号持续注册任务已启动，按当前邮箱池可用 ${targetCount} 个执行，并发 ${concurrency}，流程：${registerFlowText}`
+                : `母号批量注册任务已启动，并发 ${concurrency}，流程：${registerFlowText}${autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`);
             await Promise.all(Array.from({ length: concurrency }, (_, index) => worker(index + 1)));
             const finalStatus = aborted || successCount <= 0 ? 'failed' : 'success';
             const proxyInfraText = proxyInfrastructureFailureCount
@@ -7227,7 +7404,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                     ? `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}因连续 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES} 次失败已停止：成功 ${successCount}，失败 ${failedCount}；最后错误：${String(lastError || '').slice(0, 120)}`
                     : `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}已停止：成功 ${successCount}，失败 ${failedCount}${proxyInfraText}${proxyIpProbeText}`)
                 : (successCount > 0
-                    ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 ${successCount}，失败 ${failedCount}${proxyInfraText}${proxyIpProbeText}，weekly 标记 ${weeklyMarkedCount}，monthly 忽略 ${monthlyIgnoredCount}${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}`
+                    ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 ${successCount}，失败 ${failedCount}，流程：${registerFlowText}${proxyInfraText}${proxyIpProbeText}${enableMfa ? `，weekly 标记 ${weeklyMarkedCount}，monthly 忽略 ${monthlyIgnoredCount}` : ''}${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}`
                     : (failedCount > 0
                         ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 0，失败 ${failedCount}${proxyInfraText}${proxyIpProbeText}，已对失败邮箱设置冷却${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}；最后错误：${String(lastError || '').slice(0, 120)}`
                         : (proxyInfrastructureFailureCount > 0
@@ -7253,6 +7430,8 @@ async function startMotherBatchRegisterTask(options = {}) {
         targetCount,
         concurrency,
         currentPoolCount: mode === 'continuous' ? continuousPoolEmailIdSet.size : null,
+        enableMfa,
+        registerFlowText,
         autoAcquireEmailApi,
         autoAcquireEmailApiProvider
     };
@@ -7277,12 +7456,14 @@ app.post('/api/admin/pool-emails/mother-batch-register', authenticateAdmin, asyn
         const concurrency = normalizeMotherBatchRegisterConcurrency(req.body?.concurrency);
         const autoAcquireEmailApi = mode === 'auto' && (req.body?.autoAcquireEmailApi === true || String(req.body?.autoAcquireEmailApi || '').trim() === '1');
         const autoAcquireEmailApiProvider = normalizeMotherBatchAutoEmailApiProvider(req.body?.autoAcquireEmailApiProvider || req.body?.emailApiProvider || 'smsbower');
+        const enableMfa = normalizeMotherBatchEnableMfa(req.body?.enableMfa);
         const launched = await startMotherBatchRegisterTask({
             mode,
             count,
             concurrency,
             autoAcquireEmailApi,
-            autoAcquireEmailApiProvider
+            autoAcquireEmailApiProvider,
+            enableMfa
         });
         res.json({
             success: true,
@@ -7290,9 +7471,11 @@ app.post('/api/admin/pool-emails/mother-batch-register', authenticateAdmin, asyn
             mode: launched.mode,
             count: launched.targetCount,
             concurrency,
+            enableMfa: launched.enableMfa,
+            registerFlowText: launched.registerFlowText,
             message: launched.mode === 'continuous'
-                ? `母号持续注册任务已启动，按当前邮箱池可用 ${launched.targetCount} 个执行，并发 ${concurrency}`
-                : `母号批量注册任务已启动，目标 ${launched.targetCount} 个，并发 ${concurrency}${launched.autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(launched.autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`
+                ? `母号持续注册任务已启动，按当前邮箱池可用 ${launched.targetCount} 个执行，并发 ${concurrency}，流程：${launched.registerFlowText}`
+                : `母号批量注册任务已启动，目标 ${launched.targetCount} 个，并发 ${concurrency}，流程：${launched.registerFlowText}${launched.autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(launched.autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -7333,12 +7516,12 @@ app.post('/api/admin/pool-emails/mother-batch-export', authenticateAdmin, async 
         if (!rows.length) {
             return res.status(400).json({
                 success: false,
-                message: '选中的账号里没有可导出的母号；需要先完成母号批量注册、成功设置随机密码、开启 MFA，并通过全新登录验证'
+                message: '选中的账号里没有可导出的母号；需要先完成母号批量注册并成功设置 12 位随机密码（MFA 可选，未添加则导出第三列为空）'
             });
         }
         const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
         const markedCount = await store.markMotherBatchCredentialsExported(rows.map((row) => row.id));
-        const fileName = `母号邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
+        const fileName = `母号邮箱-密码-MFA可空_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
         const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
         res.setHeader('X-PPlus-Exported-Count', String(rows.length));
         res.setHeader('X-PPlus-Requested-Count', String(ids.length));

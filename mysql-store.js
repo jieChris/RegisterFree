@@ -20,6 +20,97 @@ const TASK_EVENT_LOG_BATCH_SIZE = Math.max(25, Math.min(1000, Number(process.env
 const TASK_EVENT_LOG_FLUSH_MS = Math.max(100, Math.min(5000, Number(process.env.TASK_EVENT_LOG_FLUSH_MS || 750) || 750));
 const TASK_EVENT_LOG_QUEUE_LIMIT = Math.max(TASK_EVENT_LOG_BATCH_SIZE, Number(process.env.TASK_EVENT_LOG_QUEUE_LIMIT || 50000) || 50000);
 const TASK_EVENT_LOG_RETENTION_DAYS = Math.max(1, Number(process.env.TASK_EVENT_LOG_RETENTION_DAYS || 30) || 30);
+const MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE = (() => {
+    const raw = process.env.MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE
+        || process.env.MOTHER_BATCH_MAX_PER_CODE_RESOURCE
+        || '6';
+    const n = Math.floor(Number(raw));
+    return Math.max(1, Math.min(20, Number.isFinite(n) && n > 0 ? n : 2));
+})();
+
+
+function motherBatchRegisterAliasRankSql(alias = 'pe') {
+    const emailExpr = `LOWER(${alias}.email)`;
+    return `CASE
+        WHEN ${emailExpr} REGEXP '[+]g[0-9]+@'
+        THEN CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(${emailExpr}, '+g', -1), '@', 1) AS UNSIGNED)
+        ELSE 0
+    END`;
+}
+
+function motherBatchRegisterRootEmailSql(alias = 'pe') {
+    return `LOWER(CONCAT(
+        SUBSTRING_INDEX(SUBSTRING_INDEX(${alias}.email, '@', 1), '+', 1),
+        '@',
+        SUBSTRING_INDEX(${alias}.email, '@', -1)
+    ))`;
+}
+
+function classifyPoolEmailFailureReason(input = {}) {
+    const raw = String(input.error
+        ?? input.message
+        ?? input.raw
+        ?? input.mother_register_last_error
+        ?? '').replace(/\s+/g, ' ').trim();
+    const text = raw.toLowerCase();
+    const failCount = Math.max(0, Number(input.failCount ?? input.mother_register_fail_count ?? 0) || 0);
+    const noPromo = Boolean(input.noPromo || input.no_promo);
+    const cooling = Boolean(input.cooling || input.mother_register_cooling);
+    const hasFailureSignal = Boolean(raw || failCount > 0 || noPromo || cooling);
+    if (!hasFailureSignal) {
+        return null;
+    }
+    const makeReason = (code, en, zh) => ({ code, en, zh, raw });
+    if (/service_restart_interrupted|restart interrupted|服务重启/.test(text)) {
+        return makeReason('SERVICE_RESTART_INTERRUPTED', 'Service restart interrupted', '服务重启中断');
+    }
+    if (/user_already_exists|already exists|already registered|邮箱已被注册|已被注册/.test(text)) {
+        return makeReason('EMAIL_ALREADY_REGISTERED', 'Email already registered', '邮箱已被注册');
+    }
+    if (/smsbower_code_limit|maximum\s+number\s+of\s+codes\s+reached|mailid.*(?:limit|上限)|可收验证码次数上限|收码上限/.test(text)) {
+        return makeReason('SMS_CODE_LIMIT_REACHED', 'SMS code limit reached', '接码验证码次数上限');
+    }
+    if (/http_auth_otp_failed|no usable code|未在超时内获取到可用邮箱验证码|本轮未收到邮箱验证码|验证码.*超时|otp.*timeout|verification code.*timeout/.test(text)) {
+        return makeReason('EMAIL_OTP_TIMEOUT', 'Email OTP timeout', '邮箱验证码超时/未收到');
+    }
+    if (/add_password_unconfirmed_after_timeout/.test(text)) {
+        return makeReason('ADD_PASSWORD_UNCONFIRMED', 'Add-password state unconfirmed', '添加密码状态未确认');
+    }
+    if (/add_password_button_not_found|not_logged_in_on_security_page|security 页面可见文本未命中|security.*not found/.test(text)) {
+        return makeReason('SECURITY_PAGE_UNAVAILABLE', 'Security page unavailable', '安全设置页不可用');
+    }
+    if (/add_password_challenge_blocked|http_auth_challenge_blocked|http_register_challenge_blocked|cloudflare|captcha|challenge-error-text|enable javascript and cookies|cf_chl|安全验证|风控/.test(text)) {
+        return makeReason('RISK_CHALLENGE_BLOCKED', 'Risk challenge blocked', '安全验证/风控拦截');
+    }
+    if (/add_password_failed|add_password|password_set|reset-password|existing_password_current_password_missing/.test(text)) {
+        return makeReason('ADD_PASSWORD_FAILED', 'Password setup failed', '设置密码失败');
+    }
+    if (/fresh_mfa_login_failed|recent_login_failed|recent_login_password_not_verified|password_not_verified|no_access_token_after_verify|全新登录/.test(text)) {
+        return makeReason('FRESH_LOGIN_VERIFY_FAILED', 'Fresh login verification failed', '全新登录/MFA 验证失败');
+    }
+    if (/no_mfa_secret|mfa_totp_secret_empty|no_mfa_link_for_export|mfa|authenticator|totp/.test(text)) {
+        return makeReason('MFA_SETUP_FAILED', 'MFA setup failed', 'MFA 设置失败');
+    }
+    if (/register_proxy_session_missing_access_token|proxy|socks|tunnel|econnreset|etimedout|econnrefused|connection|timeout|timed out|tls|ssl|代理|网络/.test(text)) {
+        return makeReason('PROXY_OR_NETWORK_FAILURE', 'Proxy or network failure', '代理或网络失败');
+    }
+    if (/register_failed|http_register|create account|sign.?up|注册失败/.test(text)) {
+        return makeReason('REGISTER_FAILED', 'Account registration failed', '账号注册失败');
+    }
+    if (/usage|rate_limit|codex|analytics|额度/.test(text)) {
+        return makeReason('USAGE_LIMIT_CHECK_FAILED', 'Usage limit check failed', 'Codex 额度检测失败');
+    }
+    if (/user_stopped|任务已停止|用户停止|stopped/.test(text)) {
+        return makeReason('USER_STOPPED', 'Task stopped by user', '用户停止任务');
+    }
+    if (noPromo) {
+        return makeReason('NO_PROMOTION', 'No 0 USD promotion', '无 0 元优惠资格');
+    }
+    if (!raw) {
+        return makeReason('FAILURE_REASON_MISSING', 'Failure reason missing', '失败原因未记录');
+    }
+    return makeReason('UNKNOWN_FAILURE', 'Unknown failure', '未分类失败');
+}
 
 let pool = null;
 let taskEventLogQueue = [];
@@ -803,6 +894,9 @@ async function ensureLegacyColumns() {
     await ensureColumn('pool_emails', 'mother_login_verified_at', 'TIMESTAMP NULL DEFAULT NULL');
     await ensureColumn('pool_emails', 'mother_register_fail_count', 'INT NOT NULL DEFAULT 0');
     await ensureColumn('pool_emails', 'mother_register_last_error', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_emails', 'mother_register_failure_code', "VARCHAR(64) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_emails', 'mother_register_failure_en', "VARCHAR(128) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_emails', 'mother_register_failure_zh', "VARCHAR(128) NOT NULL DEFAULT ''");
     await ensureColumn('pool_emails', 'mother_register_failed_at', 'TIMESTAMP NULL DEFAULT NULL');
     await ensureColumn('pool_emails', 'mother_register_cooldown_until', 'TIMESTAMP NULL DEFAULT NULL');
     await ensureColumn('pool_emails', 'codex_usage_limit_type', "VARCHAR(16) NOT NULL DEFAULT ''");
@@ -3044,7 +3138,8 @@ async function releaseAssetByIdInTransaction(connection, table, id) {
          SET in_use = 0,
              locked_at = NULL,
              locked_by = NULL
-         WHERE id = ?`,
+         WHERE id = ?
+           AND COALESCE(mother_registered, 0) = 0`,
         [Number(id)]
     );
 }
@@ -3366,6 +3461,7 @@ async function failRunningTasksAfterRestart() {
     for (const row of runningMotherTasks) {
         const email = extractMotherBatchActiveEmailFromTask(row);
         if (!email) continue;
+        const failureReason = classifyPoolEmailFailureReason({ error: 'SERVICE_RESTART_INTERRUPTED' });
         await runExecute(
             `UPDATE pool_emails
                 SET in_use = 0,
@@ -3373,11 +3469,14 @@ async function failRunningTasksAfterRestart() {
                     locked_by = NULL,
                     mother_register_fail_count = COALESCE(mother_register_fail_count, 0) + 1,
                     mother_register_last_error = 'SERVICE_RESTART_INTERRUPTED',
+                    mother_register_failure_code = ?,
+                    mother_register_failure_en = ?,
+                    mother_register_failure_zh = ?,
                     mother_register_failed_at = CURRENT_TIMESTAMP,
                     mother_register_cooldown_until = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 120 MINUTE)
               WHERE LOWER(email) = LOWER(?)
                 AND COALESCE(mother_registered, 0) = 0`,
-            [email]
+            [failureReason?.code || '', failureReason?.en || '', failureReason?.zh || '', email]
         ).catch(() => { });
     }
 
@@ -3550,6 +3649,9 @@ async function listPoolEmails() {
                 pe.pool_email_requested_at, pe.pool_email_expires_at,
                 COALESCE(pe.mother_register_fail_count, 0) AS mother_register_fail_count,
                 COALESCE(pe.mother_register_last_error, '') AS mother_register_last_error,
+                COALESCE(pe.mother_register_failure_code, '') AS mother_register_failure_code,
+                COALESCE(pe.mother_register_failure_en, '') AS mother_register_failure_en,
+                COALESCE(pe.mother_register_failure_zh, '') AS mother_register_failure_zh,
                 pe.mother_register_failed_at,
                 pe.mother_register_cooldown_until,
                 CASE WHEN pe.mother_register_cooldown_until IS NOT NULL
@@ -3574,49 +3676,74 @@ async function listPoolEmails() {
          ORDER BY pe.id ASC`
     );
 
-    return rows.map((row) => ({
-        id: row.id,
-        email: row.email,
-        has_password: Number(row.has_password || 0) === 1,
-        has_api_url: Number(row.has_api_url || 0) === 1,
-        has_oauth: Number(row.has_oauth || 0) === 1,
-        registered: Number(row.registered || 0) === 1,
-        registered_at: row.registered_at,
-        mother_registered: Number(row.mother_registered || 0) === 1,
-        mother_registered_at: row.mother_registered_at,
-        has_mother_password: Number(row.has_mother_password || 0) === 1,
-        has_mother_mfa: Number(row.has_mother_mfa || 0) === 1,
-        mother_exported: Number(row.mother_exported || 0) === 1,
-        mother_exported_at: row.mother_exported_at,
-        mother_login_verified: Number(row.mother_login_verified || 0) === 1,
-        mother_login_verified_at: row.mother_login_verified_at,
-        codex_usage_limit_type: row.codex_usage_limit_type || '',
-        codex_usage_limit_marked: Number(row.codex_usage_limit_marked || 0) === 1,
-        codex_usage_limit_checked_at: row.codex_usage_limit_checked_at,
-        split_mother: Number(row.split_mother || 0) === 1,
-        split_child: Number(row.split_child || 0) === 1,
-        split_parent_id: row.split_parent_id || null,
-        split_parent_email: row.split_parent_email || '',
-        split_index: Number(row.split_index || 0),
-        split_created_at: row.split_created_at,
-        split_child_count: Number(row.split_child_count || 0),
-        product_success: Number(row.product_success || 0) === 1,
-        product_success_at: row.product_success_at,
-        no_promo: Number(row.no_promo || 0) === 1,
-        no_promo_at: row.no_promo_at,
-        has_plus: Number(row.has_plus || 0) === 1,
-        in_use: Number(row.in_use || 0) === 1,
-        locked_at: row.locked_at,
-        pool_email_source: row.pool_email_source || '',
-        pool_email_requested_at: row.pool_email_requested_at,
-        pool_email_expires_at: row.pool_email_expires_at,
-        mother_register_fail_count: Number(row.mother_register_fail_count || 0),
-        mother_register_last_error: row.mother_register_last_error || '',
-        mother_register_failed_at: row.mother_register_failed_at,
-        mother_register_cooldown_until: row.mother_register_cooldown_until,
-        mother_register_cooling: Number(row.mother_register_cooling || 0) === 1,
-        created_at: row.created_at
-    }));
+    return rows.map((row) => {
+        const motherRegisterFailCount = Number(row.mother_register_fail_count || 0);
+        const noPromo = Number(row.no_promo || 0) === 1;
+        const motherRegisterCooling = Number(row.mother_register_cooling || 0) === 1;
+        const hasFailureSignal = motherRegisterFailCount > 0
+            || noPromo
+            || motherRegisterCooling
+            || Boolean(String(row.mother_register_last_error || '').trim());
+        const fallbackFailureReason = classifyPoolEmailFailureReason({
+            error: row.mother_register_last_error || '',
+            failCount: motherRegisterFailCount,
+            noPromo,
+            cooling: motherRegisterCooling
+        });
+        const failureReasonCode = hasFailureSignal ? String(row.mother_register_failure_code || fallbackFailureReason?.code || '').trim() : '';
+        const failureReasonEn = hasFailureSignal ? String(row.mother_register_failure_en || fallbackFailureReason?.en || '').trim() : '';
+        const failureReasonZh = hasFailureSignal ? String(row.mother_register_failure_zh || fallbackFailureReason?.zh || '').trim() : '';
+        return {
+            id: row.id,
+            email: row.email,
+            has_password: Number(row.has_password || 0) === 1,
+            has_api_url: Number(row.has_api_url || 0) === 1,
+            has_oauth: Number(row.has_oauth || 0) === 1,
+            registered: Number(row.registered || 0) === 1,
+            registered_at: row.registered_at,
+            mother_registered: Number(row.mother_registered || 0) === 1,
+            mother_registered_at: row.mother_registered_at,
+            has_mother_password: Number(row.has_mother_password || 0) === 1,
+            has_mother_mfa: Number(row.has_mother_mfa || 0) === 1,
+            mother_exported: Number(row.mother_exported || 0) === 1,
+            mother_exported_at: row.mother_exported_at,
+            mother_login_verified: Number(row.mother_login_verified || 0) === 1,
+            mother_login_verified_at: row.mother_login_verified_at,
+            codex_usage_limit_type: row.codex_usage_limit_type || '',
+            codex_usage_limit_marked: Number(row.codex_usage_limit_marked || 0) === 1,
+            codex_usage_limit_checked_at: row.codex_usage_limit_checked_at,
+            split_mother: Number(row.split_mother || 0) === 1,
+            split_child: Number(row.split_child || 0) === 1,
+            split_parent_id: row.split_parent_id || null,
+            split_parent_email: row.split_parent_email || '',
+            split_index: Number(row.split_index || 0),
+            split_created_at: row.split_created_at,
+            split_child_count: Number(row.split_child_count || 0),
+            product_success: Number(row.product_success || 0) === 1,
+            product_success_at: row.product_success_at,
+            no_promo: noPromo,
+            no_promo_at: row.no_promo_at,
+            has_plus: Number(row.has_plus || 0) === 1,
+            in_use: Number(row.in_use || 0) === 1,
+            locked_at: row.locked_at,
+            pool_email_source: row.pool_email_source || '',
+            pool_email_requested_at: row.pool_email_requested_at,
+            pool_email_expires_at: row.pool_email_expires_at,
+            mother_register_fail_count: motherRegisterFailCount,
+            mother_register_last_error: row.mother_register_last_error || '',
+            mother_register_failure_code: failureReasonCode,
+            mother_register_failure_en: failureReasonEn,
+            mother_register_failure_zh: failureReasonZh,
+            failure_reason_code: failureReasonCode,
+            failure_reason_en: failureReasonEn,
+            failure_reason_zh: failureReasonZh,
+            failure_reason_raw: row.mother_register_last_error || '',
+            mother_register_failed_at: row.mother_register_failed_at,
+            mother_register_cooldown_until: row.mother_register_cooldown_until,
+            mother_register_cooling: motherRegisterCooling,
+            created_at: row.created_at
+        };
+    });
 }
 
 async function getPoolEmailCredentials(id) {
@@ -3650,9 +3777,7 @@ async function listMotherBatchCredentialExportRows(ids = []) {
     const where = [
         'is_active = 1',
         'COALESCE(mother_registered, 0) = 1',
-        'COALESCE(mother_login_verified, 0) = 1',
-        "LENGTH(TRIM(COALESCE(mother_password, ''))) > 0",
-        "LENGTH(TRIM(COALESCE(mother_mfa_link, ''))) > 0"
+        "LENGTH(TRIM(COALESCE(mother_password, ''))) > 0"
     ];
     const params = [];
     if (normalizedIds.length > 0) {
@@ -3791,7 +3916,7 @@ async function syncMonthlyMotherAccountsToSubPool(filter = {}) {
         'pe.is_active = 1',
         'COALESCE(pe.mother_registered, 0) = 1',
         'COALESCE(pe.mother_login_verified, 0) = 1',
-        "LOWER(TRIM(COALESCE(pe.codex_usage_limit_type, ''))) = 'monthly'",
+        "(LOWER(TRIM(COALESCE(pe.codex_usage_limit_type, ''))) = 'monthly' OR (LOWER(TRIM(COALESCE(pe.codex_usage_limit_type, ''))) = '' AND COALESCE(pe.codex_usage_limit_marked, 0) = 0))",
         "LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0",
         "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0"
     ];
@@ -4525,6 +4650,9 @@ async function clearPoolEmailMotherCooldown(ids = []) {
             `UPDATE pool_emails
                 SET mother_register_fail_count = 0,
                     mother_register_last_error = '',
+                    mother_register_failure_code = '',
+                    mother_register_failure_en = '',
+                    mother_register_failure_zh = '',
                     mother_register_failed_at = NULL,
                     mother_register_cooldown_until = NULL,
                     in_use = 0,
@@ -4837,8 +4965,29 @@ async function listMotherBatchRegisterAvailablePoolEmailIds(limit = 10000) {
     const lockStaleThreshold = new Date(Date.now() - POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS);
     const maxRows = Math.max(1, Math.min(100000, Math.floor(Number(limit) || 10000)));
     const resourceExpr = "COALESCE(NULLIF(pe.code_resource_key, ''), SHA2(TRIM(pe.password), 256))";
+    const usedResourceExpr = "COALESCE(NULLIF(used.code_resource_key, ''), SHA2(TRIM(used.password), 256))";
+    const aliasRankExpr = motherBatchRegisterAliasRankSql('pe');
+    const rootEmailExpr = motherBatchRegisterRootEmailSql('pe');
+    const queryLimit = Math.min(
+        100000,
+        Math.max(maxRows, maxRows * (MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE + 2))
+    );
     const rows = await runQuery(
-        `SELECT pe.id
+        `SELECT pe.id,
+                ${resourceExpr} AS code_resource_key,
+                (
+                    SELECT COUNT(*)
+                      FROM pool_emails used
+                     WHERE used.is_active = 1
+                       AND COALESCE(used.no_promo, 0) = 0
+                       AND ${usedResourceExpr} = ${resourceExpr}
+                       AND (
+                            COALESCE(used.mother_registered, 0) = 1
+                            OR COALESCE(used.mother_register_fail_count, 0) > 0
+                       )
+                ) AS used_count,
+                ${aliasRankExpr} AS alias_rank,
+                ${rootEmailExpr} AS root_email
            FROM pool_emails pe
            LEFT JOIN pool_email_code_resource_locks crl
              ON crl.resource_key = ${resourceExpr}
@@ -4847,14 +4996,48 @@ async function listMotherBatchRegisterAvailablePoolEmailIds(limit = 10000) {
             AND COALESCE(pe.mother_registered, 0) = 0
             AND COALESCE(pe.no_promo, 0) = 0
             AND (LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%')
+            AND NOT (
+                COALESCE(pe.registered, 0) = 1
+                AND LENGTH(TRIM(COALESCE(pe.mother_password, ''))) = 0
+                AND LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) = 0
+                AND COALESCE(pe.mother_login_verified, 0) = 0
+            )
             AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
             AND (pe.mother_register_cooldown_until IS NULL OR pe.mother_register_cooldown_until < CURRENT_TIMESTAMP)
             AND crl.resource_key IS NULL
-          ORDER BY COALESCE(pe.mother_register_fail_count, 0) ASC, pe.id ASC
-          LIMIT ${maxRows}`,
+          ORDER BY alias_rank ASC,
+                   COALESCE(pe.mother_register_fail_count, 0) ASC,
+                   root_email ASC,
+                   pe.id ASC
+          LIMIT ${queryLimit}`,
         [lockStaleThreshold, staleThreshold]
     );
-    return rows.map((row) => Number(row.id)).filter((id) => Number.isInteger(id) && id > 0);
+    const remainingByResource = new Map();
+    const ids = [];
+    for (const row of rows) {
+        const id = Number(row.id);
+        if (!Number.isInteger(id) || id <= 0) {
+            continue;
+        }
+        const resourceKey = String(row.code_resource_key || '').trim() || `pool-email:${id}`;
+        if (!remainingByResource.has(resourceKey)) {
+            const usedCount = Math.max(0, Math.floor(Number(row.used_count || 0) || 0));
+            remainingByResource.set(
+                resourceKey,
+                Math.max(0, MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE - usedCount)
+            );
+        }
+        const remaining = Number(remainingByResource.get(resourceKey) || 0);
+        if (remaining <= 0) {
+            continue;
+        }
+        ids.push(id);
+        remainingByResource.set(resourceKey, remaining - 1);
+        if (ids.length >= maxRows) {
+            break;
+        }
+    }
+    return ids;
 }
 
 async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], options = {}) {
@@ -4876,13 +5059,21 @@ async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], opti
     const reservationOwner = `${ownerPrefix}:${Date.now().toString(36)}:${crypto.randomBytes(3).toString('hex')}`.slice(0, 64);
     const lockStaleThreshold = new Date(Date.now() - POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS);
     const resourceExpr = "COALESCE(NULLIF(pe.code_resource_key, ''), SHA2(TRIM(pe.password), 256))";
+    const usedResourceExpr = "COALESCE(NULLIF(used.code_resource_key, ''), SHA2(TRIM(used.password), 256))";
+    const aliasRankExpr = motherBatchRegisterAliasRankSql('pe');
+    const rootEmailExpr = motherBatchRegisterRootEmailSql('pe');
 
     await releaseStalePoolEmailCodeResourceLocks().catch(() => 0);
 
     for (let attempt = 0; attempt < 20; attempt += 1) {
         const candidates = await runQuery(
             `SELECT pe.id, pe.email, pe.password, pe.registered,
-                    ${resourceExpr} AS code_resource_key
+                    COALESCE(pe.mother_password, '') AS mother_password,
+                    COALESCE(pe.mother_mfa_link, '') AS mother_mfa_link,
+                    COALESCE(pe.mother_login_verified, 0) AS mother_login_verified,
+                    ${resourceExpr} AS code_resource_key,
+                    ${aliasRankExpr} AS alias_rank,
+                    ${rootEmailExpr} AS root_email
                FROM pool_emails pe
                LEFT JOIN pool_email_code_resource_locks crl
                  ON crl.resource_key = ${resourceExpr}
@@ -4891,14 +5082,34 @@ async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], opti
                 AND COALESCE(pe.mother_registered, 0) = 0
                 AND COALESCE(pe.no_promo, 0) = 0
                 AND (LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%')
+                AND NOT (
+                    COALESCE(pe.registered, 0) = 1
+                    AND LENGTH(TRIM(COALESCE(pe.mother_password, ''))) = 0
+                    AND LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) = 0
+                    AND COALESCE(pe.mother_login_verified, 0) = 0
+                )
                 AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
                 AND (pe.mother_register_cooldown_until IS NULL OR pe.mother_register_cooldown_until < CURRENT_TIMESTAMP)
                 AND crl.resource_key IS NULL
+                AND (
+                    SELECT COUNT(*)
+                      FROM pool_emails used
+                     WHERE used.is_active = 1
+                       AND COALESCE(used.no_promo, 0) = 0
+                       AND ${usedResourceExpr} = ${resourceExpr}
+                       AND (
+                            COALESCE(used.mother_registered, 0) = 1
+                            OR COALESCE(used.mother_register_fail_count, 0) > 0
+                       )
+                ) < ?
                 ${allowedSql}
                 ${excludedSql}
-              ORDER BY COALESCE(pe.mother_register_fail_count, 0) ASC, pe.id ASC
+              ORDER BY alias_rank ASC,
+                       COALESCE(pe.mother_register_fail_count, 0) ASC,
+                       root_email ASC,
+                       pe.id ASC
               LIMIT 1`,
-            [lockStaleThreshold, staleThreshold, ...allowedPoolEmailIds, ...excludedPoolEmailIds]
+            [lockStaleThreshold, staleThreshold, MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE, ...allowedPoolEmailIds, ...excludedPoolEmailIds]
         );
         const candidate = candidates[0];
         if (!candidate) {
@@ -4949,6 +5160,9 @@ async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], opti
             email: candidate.email,
             password: candidate.password || '',
             registered: Number(candidate.registered || 0) === 1,
+            motherPassword: candidate.mother_password || '',
+            motherMfaLink: candidate.mother_mfa_link || '',
+            motherLoginVerified: Number(candidate.mother_login_verified || 0) === 1,
             codeResourceKey
         };
     }
@@ -4985,6 +5199,7 @@ async function markPoolEmailMotherBatchFailure(input = {}) {
     }
     const rawError = String(input.error || input.message || '').replace(/\s+/g, ' ').trim();
     const errorText = rawError.slice(0, 255);
+    const failureReason = classifyPoolEmailFailureReason({ error: rawError });
     const cooldownMinutes = Math.max(
         1,
         Math.min(24 * 60, Math.floor(Number(input.cooldownMinutes) || getMotherBatchFailureCooldownMinutes(rawError)))
@@ -4993,13 +5208,23 @@ async function markPoolEmailMotherBatchFailure(input = {}) {
         `UPDATE pool_emails
          SET mother_register_fail_count = COALESCE(mother_register_fail_count, 0) + 1,
              mother_register_last_error = ?,
+             mother_register_failure_code = ?,
+             mother_register_failure_en = ?,
+             mother_register_failure_zh = ?,
              mother_register_failed_at = CURRENT_TIMESTAMP,
              mother_register_cooldown_until = TIMESTAMPADD(MINUTE, ?, CURRENT_TIMESTAMP),
              in_use = 0,
              locked_at = NULL,
              locked_by = NULL
          WHERE id = ?`,
-        [errorText, cooldownMinutes, id]
+        [
+            errorText,
+            String(failureReason?.code || '').slice(0, 64),
+            String(failureReason?.en || '').slice(0, 128),
+            String(failureReason?.zh || '').slice(0, 128),
+            cooldownMinutes,
+            id
+        ]
     );
     await releasePoolEmailCodeResourceLockForTarget({ id }).catch(() => 0);
     const expiredCleanup = await cleanupExpiredSmsbowerPoolEmails({ ids: [id] }).catch(() => ({ deleted: 0 }));
@@ -5058,18 +5283,89 @@ async function markPoolEmailRegistered(id) {
     );
 }
 
+async function markPoolEmailMotherBatchCheckpoint(input = {}) {
+    const id = Number(input.id || input.poolEmailId || 0);
+    const email = String(input.email || '').trim();
+    if (!id && !email) {
+        return 0;
+    }
+
+    const password = String(input.password || '').trim();
+    const mfaLink = String(input.mfaLink || input.mfa_link || '').trim();
+    const registered = Boolean(input.registered || password || mfaLink || input.loginVerified);
+    const loginVerified = Boolean(input.loginVerified);
+    const usageLimitType = String(input.usageLimitType || '').trim().toLowerCase().slice(0, 16);
+    const hasUsageLimitType = usageLimitType.length > 0;
+    const hasUsageLimitMarked = Object.prototype.hasOwnProperty.call(input, 'usageLimitMarked');
+
+    const sets = [];
+    const params = [];
+    if (registered) {
+        sets.push('registered = 1');
+        sets.push('registered_at = COALESCE(registered_at, CURRENT_TIMESTAMP)');
+    }
+    if (password) {
+        sets.push('mother_password = ?');
+        params.push(password.slice(0, 255));
+    }
+    if (mfaLink) {
+        sets.push('mother_mfa_link = ?');
+        params.push(mfaLink);
+    }
+    if (loginVerified) {
+        sets.push('mother_login_verified = 1');
+        sets.push('mother_login_verified_at = COALESCE(mother_login_verified_at, CURRENT_TIMESTAMP)');
+    }
+    if (hasUsageLimitType) {
+        sets.push('codex_usage_limit_type = ?');
+        params.push(usageLimitType);
+        sets.push('codex_usage_limit_checked_at = CURRENT_TIMESTAMP');
+    }
+    if (hasUsageLimitMarked) {
+        sets.push('codex_usage_limit_marked = ?');
+        params.push(input.usageLimitMarked ? 1 : 0);
+        if (!hasUsageLimitType) {
+            sets.push('codex_usage_limit_checked_at = CURRENT_TIMESTAMP');
+        }
+    }
+
+    if (sets.length <= 0) {
+        return 0;
+    }
+
+    const result = await runExecute(
+        id
+            ? `UPDATE pool_emails SET ${sets.join(', ')} WHERE id = ?`
+            : `UPDATE pool_emails SET ${sets.join(', ')} WHERE LOWER(email) = LOWER(?)`,
+        [...params, id || email]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
 async function markPoolEmailMotherBatchResult(input = {}) {
     const id = Number(input.id || input.poolEmailId || 0);
     const email = String(input.email || '').trim();
     if (!id && !email) {
         return 0;
     }
-    const limitType = String(input.usageLimitType || '').trim().toLowerCase().slice(0, 16);
+    const passwordValue = String(input.password || '').slice(0, 255);
+    const mfaLinkValue = String(input.mfaLink || '');
+    const rawLimitType = String(input.usageLimitType || '').trim().toLowerCase().slice(0, 16);
     const marked = input.usageLimitMarked ? 1 : 0;
     const loginVerified = input.loginVerified ? 1 : 0;
+    // 当前默认会跳过 Codex analytics 用量判断；这种情况下已完成
+    // 随机密码 + MFA + 全新登录验证的账号应进入子号号池，按 monthly 处理。
+    const limitType = rawLimitType || (
+        loginVerified === 1
+        && marked !== 1
+        && passwordValue
+        && mfaLinkValue
+            ? 'monthly'
+            : ''
+    );
     const params = [
-        String(input.password || '').slice(0, 255),
-        String(input.mfaLink || ''),
+        passwordValue,
+        mfaLinkValue,
         loginVerified,
         loginVerified,
         limitType,
@@ -5092,6 +5388,9 @@ async function markPoolEmailMotherBatchResult(input = {}) {
                      codex_usage_limit_checked_at = CURRENT_TIMESTAMP,
                      mother_register_fail_count = 0,
                      mother_register_last_error = '',
+                     mother_register_failure_code = '',
+                     mother_register_failure_en = '',
+                     mother_register_failure_zh = '',
                      mother_register_failed_at = NULL,
                      mother_register_cooldown_until = NULL,
                      registered = 1,
@@ -5114,6 +5413,9 @@ async function markPoolEmailMotherBatchResult(input = {}) {
                      codex_usage_limit_checked_at = CURRENT_TIMESTAMP,
                      mother_register_fail_count = 0,
                      mother_register_last_error = '',
+                     mother_register_failure_code = '',
+                     mother_register_failure_en = '',
+                     mother_register_failure_zh = '',
                      mother_register_failed_at = NULL,
                      mother_register_cooldown_until = NULL,
                      registered = 1,
@@ -5165,15 +5467,29 @@ async function markPoolEmailNoPromo(emailOrId) {
     }
     const numeric = Number(emailOrId);
     const isId = Number.isFinite(numeric) && numeric > 0;
+    const failureReason = classifyPoolEmailFailureReason({ noPromo: true });
     const result = await runExecute(
         isId
             ? `UPDATE pool_emails
-                 SET no_promo = 1, no_promo_at = CURRENT_TIMESTAMP
+                 SET no_promo = 1,
+                     no_promo_at = CURRENT_TIMESTAMP,
+                     mother_register_failure_code = CASE WHEN COALESCE(mother_register_failure_code, '') = '' THEN ? ELSE mother_register_failure_code END,
+                     mother_register_failure_en = CASE WHEN COALESCE(mother_register_failure_en, '') = '' THEN ? ELSE mother_register_failure_en END,
+                     mother_register_failure_zh = CASE WHEN COALESCE(mother_register_failure_zh, '') = '' THEN ? ELSE mother_register_failure_zh END
                WHERE id = ?`
             : `UPDATE pool_emails
-                 SET no_promo = 1, no_promo_at = CURRENT_TIMESTAMP
+                 SET no_promo = 1,
+                     no_promo_at = CURRENT_TIMESTAMP,
+                     mother_register_failure_code = CASE WHEN COALESCE(mother_register_failure_code, '') = '' THEN ? ELSE mother_register_failure_code END,
+                     mother_register_failure_en = CASE WHEN COALESCE(mother_register_failure_en, '') = '' THEN ? ELSE mother_register_failure_en END,
+                     mother_register_failure_zh = CASE WHEN COALESCE(mother_register_failure_zh, '') = '' THEN ? ELSE mother_register_failure_zh END
                WHERE LOWER(email) = LOWER(?)`,
-        [isId ? numeric : String(emailOrId).trim()]
+        [
+            String(failureReason?.code || '').slice(0, 64),
+            String(failureReason?.en || '').slice(0, 128),
+            String(failureReason?.zh || '').slice(0, 128),
+            isId ? numeric : String(emailOrId).trim()
+        ]
     );
     return Number(result?.affectedRows || 0);
 }
@@ -6388,6 +6704,7 @@ module.exports = {
     releasePoolEmailReservation,
     touchPoolEmailReservation,
     markPoolEmailRegistered,
+    markPoolEmailMotherBatchCheckpoint,
     markPoolEmailMotherBatchResult,
     markPoolEmailProductSuccessByEmail,
     markPoolEmailNoPromo,

@@ -301,7 +301,7 @@ def _payload_points_to_password_step(payload: Any) -> bool:
 
 
 def _prefer_register_password_before_email_otp() -> bool:
-    value = str(os.environ.get("PPLUS_REGISTER_PASSWORD_BEFORE_EMAIL_OTP", "1") or "").strip().lower()
+    value = str(os.environ.get("PPLUS_REGISTER_PASSWORD_BEFORE_EMAIL_OTP") or "1").strip().lower()
     return value not in {"0", "false", "no", "off"}
 
 
@@ -314,7 +314,10 @@ def _payload_allows_register_password_before_email_otp(payload: Any) -> bool:
     # “Continue with password / 使用密码继续”路径尝试设置密码，然后再提交 OTP。
     # 实测有些注册会话 payload 会标成 passwordless_login，但页面路径仍可进入
     # /create-account/password；因此不能只限定 passwordless_signup。
-    return bool(page_type == "email_otp_verification" and ("email-verification" in continue_url or not continue_url))
+    return bool(
+        page_type == "email_otp_verification"
+        or "email-verification" in continue_url
+    )
 
 
 def _build_after_page_payload(*, url: str) -> dict[str, Any]:
@@ -1459,7 +1462,7 @@ async def run_chatgpt_http_register(
             trace.write(
                 {
                     "ts": _iso_now(),
-                    "stage": "http_register_password_before_otp_fallback_to_otp",
+                    "stage": "http_register_password_before_otp_required_failed",
                     "reason": password_before_email_otp_fallback_reason,
                     "continueUrl": _sanitize_url_for_log(email_continue_url or original_email_continue_url),
                     "pageType": _extract_auth_page_type(email_payload),
@@ -1467,12 +1470,21 @@ async def run_chatgpt_http_register(
                     "hints": _collect_auth_step_hints(email_payload),
                 }
             )
-            if not isinstance(email_payload, dict) or not email_payload:
-                email_payload = original_email_payload
-            if not email_continue_url:
-                email_continue_url = original_email_continue_url
-            last_known_url = email_continue_url or last_known_url
+            return _build_result(
+                success=False,
+                stage="submit_password_before_email_otp",
+                error_code="password_before_email_otp_required",
+                message="HTTP 注册失败：必须在邮箱验证码前选择“使用密码继续”并完成密码设置。",
+                trace_path=trace.path,
+                extra={
+                    "storageStatePath": output_path,
+                    "continueUrl": email_continue_url or original_email_continue_url,
+                    "passwordBeforeEmailOtp": False,
+                    "passwordBeforeEmailOtpReason": password_before_email_otp_fallback_reason,
+                },
+            )
 
+        email_otp_completed_before_password = False
         if not password_before_email_otp_completed:
             email_otp_result = await _submit_http_otp_if_required(
                 request_ctx=request_ctx,
@@ -1508,6 +1520,7 @@ async def run_chatgpt_http_register(
                 else:
                     email_payload = {}
                 last_known_url = email_continue_url or last_known_url
+                email_otp_completed_before_password = True
                 await _report_http_stage(
                     stageReporter,
                     stage="email_otp_completed",
@@ -1520,6 +1533,29 @@ async def run_chatgpt_http_register(
         needs_password_step = _payload_points_to_password_step(final_payload)
         if password_before_email_otp_completed:
             needs_password_step = False
+        if needs_password_step and email_otp_completed_before_password:
+            trace.write(
+                {
+                    "ts": _iso_now(),
+                    "stage": "http_register_password_after_otp_blocked",
+                    "reason": "password_must_be_set_before_email_otp",
+                    "continueUrl": _sanitize_url_for_log(final_continue_url),
+                    "pageType": _extract_auth_page_type(final_payload),
+                    "hints": _collect_auth_step_hints(final_payload),
+                }
+            )
+            return _build_result(
+                success=False,
+                stage="submit_password_after_email_otp",
+                error_code="password_after_email_otp_not_allowed",
+                message="HTTP 注册失败：当前流程不再支持邮箱验证码注册完成后补设置密码。",
+                trace_path=trace.path,
+                extra={
+                    "storageStatePath": output_path,
+                    "continueUrl": final_continue_url,
+                    "passwordBeforeEmailOtp": False,
+                },
+            )
         if _payload_points_to_about_you(final_payload) or (final_continue_url and "/about-you" in final_continue_url.lower()):
             needs_password_step = False
             if not password_before_email_otp_completed:
@@ -1587,8 +1623,9 @@ async def run_chatgpt_http_register(
             await _report_http_stage(
                 stageReporter,
                 stage="password_submitted",
-                step_name="密码设置完成",
+                step_name="密码设置完成，等待邮箱 OTP",
                 current_url=final_continue_url,
+                detail="before_email_otp",
             )
         elif not password_before_email_otp_completed:
             await _report_http_stage(

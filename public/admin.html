@@ -3150,6 +3150,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         <input type="checkbox" id="mother_batch_auto_request_api" style="width:16px; height:16px;">
                         邮箱不足自动请求API（每次1个）
                     </label>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="不勾选时只完成：提邮箱 -> 注册账号 -> 使用密码继续 -> 输入验证码注册 -> 注册完毕；勾选后注册完毕再添加 Authenticator MFA 并验证可登录">
+                        <input type="checkbox" id="mother_batch_enable_mfa" style="width:16px; height:16px;">
+                        注册后添加 MFA 并验登
+                    </label>
                     <button type="button" class="btn btn-success" onclick="startMotherBatchRegister(this, 'auto')">
                         <i data-lucide="play"></i>
                         母号批量注册
@@ -3164,7 +3168,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </button>
                     <button type="button" class="btn btn-success" onclick="exportMotherBatchCredentials(this)">
                         <i data-lucide="download"></i>
-                        导出选中邮箱--密码--MFA
+                        导出选中邮箱--密码--MFA(可空)
                     </button>
                 </div>
                 <div class="form-group" style="margin-top: 16px;">
@@ -3359,7 +3363,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <div style="width:100%; height:8px; background: rgba(255, 255, 255, 0.05); border-radius:4px; overflow:hidden;">
                         <div id="mother_batch_register_bar" style="width:0%; height:100%; background:linear-gradient(90deg, var(--accent), #14b8a6); transition:width .3s ease;"></div>
                     </div>
-                    <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">链路：邮箱 API 取码 → HTTP 注册 → 设置 12 位随机字母数字密码 → 开启 Authenticator MFA → 全新登录态验证密码+MFA → Codex analytics 周/月额度判断；导出格式为 邮箱--密码--MFA链接。</p>
+                    <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">链路：提邮箱 → 注册账号 → 使用密码继续 → 输入邮箱验证码注册 → 注册完毕；“注册后添加 MFA 并验登”勾选后，会在注册完毕后继续开启 Authenticator MFA 并验证可登录。导出格式为 邮箱--密码--MFA链接（未添加 MFA 时第三列为空）。</p>
                 </div>
             </div>
             <div class="panel">
@@ -3415,6 +3419,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <th style="min-width:220px;">邮箱</th>
                                 <th width="120px" style="text-align:center">认证方式</th>
                                 <th width="130px" style="text-align:center">注册状态</th>
+                                <th width="210px" style="text-align:center">失败标注 / Failure Reason</th>
                                 <th width="140px" style="text-align:center">成品状态</th>
                                 <th width="110px" style="text-align:center">占用</th>
                                 <th width="200px">注册时间</th>
@@ -4908,6 +4913,104 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 .replace(/"/g, '&quot;');
         }
 
+        function classifyPoolEmailFailureReason(row = {}) {
+            const raw = String(row.mother_register_last_error || row.last_error || row.error || '').trim();
+            const text = raw.toLowerCase();
+            const failCount = Math.max(0, Number(row.mother_register_fail_count || row.failureCount || 0));
+            const isCooling = Boolean(row.mother_register_cooling);
+            const hasFailureSignal = failCount > 0 || isCooling || raw || row.no_promo;
+            if (!hasFailureSignal) {
+                return null;
+            }
+
+            const makeReason = (code, en, zh, tone = 'warning') => ({ code, en, zh, tone, raw });
+            const backendCode = String(row.failure_reason_code || row.mother_register_failure_code || '').trim();
+            const backendEn = String(row.failure_reason_en || row.mother_register_failure_en || '').trim();
+            const backendZh = String(row.failure_reason_zh || row.mother_register_failure_zh || '').trim();
+            if (backendCode || backendEn || backendZh) {
+                return makeReason(
+                    backendCode || 'UNKNOWN_FAILURE',
+                    backendEn || 'Unknown failure',
+                    backendZh || '未分类失败',
+                    backendCode === 'NO_PROMOTION' ? 'danger' : 'warning'
+                );
+            }
+            if (/service_restart_interrupted|restart interrupted|服务重启/.test(text)) {
+                return makeReason('SERVICE_RESTART_INTERRUPTED', 'Service restart interrupted', '服务重启中断');
+            }
+            if (/user_already_exists|already exists|already registered|邮箱已被注册|已被注册/.test(text)) {
+                return makeReason('EMAIL_ALREADY_REGISTERED', 'Email already registered', '邮箱已被注册');
+            }
+            if (/smsbower_code_limit|maximum\s+number\s+of\s+codes\s+reached|mailid.*(?:limit|上限)|可收验证码次数上限|收码上限/.test(text)) {
+                return makeReason('SMS_CODE_LIMIT_REACHED', 'SMS code limit reached', '接码验证码次数上限');
+            }
+            if (/http_auth_otp_failed|no usable code|未在超时内获取到可用邮箱验证码|本轮未收到邮箱验证码|验证码.*超时|otp.*timeout|verification code.*timeout/.test(text)) {
+                return makeReason('EMAIL_OTP_TIMEOUT', 'Email OTP timeout', '邮箱验证码超时/未收到');
+            }
+            if (/add_password_unconfirmed_after_timeout/.test(text)) {
+                return makeReason('ADD_PASSWORD_UNCONFIRMED', 'Add-password state unconfirmed', '添加密码状态未确认');
+            }
+            if (/add_password_button_not_found|not_logged_in_on_security_page|security 页面可见文本未命中|security.*not found/.test(text)) {
+                return makeReason('SECURITY_PAGE_UNAVAILABLE', 'Security page unavailable', '安全设置页不可用');
+            }
+            if (/add_password_challenge_blocked|http_auth_challenge_blocked|http_register_challenge_blocked|cloudflare|captcha|challenge-error-text|enable javascript and cookies|cf_chl|安全验证|风控/.test(text)) {
+                return makeReason('RISK_CHALLENGE_BLOCKED', 'Risk challenge blocked', '安全验证/风控拦截');
+            }
+            if (/add_password_failed|add_password|password_set|reset-password|existing_password_current_password_missing/.test(text)) {
+                return makeReason('ADD_PASSWORD_FAILED', 'Password setup failed', '设置密码失败');
+            }
+            if (/fresh_mfa_login_failed|recent_login_failed|recent_login_password_not_verified|password_not_verified|no_access_token_after_verify|全新登录/.test(text)) {
+                return makeReason('FRESH_LOGIN_VERIFY_FAILED', 'Fresh login verification failed', '全新登录/MFA 验证失败');
+            }
+            if (/no_mfa_secret|mfa_totp_secret_empty|no_mfa_link_for_export|mfa|authenticator|totp/.test(text)) {
+                return makeReason('MFA_SETUP_FAILED', 'MFA setup failed', 'MFA 设置失败');
+            }
+            if (/register_proxy_session_missing_access_token|proxy|socks|tunnel|econnreset|etimedout|econnrefused|connection|timeout|timed out|tls|ssl|代理|网络/.test(text)) {
+                return makeReason('PROXY_OR_NETWORK_FAILURE', 'Proxy or network failure', '代理或网络失败');
+            }
+            if (/register_failed|http_register|create account|sign.?up|注册失败/.test(text)) {
+                return makeReason('REGISTER_FAILED', 'Account registration failed', '账号注册失败');
+            }
+            if (/usage|rate_limit|codex|analytics|额度/.test(text)) {
+                return makeReason('USAGE_LIMIT_CHECK_FAILED', 'Usage limit check failed', 'Codex 额度检测失败');
+            }
+            if (/user_stopped|任务已停止|用户停止|stopped/.test(text)) {
+                return makeReason('USER_STOPPED', 'Task stopped by user', '用户停止任务');
+            }
+            if (row.no_promo) {
+                return makeReason('NO_PROMOTION', 'No 0 USD promotion', '无 0 元优惠资格', 'danger');
+            }
+            if (!raw) {
+                return makeReason('FAILURE_REASON_MISSING', 'Failure reason missing', '失败原因未记录');
+            }
+            return makeReason('UNKNOWN_FAILURE', 'Unknown failure', '未分类失败');
+        }
+
+        function renderPoolEmailFailureReason(row = {}) {
+            const reason = classifyPoolEmailFailureReason(row);
+            if (!reason) {
+                return '<span style="color: var(--text-dim);">-</span>';
+            }
+            const failCount = Math.max(0, Number(row.mother_register_fail_count || 0));
+            const title = [
+                `${reason.en} / ${reason.zh}`,
+                reason.code ? `code=${reason.code}` : '',
+                failCount ? `失败次数：${failCount}` : '',
+                reason.raw ? `原始错误：${reason.raw}` : ''
+            ].filter(Boolean).join('；');
+            const badgeClass = reason.tone === 'danger' ? 'status-failed' : 'status-warning';
+            const rawPreview = reason.raw && reason.code === 'UNKNOWN_FAILURE'
+                ? `<div style="margin-top:4px;font-size:11px;color:var(--text-dim);word-break:break-word;">${escapeHtml(reason.raw.length > 72 ? `${reason.raw.slice(0, 72)}...` : reason.raw)}</div>`
+                : '';
+            return `
+                <div title="${escapeHtml(title)}" style="display:flex;flex-direction:column;align-items:center;gap:4px;line-height:1.35;">
+                    <span class="status-badge ${badgeClass}" style="justify-content:center;">${escapeHtml(reason.en)}</span>
+                    <span style="font-size:12px;color:var(--text-secondary);">${escapeHtml(reason.zh)}</span>
+                    <code style="font-size:10px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(reason.code)}</code>
+                    ${rawPreview}
+                </div>`;
+        }
+
         function normalizeUpdateStatus(raw = {}) {
             const value = raw && typeof raw === 'object' ? raw : {};
             return {
@@ -5919,6 +6022,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const productBadge = row.product_success
                     ? `<span class="status-badge status-success" title="Plus 成功时间：${escapeHtml(productSuccessAt || '-')}">Plus</span>`
                     : '<span class="status-badge" style="opacity:.78;">可使用</span>';
+                const failureReasonCell = renderPoolEmailFailureReason(row);
                 const lockBadge = row.in_use
                     ? '<span class="status-badge" style="background:rgba(245,158,11,0.15);color:#f59e0b;">占用中</span>'
                     : '<span class="status-badge" style="opacity:.78;">空闲</span>';
@@ -5954,6 +6058,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <td><code>${safeEmail}</code></td>
                     <td style="text-align:center">${pwdCell}</td>
                     <td style="text-align:center">${regBadge}</td>
+                    <td style="text-align:center">${failureReasonCell}</td>
                     <td style="text-align:center">${productBadge}</td>
                     <td style="text-align:center">${lockBadge}</td>
                     <td>${escapeHtml(regAt)}</td>
@@ -6575,10 +6680,11 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             const concurrencyInput = document.getElementById('mother_batch_register_concurrency');
             const concurrency = Math.max(1, Math.min(20, parseInt(concurrencyInput?.value, 10) || 1));
             const autoAcquireEmailApi = normalizedMode === 'auto' && Boolean(document.getElementById('mother_batch_auto_request_api')?.checked);
+            const enableMfa = Boolean(document.getElementById('mother_batch_enable_mfa')?.checked);
             const autoAcquireEmailApiProvider = ['smsbower', 'gmailnator', 'mail_gateway'].includes(String(poolEmailApiProvider || '').trim().toLowerCase())
                 ? String(poolEmailApiProvider || '').trim().toLowerCase()
                 : 'smsbower';
-            return { mode: normalizedMode, count, concurrency, autoAcquireEmailApi, autoAcquireEmailApiProvider };
+            return { mode: normalizedMode, count, concurrency, autoAcquireEmailApi, autoAcquireEmailApiProvider, enableMfa };
         }
 
         function setMotherBatchRegisterStopVisible(visible) {
@@ -6658,9 +6764,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     lucide.createIcons();
                 }
                 if (progressBox) progressBox.style.display = 'block';
+                const mfaFlowText = payload.enableMfa ? '注册完毕后添加 MFA 并验登' : '不添加 MFA';
                 if (statusText) statusText.textContent = isContinuous
-                    ? `准备按当前邮箱池数量持续注册母号，并发 ${payload.concurrency}...`
-                    : `准备注册 ${payload.count} 个母号，并发 ${payload.concurrency}${payload.autoAcquireEmailApi ? '，邮箱不足时自动请求API...' : ''}`;
+                    ? `准备按当前邮箱池数量持续注册母号，并发 ${payload.concurrency}，${mfaFlowText}...`
+                    : `准备注册 ${payload.count} 个母号，并发 ${payload.concurrency}，${mfaFlowText}${payload.autoAcquireEmailApi ? '，邮箱不足时自动请求API...' : ''}`;
                 if (percentText) percentText.textContent = isContinuous ? '运行中' : '0%';
                 if (bar) {
                     bar.style.width = isContinuous ? '100%' : '0%';
@@ -6761,7 +6868,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const blob = await res.blob();
                 const disposition = res.headers.get('Content-Disposition') || '';
                 const match = disposition.match(/filename=([^;]+)/i);
-                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `母号邮箱-密码-MFA_${Date.now()}.txt`;
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `母号邮箱-密码-MFA可空_${Date.now()}.txt`;
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
@@ -6774,7 +6881,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
                 selectedIds.forEach((id) => selectedItems.pool_emails.delete(String(id)));
                 await loadPoolEmails(false);
-                showMessage(`已导出 ${exportedCount || 0} 个母号账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个未完成母号/MFA 的选中账号` : ''}`, 'success');
+                showMessage(`已导出 ${exportedCount || 0} 个母号账号（邮箱--密码--MFA，MFA 可空）${skippedCount ? `，跳过 ${skippedCount} 个未完成基础注册的选中账号` : ''}`, 'success');
             } catch (error) {
                 showMessage(error.message || '导出母号失败', 'error');
             } finally {
