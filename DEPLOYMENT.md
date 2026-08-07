@@ -21,7 +21,7 @@
 
 ## 3. AI 一键部署
 
-把下面这段发给服务器上的 AI / Codex / 运维 Agent 执行即可：
+如果仓库是公开仓库，把下面这段发给服务器上的 AI / Codex / 运维 Agent 执行即可：
 
 ```bash
 export PPLUS_REPO_URL="https://github.com/jieChris/FreeAccSign.git"
@@ -30,6 +30,20 @@ export PPLUS_INSTALL_DIR="/opt/pplus"
 # 如需代理，取消下一行注释并填写。留空也能先启动后台，后续在 .env.docker 或后台配置。
 # export PPLUS_PROXY="http://user:pass@proxy.example.com:1000"
 curl -fsSL "https://raw.githubusercontent.com/jieChris/FreeAccSign/main/scripts/ai-oneclick-deploy.sh" | bash
+```
+
+如果仓库是私有仓库，先给 AI 一个具备 `repo` 读取权限的 GitHub token，然后执行：
+
+```bash
+export GITHUB_TOKEN="ghp_xxx"
+export PPLUS_REPO_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/jieChris/FreeAccSign.git"
+export PPLUS_BRANCH="main"
+export PPLUS_INSTALL_DIR="/opt/pplus"
+# export PPLUS_PROXY="http://user:pass@proxy.example.com:1000"
+curl -fsSL \
+  -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+  -H "Accept: application/vnd.github.raw" \
+  "https://api.github.com/repos/jieChris/FreeAccSign/contents/scripts/ai-oneclick-deploy.sh?ref=main" | bash
 ```
 
 脚本会自动完成：

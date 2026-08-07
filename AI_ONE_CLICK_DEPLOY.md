@@ -5,6 +5,8 @@
 
 ## 直接执行
 
+公开仓库：
+
 ```bash
 export PPLUS_REPO_URL="https://github.com/jieChris/FreeAccSign.git"
 export PPLUS_BRANCH="main"
@@ -12,6 +14,20 @@ export PPLUS_INSTALL_DIR="/opt/pplus"
 # 可选：如果用户提供了代理，填写这一行。
 # export PPLUS_PROXY="http://user:pass@proxy.example.com:1000"
 curl -fsSL "https://raw.githubusercontent.com/jieChris/FreeAccSign/main/scripts/ai-oneclick-deploy.sh" | bash
+```
+
+私有仓库：
+
+```bash
+export GITHUB_TOKEN="ghp_xxx"
+export PPLUS_REPO_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/jieChris/FreeAccSign.git"
+export PPLUS_BRANCH="main"
+export PPLUS_INSTALL_DIR="/opt/pplus"
+# export PPLUS_PROXY="http://user:pass@proxy.example.com:1000"
+curl -fsSL \
+  -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+  -H "Accept: application/vnd.github.raw" \
+  "https://api.github.com/repos/jieChris/FreeAccSign/contents/scripts/ai-oneclick-deploy.sh?ref=main" | bash
 ```
 
 ## 部署后必须回报
