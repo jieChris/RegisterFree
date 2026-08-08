@@ -150,6 +150,40 @@ function normalizeCloudEmail(email) {
     return String(email || '').trim().toLowerCase();
 }
 
+function firstNonEmptyString(...values) {
+    for (const value of values) {
+        const text = String(value || '').trim();
+        if (text) return text;
+    }
+    return '';
+}
+
+function resolveExistingAccountPasswordFromEnv() {
+    return firstNonEmptyString(
+        process.env.OPENAI_ACCOUNT_PASSWORD,
+        process.env.CHATGPT_ACCOUNT_PASSWORD,
+        process.env.PPLUS_ACCOUNT_PASSWORD,
+        process.env.POOL_EMAIL_OPENAI_PASSWORD,
+        process.env.POOL_ACCOUNT_PASSWORD,
+        process.env.POOL_EMAIL_MOTHER_PASSWORD,
+        process.env.MOTHER_ACCOUNT_PASSWORD,
+        process.env.EXISTING_ACCOUNT_PASSWORD
+    );
+}
+
+function resolveExistingAccountMfaLinkFromEnv() {
+    return firstNonEmptyString(
+        process.env.OPENAI_ACCOUNT_MFA_LINK,
+        process.env.CHATGPT_ACCOUNT_MFA_LINK,
+        process.env.PPLUS_ACCOUNT_MFA_LINK,
+        process.env.POOL_EMAIL_MFA_LINK,
+        process.env.POOL_EMAIL_MOTHER_MFA_LINK,
+        process.env.MOTHER_ACCOUNT_MFA_LINK,
+        process.env.MFA_LINK,
+        process.env.MFA_TOTP_SECRET
+    );
+}
+
 function emailDomain(email) {
     const value = normalizeCloudEmail(email);
     const at = value.lastIndexOf('@');
@@ -273,6 +307,8 @@ async function resolveEmailBundle() {
     const poolEmailId = Number(process.env.POOL_EMAIL_ID || 0) || 0;
     const rawPoolEmail = normalizeCloudEmail(process.env.POOL_EMAIL || '');
     const poolEmailRegistered = String(process.env.POOL_EMAIL_REGISTERED || '').trim() === '1';
+    const existingAccountPassword = resolveExistingAccountPasswordFromEnv();
+    const existingAccountMfaLink = resolveExistingAccountMfaLinkFromEnv();
     const poolPassword = String(process.env.POOL_EMAIL_PASSWORD || '');
     const poolEmailApiEnabled = String(process.env.POOL_EMAIL_API_ENABLED || '1') !== '0';
     const poolEmailApiUrl = poolEmailApiEnabled && emailApi.isEmailApiUrl(poolPassword) ? poolPassword.trim() : '';
@@ -286,18 +322,22 @@ async function resolveEmailBundle() {
         if (!poolEmailId || !rawPoolEmail) {
             throw new Error('HTTP 注册需要可用的邮箱池预留邮箱');
         }
-        if (!poolEmailApiUrl && !(poolMasterImapEnabled && poolMasterImapUser && poolMasterImapPassword && mailRouterUrl)) {
-            throw new Error('HTTP 注册邮箱池需要邮箱 API URL，或在配置中开启主邮箱 IMAP 收件');
+        const poolMasterRouterReady = poolMasterImapEnabled && poolMasterImapUser && poolMasterImapPassword && mailRouterUrl;
+        const existingPasswordMfaLoginReady = poolEmailRegistered && existingAccountPassword && existingAccountMfaLink;
+        if (!poolEmailApiUrl && !poolMasterRouterReady && !existingPasswordMfaLoginReady) {
+            throw new Error('HTTP 注册邮箱池需要邮箱 API URL，或开启主邮箱 IMAP 收件；已注册登录则需要账号密码 + MFA');
         }
         console.log(`📬 [HTTP注册] 使用邮箱池邮箱 ${rawPoolEmail}`);
-        if (poolEmailApiUrl && poolMasterImapEnabled && poolMasterImapUser && poolMasterImapPassword && mailRouterUrl) {
+        if (existingPasswordMfaLoginReady && !poolEmailApiUrl && !poolMasterRouterReady) {
+            console.log('🔐 [HTTP注册] 已注册账号携带密码 + MFA，本轮不强制邮箱取码 API。');
+        } else if (poolEmailApiUrl && poolMasterRouterReady) {
             console.log(`📡 [HTTP注册] 邮箱API + 主邮箱路由 ${poolMasterImapUser} -> ${rawPoolEmail}`);
         } else if (poolEmailApiUrl) {
             console.log('📡 [HTTP注册] 邮箱池认证 邮箱API');
         } else {
             console.log(`📡 [HTTP注册] 主邮箱路由收件 ${poolMasterImapUser} -> ${rawPoolEmail}`);
         }
-        if (poolMasterImapEnabled && poolMasterImapUser) {
+        if (poolMasterRouterReady) {
             warnIfMasterImapDomainLooksMismatched(poolMasterImapUser, rawPoolEmail, { router: Boolean(mailRouterUrl) });
         }
         return {
@@ -314,6 +354,8 @@ async function resolveEmailBundle() {
             masterImapFolder: String(process.env.POOL_EMAIL_MASTER_IMAP_FOLDER || 'INBOX').trim() || 'INBOX',
             masterImapLatestN: Math.max(10, Math.min(1000, Number(process.env.POOL_EMAIL_MASTER_IMAP_LATEST_N || 120) || 120)),
             mailRouterUrl,
+            accountPassword: existingAccountPassword,
+            mfaLink: existingAccountMfaLink,
             inboxJwt: '',
             inboxApiBase: ''
         };
@@ -336,7 +378,10 @@ async function resolveEmailBundle() {
                     email: normalizeCloudEmail(created.address),
                     emailSource,
                     poolEmailId: 0,
+                    poolEmailRegistered: false,
                     poolEmailApiUrl: '',
+                    accountPassword: existingAccountPassword,
+                    mfaLink: existingAccountMfaLink,
                     inboxJwt: created.jwt,
                     inboxApiBase
                 };
@@ -355,7 +400,10 @@ async function resolveEmailBundle() {
             email: normalizeCloudEmail(createdMailbox.email),
             emailSource: 'cloudmail',
             poolEmailId: 0,
+            poolEmailRegistered: false,
             poolEmailApiUrl: '',
+            accountPassword: existingAccountPassword,
+            mfaLink: existingAccountMfaLink,
             inboxJwt: '',
             inboxApiBase: '',
             cloudmailBaseUrl: createdMailbox.baseUrl || cloudmailConfig.baseUrl || '',
@@ -515,7 +563,12 @@ async function runHttpRegistrationFlow() {
         proxyMode: proxy ? 'proxy' : 'direct'
     });
     const loginExisting = Boolean(emailBundle.poolEmailRegistered);
-    const password = generateSafeAccountPassword(16);
+    const existingAccountPassword = firstNonEmptyString(emailBundle.accountPassword, resolveExistingAccountPasswordFromEnv());
+    const existingAccountMfaLink = firstNonEmptyString(emailBundle.mfaLink, resolveExistingAccountMfaLinkFromEnv());
+    if (loginExisting && !existingAccountPassword) {
+        throw new Error('HTTP 登录流程缺少已注册 OpenAI 账号密码；当前策略不再自动尝试邮箱 OTP/passwordless 登录。');
+    }
+    const password = loginExisting ? existingAccountPassword : generateSafeAccountPassword(16);
     const safeEmail = sanitizeFileName(emailBundle.email);
     const runStamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const storageDir = path.join(__dirname, 'logs', 'http_register', 'state');
@@ -544,7 +597,7 @@ async function runHttpRegistrationFlow() {
 
     console.log('🧪 [HTTP注册] 已选择纯 HTTP 模式，不启动浏览器。');
     if (loginExisting) {
-        console.log(`🔑 [HTTP注册] 邮箱已标记为已注册，改用邮箱验证码登录: ${emailBundle.email}`);
+        console.log(`🔑 [HTTP注册] 邮箱已标记为已注册，改用密码登录: ${emailBundle.email}${existingAccountMfaLink ? '（携带 MFA）' : ''}`);
     } else {
         console.log(`🔐 [HTTP注册] 正在注册 ${emailBundle.email}`);
     }
@@ -564,7 +617,8 @@ async function runHttpRegistrationFlow() {
         '--currency', checkoutCurrency,
         '--checkout-link-kind', checkoutLinkKind
     ];
-    if (!loginExisting) args.push('--password', password);
+    if (password) args.push('--password', password);
+    if (existingAccountMfaLink) args.push('--mfa-link', existingAccountMfaLink);
     if (proxy) args.push('--proxy', proxy);
     if (emailBundle.poolEmailApiUrl) args.push('--email-api-url', emailBundle.poolEmailApiUrl);
     if (emailBundle.mailRouterUrl) args.push('--mail-router-url', emailBundle.mailRouterUrl);
@@ -681,8 +735,8 @@ async function runHttpRegistrationFlow() {
     console.log(loginExisting ? '🎉 [HTTP注册] 登录流程全部完成！' : '🎉 [HTTP注册] 注册流程全部完成！');
     return {
         email: emailBundle.email,
-        // 注册时本地生成的账号密码，传回父进程让它落库给后续 HTTP 协议提取（Python http_auth_tool）用
-        password: loginExisting ? '' : password,
+        // OpenAI 账号密码：注册时为本地生成；已注册登录时为上游传入，用于后续 HTTP 协议提取。
+        password,
         accessToken: result.accessToken,
         prebuiltPayPalUrl: result.prebuiltPayPalUrl || '',
         sessionArtifactPath: result.sessionArtifactPath || '',

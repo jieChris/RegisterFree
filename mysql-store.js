@@ -27,6 +27,58 @@ const MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE = (() => {
     const n = Math.floor(Number(raw));
     return Math.max(1, Math.min(20, Number.isFinite(n) && n > 0 ? n : 2));
 })();
+const POOL_EMAIL_CLASSIFICATION_QUERY_CHUNK_SIZE = Math.max(
+    100,
+    Math.min(1000, Number(process.env.POOL_EMAIL_CLASSIFICATION_QUERY_CHUNK_SIZE || 500) || 500)
+);
+const POOL_EMAIL_ARCHIVE_COLUMNS = [
+    'id',
+    'email',
+    'password',
+    'client_id',
+    'refresh_token',
+    'registered',
+    'registered_at',
+    'product_success',
+    'product_success_at',
+    'no_promo',
+    'no_promo_at',
+    'mother_registered',
+    'mother_registered_at',
+    'mother_password',
+    'mother_mfa_link',
+    'mother_exported',
+    'mother_exported_at',
+    'mother_login_verified',
+    'mother_login_verified_at',
+    'mother_register_fail_count',
+    'mother_register_last_error',
+    'mother_register_failure_code',
+    'mother_register_failure_en',
+    'mother_register_failure_zh',
+    'mother_register_failed_at',
+    'mother_register_cooldown_until',
+    'codex_usage_limit_type',
+    'codex_usage_limit_marked',
+    'codex_usage_limit_checked_at',
+    'split_mother',
+    'split_child',
+    'split_parent_id',
+    'split_parent_email',
+    'split_index',
+    'split_created_at',
+    'code_resource_key',
+    'pool_email_source',
+    'pool_email_requested_at',
+    'pool_email_expires_at',
+    'in_use',
+    'locked_at',
+    'locked_by',
+    'sort_order',
+    'is_active',
+    'created_at',
+    'updated_at'
+];
 
 
 function motherBatchRegisterAliasRankSql(alias = 'pe') {
@@ -141,6 +193,143 @@ function poolEmailFreshRegistrationSql(alias = 'pe') {
         AND ${a}.product_success_at IS NULL
         AND COALESCE(${a}.no_promo, 0) = 0
         AND NOT ${poolEmailRegistrationFailedSql(a)}`;
+}
+
+function poolEmailRowHasFailureSignal(row = {}) {
+    return Number(row.mother_register_fail_count || 0) > 0
+        || String(row.mother_register_last_error || '').trim() !== ''
+        || String(row.mother_register_failure_code || '').trim() !== ''
+        || String(row.mother_register_failure_en || '').trim() !== ''
+        || String(row.mother_register_failure_zh || '').trim() !== ''
+        || row.mother_register_failed_at != null
+        || row.mother_register_cooldown_until != null
+        || Number(row.no_promo || 0) === 1;
+}
+
+function poolEmailRowIsSuccess(row = {}) {
+    return Number(row.registered || 0) === 1
+        || Number(row.mother_registered || 0) === 1
+        || Number(row.product_success || 0) === 1;
+}
+
+function poolEmailRowIsPasswordlessRegisteredCandidate(row = {}) {
+    if (!row || poolEmailRowIsSuccess(row) || !poolEmailRowHasFailureSignal(row)) {
+        return false;
+    }
+    const raw = String(row.mother_register_last_error || '');
+    const text = raw.toLowerCase();
+    return text.includes('passwordless_login')
+        && (
+            text.includes('passwordless_not_available')
+            || raw.includes('当前登录页未开放邮箱验证码登录')
+        );
+}
+
+function classifyPoolEmailRow(row = {}, fallbackEmail = '') {
+    const email = String(row?.email || fallbackEmail || '').trim().toLowerCase();
+    const matched = Boolean(row && row.email);
+    if (!matched) {
+        return {
+            email,
+            category: 'unknown',
+            sourceTable: '',
+            matched: false,
+            reasonCode: 'NOT_FOUND',
+            reasonEn: 'Not found',
+            reasonZh: '未命中'
+        };
+    }
+
+    if (poolEmailRowIsSuccess(row)) {
+        let reasonCode = 'REGISTERED';
+        let reasonEn = 'Registered';
+        let reasonZh = '注册成功';
+        if (Number(row.product_success || 0) === 1) {
+            reasonCode = 'PRODUCT_SUCCESS';
+            reasonEn = 'Product success';
+            reasonZh = '成品/Plus 成功';
+        } else if (Number(row.mother_registered || 0) === 1) {
+            reasonCode = 'MOTHER_REGISTERED';
+            reasonEn = 'Mother account registered';
+            reasonZh = '母号注册成功';
+        }
+        return {
+            email,
+            category: 'registered',
+            sourceTable: String(row.source_table || ''),
+            matched: true,
+            id: Number(row.id || 0) || null,
+            reasonCode,
+            reasonEn,
+            reasonZh
+        };
+    }
+
+    if (poolEmailRowIsPasswordlessRegisteredCandidate(row)) {
+        return {
+            email,
+            category: 'suspected',
+            sourceTable: String(row.source_table || ''),
+            matched: true,
+            id: Number(row.id || 0) || null,
+            reasonCode: 'PASSWORDLESS_REGISTERED_CANDIDATE',
+            reasonEn: 'Passwordless login not available, likely registered',
+            reasonZh: '疑似已注册/疑似成功'
+        };
+    }
+
+    if (poolEmailRowHasFailureSignal(row)) {
+        const fallbackFailureReason = classifyPoolEmailFailureReason({
+            error: row.mother_register_last_error || '',
+            failCount: Number(row.mother_register_fail_count || 0),
+            noPromo: Number(row.no_promo || 0) === 1,
+            cooling: row.mother_register_cooldown_until != null
+        });
+        return {
+            email,
+            category: 'failed',
+            sourceTable: String(row.source_table || ''),
+            matched: true,
+            id: Number(row.id || 0) || null,
+            reasonCode: row.mother_register_failure_code || fallbackFailureReason?.code || 'UNKNOWN_FAILURE',
+            reasonEn: row.mother_register_failure_en || fallbackFailureReason?.en || 'Unknown failure',
+            reasonZh: row.mother_register_failure_zh || fallbackFailureReason?.zh || '未分类失败'
+        };
+    }
+
+    return {
+        email,
+        category: 'unknown',
+        sourceTable: String(row.source_table || ''),
+        matched: true,
+        id: Number(row.id || 0) || null,
+        reasonCode: 'NO_CLASSIFICATION_SIGNAL',
+        reasonEn: 'No classification signal',
+        reasonZh: '未注册/未失败/无可分类信号'
+    };
+}
+
+function normalizeEmailList(values = []) {
+    const seen = new Set();
+    const out = [];
+    for (const value of Array.isArray(values) ? values : []) {
+        const email = String(value || '').trim().toLowerCase();
+        if (!email || !email.includes('@') || seen.has(email)) {
+            continue;
+        }
+        seen.add(email);
+        out.push(email);
+    }
+    return out;
+}
+
+function chunkList(items = [], size = 500) {
+    const chunks = [];
+    const chunkSize = Math.max(1, Number(size) || 500);
+    for (let i = 0; i < items.length; i += chunkSize) {
+        chunks.push(items.slice(i, i + chunkSize));
+    }
+    return chunks;
 }
 
 let pool = null;
@@ -330,7 +519,12 @@ async function runQuery(sql, params = [], options = {}) {
         return rows;
     } catch (error) {
         const detail = error && error.message ? error.message : String(error);
-        throw new Error(`MySQL 执行失败: ${detail}`);
+        const wrapped = new Error(`MySQL 执行失败: ${detail}`);
+        wrapped.cause = error;
+        wrapped.code = error?.code;
+        wrapped.errno = error?.errno;
+        wrapped.sqlState = error?.sqlState;
+        throw wrapped;
     }
 }
 
@@ -342,7 +536,12 @@ async function runExecute(sql, params = [], options = {}) {
         return result;
     } catch (error) {
         const detail = error && error.message ? error.message : String(error);
-        throw new Error(`MySQL 执行失败: ${detail}`);
+        const wrapped = new Error(`MySQL 执行失败: ${detail}`);
+        wrapped.cause = error;
+        wrapped.code = error?.code;
+        wrapped.errno = error?.errno;
+        wrapped.sqlState = error?.sqlState;
+        throw wrapped;
     }
 }
 
@@ -785,6 +984,36 @@ async function initializeBaseData() {
 
     await runExecute(
         `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        [
+            'tiger_sms_api_key', String(process.env.TIGER_SMS_API_KEY || '').trim(),
+            'tiger_sms_base_url', String(process.env.TIGER_SMS_BASE_URL || 'https://api.tiger-sms.com').trim().replace(/\/+$/, '') || 'https://api.tiger-sms.com',
+            'tiger_sms_service_code', String(process.env.TIGER_SMS_SERVICE_CODE || '').trim(),
+            'tiger_sms_country', String(process.env.TIGER_SMS_COUNTRY || '6').trim() || '6',
+            'tiger_sms_max_price', String(process.env.TIGER_SMS_MAX_PRICE || '').trim()
+        ]
+    );
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
+         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
+        [
+            'sub2api_base_url', String(process.env.SUB2API_BASE_URL || '').trim().replace(/\/+$/, ''),
+            'sub2api_admin_token', String(process.env.SUB2API_ADMIN_TOKEN || '').trim(),
+            'sub2api_admin_auth_type', String(process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim() || 'api_key',
+            'sub2api_openai_redirect_uri', String(process.env.SUB2API_OPENAI_REDIRECT_URI || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback',
+            'sub2api_openai_group_ids', String(process.env.SUB2API_OPENAI_GROUP_IDS || '').trim(),
+            'sub2api_openai_proxy_id', String(process.env.SUB2API_OPENAI_PROXY_ID || '').trim(),
+            'sub2api_openai_concurrency', String(process.env.SUB2API_OPENAI_CONCURRENCY || '1').trim() || '1',
+            'sub2api_openai_priority', String(process.env.SUB2API_OPENAI_PRIORITY || '50').trim() || '50',
+            'sub2api_openai_name_prefix', String(process.env.SUB2API_OPENAI_NAME_PREFIX || '').trim()
+        ]
+    );
+
+    await runExecute(
+        `INSERT INTO app_config (config_key, config_value)
          VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
          ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
         [
@@ -945,7 +1174,18 @@ async function ensureLegacyColumns() {
     await ensureColumn('pool_emails', 'pool_email_expires_at', 'TIMESTAMP NULL DEFAULT NULL');
     await ensureIndex('pool_emails', 'idx_pool_emails_split_parent', ['split_parent_id', 'split_child', 'split_index']);
     await ensureIndex('pool_emails', 'idx_pool_emails_code_resource', ['code_resource_key', 'in_use', 'locked_at']);
+    await ensureIndex('pool_emails', 'idx_pool_emails_code_resource_used', ['code_resource_key', 'is_active', 'no_promo', 'mother_registered', 'mother_register_fail_count']);
     await ensureIndex('pool_emails', 'idx_pool_emails_source_expire', ['pool_email_source', 'pool_email_expires_at', 'registered', 'mother_registered', 'in_use']);
+    await ensureIndex('pool_emails', 'idx_pool_emails_mother_batch_pick', ['is_active', 'registered', 'mother_registered', 'product_success', 'no_promo', 'in_use', 'locked_at', 'id']);
+    await runExecute(`CREATE TABLE IF NOT EXISTS pool_email_archive LIKE pool_emails`);
+    await ensureColumn('pool_email_archive', 'code_resource_key', "CHAR(64) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_email_archive', 'pool_email_source', "VARCHAR(32) NOT NULL DEFAULT ''");
+    await ensureColumn('pool_email_archive', 'pool_email_requested_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('pool_email_archive', 'pool_email_expires_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureIndex('pool_email_archive', 'idx_pool_emails_code_resource', ['code_resource_key', 'in_use', 'locked_at']);
+    await ensureIndex('pool_email_archive', 'idx_pool_emails_code_resource_used', ['code_resource_key', 'is_active', 'no_promo', 'mother_registered', 'mother_register_fail_count']);
+    await ensureIndex('pool_email_archive', 'idx_pool_emails_source_expire', ['pool_email_source', 'pool_email_expires_at', 'registered', 'mother_registered', 'in_use']);
+    await ensureIndex('pool_email_archive', 'idx_pool_emails_mother_batch_pick', ['is_active', 'registered', 'mother_registered', 'product_success', 'no_promo', 'in_use', 'locked_at', 'id']);
     await runExecute(
         `UPDATE pool_emails
          SET split_mother = 1
@@ -999,6 +1239,7 @@ async function ensureLegacyColumns() {
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             UNIQUE KEY uniq_sub_account_pool_email (email),
             KEY idx_sub_account_pool_source (source_pool_email_id),
+            KEY idx_sub_account_pool_source_active (source_pool_email_id, is_active),
             KEY idx_sub_account_pool_export (is_active, exported, id)
          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
     );
@@ -1012,11 +1253,18 @@ async function ensureLegacyColumns() {
     await ensureColumn('sub_account_pool', 'source_registered_at', 'TIMESTAMP NULL DEFAULT NULL');
     await ensureColumn('sub_account_pool', 'exported', 'TINYINT(1) NOT NULL DEFAULT 0');
     await ensureColumn('sub_account_pool', 'exported_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('sub_account_pool', 'sub2api_submitted', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('sub_account_pool', 'sub2api_submitted_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('sub_account_pool', 'sub2api_account_id', 'VARCHAR(128) NULL');
+    await ensureColumn('sub_account_pool', 'sub2api_last_error', 'TEXT NULL');
+    await ensureColumn('sub_account_pool', 'sub2api_last_attempt_at', 'TIMESTAMP NULL DEFAULT NULL');
     await ensureColumn('sub_account_pool', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
     await ensureColumn('sub_account_pool', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
     await ensureColumn('sub_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_source', ['source_pool_email_id']);
+    await ensureIndex('sub_account_pool', 'idx_sub_account_pool_source_active', ['source_pool_email_id', 'is_active']);
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_export', ['is_active', 'exported', 'id']);
+    await ensureIndex('sub_account_pool', 'idx_sub_account_pool_sub2api', ['is_active', 'sub2api_submitted', 'id']);
 
     await runExecute(
         `CREATE TABLE IF NOT EXISTS mother_account_pool (
@@ -1036,6 +1284,7 @@ async function ensureLegacyColumns() {
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             UNIQUE KEY uniq_mother_account_pool_email (email),
             KEY idx_mother_account_pool_source (source_pool_email_id),
+            KEY idx_mother_account_pool_source_active (source_pool_email_id, is_active),
             KEY idx_mother_account_pool_export (is_active, exported, id)
          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
     );
@@ -1053,6 +1302,7 @@ async function ensureLegacyColumns() {
     await ensureColumn('mother_account_pool', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
     await ensureColumn('mother_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
     await ensureIndex('mother_account_pool', 'idx_mother_account_pool_source', ['source_pool_email_id']);
+    await ensureIndex('mother_account_pool', 'idx_mother_account_pool_source_active', ['source_pool_email_id', 'is_active']);
     await ensureIndex('mother_account_pool', 'idx_mother_account_pool_export', ['is_active', 'exported', 'id']);
 
     await ensureColumn('product_assets', 'imap_key', 'VARCHAR(64) NULL');
@@ -1830,6 +2080,20 @@ async function getAdminData() {
         'supplier_warehouse_password',
         'supplier_warehouse_auto_upload',
         'supplier_warehouse_access_token',
+        'tiger_sms_api_key',
+        'tiger_sms_base_url',
+        'tiger_sms_service_code',
+        'tiger_sms_country',
+        'tiger_sms_max_price',
+        'sub2api_base_url',
+        'sub2api_admin_token',
+        'sub2api_admin_auth_type',
+        'sub2api_openai_redirect_uri',
+        'sub2api_openai_group_ids',
+        'sub2api_openai_proxy_id',
+        'sub2api_openai_concurrency',
+        'sub2api_openai_priority',
+        'sub2api_openai_name_prefix',
         'product_candidate_pool_enabled',
         'product_candidate_amount_precheck_enabled',
         'product_stock_controller_mode',
@@ -2026,6 +2290,22 @@ async function getAdminData() {
             supplier_warehouse_password_set: String(configMap.supplier_warehouse_password || '').trim().length > 0,
             supplier_warehouse_auto_upload: String(configMap.supplier_warehouse_auto_upload || '0') === '1',
             supplier_warehouse_token_cached: String(configMap.supplier_warehouse_access_token || '').trim().length > 0,
+            tiger_sms_api_key_set: String(configMap.tiger_sms_api_key || process.env.TIGER_SMS_API_KEY || '').trim().length > 0,
+            tiger_sms_base_url: String(configMap.tiger_sms_base_url || process.env.TIGER_SMS_BASE_URL || 'https://api.tiger-sms.com').trim().replace(/\/+$/, '') || 'https://api.tiger-sms.com',
+            tiger_sms_service_code: String(configMap.tiger_sms_service_code || process.env.TIGER_SMS_SERVICE_CODE || '').trim(),
+            tiger_sms_country: String(configMap.tiger_sms_country || process.env.TIGER_SMS_COUNTRY || '6').trim() || '6',
+            tiger_sms_max_price: String(configMap.tiger_sms_max_price || process.env.TIGER_SMS_MAX_PRICE || '').trim(),
+            sub2api_base_url: String(configMap.sub2api_base_url || process.env.SUB2API_BASE_URL || '').trim().replace(/\/+$/, ''),
+            sub2api_admin_token_set: String(configMap.sub2api_admin_token || process.env.SUB2API_ADMIN_TOKEN || '').trim().length > 0,
+            sub2api_admin_auth_type: ['api_key', 'bearer'].includes(String(configMap.sub2api_admin_auth_type || process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim().toLowerCase())
+                ? String(configMap.sub2api_admin_auth_type || process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim().toLowerCase()
+                : 'api_key',
+            sub2api_openai_redirect_uri: String(configMap.sub2api_openai_redirect_uri || process.env.SUB2API_OPENAI_REDIRECT_URI || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback',
+            sub2api_openai_group_ids: String(configMap.sub2api_openai_group_ids || process.env.SUB2API_OPENAI_GROUP_IDS || '').trim(),
+            sub2api_openai_proxy_id: String(configMap.sub2api_openai_proxy_id || process.env.SUB2API_OPENAI_PROXY_ID || '').trim(),
+            sub2api_openai_concurrency: Math.max(0, Number(configMap.sub2api_openai_concurrency || process.env.SUB2API_OPENAI_CONCURRENCY || 1) || 1),
+            sub2api_openai_priority: Math.max(0, Number(configMap.sub2api_openai_priority || process.env.SUB2API_OPENAI_PRIORITY || 50) || 50),
+            sub2api_openai_name_prefix: String(configMap.sub2api_openai_name_prefix || process.env.SUB2API_OPENAI_NAME_PREFIX || '').trim(),
             product_candidate_pool_enabled: String(configMap.product_candidate_pool_enabled || process.env.PRODUCT_CANDIDATE_POOL_ENABLED || '0') === '1',
             product_candidate_amount_precheck_enabled: String(configMap.product_candidate_amount_precheck_enabled || process.env.PRODUCT_CANDIDATE_AMOUNT_PRECHECK_ENABLED || '1') !== '0',
             product_stock_controller_mode: ['off', 'refill', 'continuous'].includes(String(configMap.product_stock_controller_mode || 'off').trim().toLowerCase())
@@ -2264,6 +2544,22 @@ async function saveConfig(config) {
     const supplierWarehouseUsername = String(config?.supplier_warehouse_username || '').trim();
     const supplierWarehousePassword = String(config?.supplier_warehouse_password || '').trim();
     const supplierWarehouseAutoUpload = config?.supplier_warehouse_auto_upload ? '1' : '0';
+    const tigerSmsApiKey = String(config?.tiger_sms_api_key || '').trim();
+    const tigerSmsBaseUrl = String(config?.tiger_sms_base_url || process.env.TIGER_SMS_BASE_URL || 'https://api.tiger-sms.com').trim().replace(/\/+$/, '') || 'https://api.tiger-sms.com';
+    const tigerSmsServiceCode = String(config?.tiger_sms_service_code || '').trim();
+    const tigerSmsCountry = String(config?.tiger_sms_country || process.env.TIGER_SMS_COUNTRY || '6').trim() || '6';
+    const tigerSmsMaxPrice = String(config?.tiger_sms_max_price || '').trim();
+    const sub2apiBaseUrl = String(config?.sub2api_base_url || process.env.SUB2API_BASE_URL || '').trim().replace(/\/+$/, '');
+    const sub2apiAdminToken = String(config?.sub2api_admin_token || '').trim();
+    const sub2apiAdminAuthType = ['api_key', 'bearer'].includes(String(config?.sub2api_admin_auth_type || process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim().toLowerCase())
+        ? String(config?.sub2api_admin_auth_type || process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim().toLowerCase()
+        : 'api_key';
+    const sub2apiOpenaiRedirectUri = String(config?.sub2api_openai_redirect_uri || process.env.SUB2API_OPENAI_REDIRECT_URI || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback';
+    const sub2apiOpenaiGroupIds = String(config?.sub2api_openai_group_ids || '').trim();
+    const sub2apiOpenaiProxyId = String(config?.sub2api_openai_proxy_id || '').trim();
+    const sub2apiOpenaiConcurrency = Math.max(0, Number(config?.sub2api_openai_concurrency ?? process.env.SUB2API_OPENAI_CONCURRENCY ?? 1) || 1);
+    const sub2apiOpenaiPriority = Math.max(0, Number(config?.sub2api_openai_priority ?? process.env.SUB2API_OPENAI_PRIORITY ?? 50) || 50);
+    const sub2apiOpenaiNamePrefix = String(config?.sub2api_openai_name_prefix || '').trim();
     const smsbowerApiKey = String(config?.smsbower_api_key || '').trim();
     const smsbowerServiceCode = String(config?.smsbower_service_code || 'chatgpt').trim() || 'chatgpt';
     const smsbowerServiceName = String(config?.smsbower_service_name || '').trim();
@@ -2341,6 +2637,18 @@ async function saveConfig(config) {
             ['supplier_warehouse_auto_upload', supplierWarehouseAutoUpload],
             ['supplier_warehouse_access_token', ''],
             ['supplier_warehouse_token_expires_at', ''],
+            ['tiger_sms_base_url', tigerSmsBaseUrl],
+            ['tiger_sms_service_code', tigerSmsServiceCode],
+            ['tiger_sms_country', tigerSmsCountry],
+            ['tiger_sms_max_price', tigerSmsMaxPrice],
+            ['sub2api_base_url', sub2apiBaseUrl],
+            ['sub2api_admin_auth_type', sub2apiAdminAuthType],
+            ['sub2api_openai_redirect_uri', sub2apiOpenaiRedirectUri],
+            ['sub2api_openai_group_ids', sub2apiOpenaiGroupIds],
+            ['sub2api_openai_proxy_id', sub2apiOpenaiProxyId],
+            ['sub2api_openai_concurrency', String(sub2apiOpenaiConcurrency)],
+            ['sub2api_openai_priority', String(sub2apiOpenaiPriority)],
+            ['sub2api_openai_name_prefix', sub2apiOpenaiNamePrefix],
             ['smsbower_service_code', smsbowerServiceCode],
             ['smsbower_service_name', smsbowerServiceName],
             ['smsbower_domain', smsbowerDomain],
@@ -2445,6 +2753,26 @@ async function saveConfig(config) {
                  VALUES (?, ?)
                  ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
                 ['smsbower_api_key', smsbowerApiKey],
+                { connection }
+            );
+        }
+
+        if (tigerSmsApiKey) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['tiger_sms_api_key', tigerSmsApiKey],
+                { connection }
+            );
+        }
+
+        if (sub2apiAdminToken) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['sub2api_admin_token', sub2apiAdminToken],
                 { connection }
             );
         }
@@ -2733,6 +3061,88 @@ async function markCdkUnused(cdk) {
            AND is_active = 1`,
         [String(cdk)]
     );
+}
+
+async function importPhoneAssets(phoneAssets = [], options = {}) {
+    const seen = new Set();
+    const rows = [];
+    const inputItems = Array.isArray(phoneAssets) ? phoneAssets : [];
+
+    for (const item of inputItems) {
+        if (!item || typeof item !== 'object') {
+            continue;
+        }
+        const phone = normalizePhoneAssetValue(item.phone || item.phoneNumber || item.number || item.mobile);
+        if (!phone || seen.has(phone)) {
+            continue;
+        }
+        seen.add(phone);
+        rows.push({
+            phone,
+            key: String(item.key || item.sms_api_key || item.smsApiKey || item.url || item.statusUrl || item.status_url || '').trim()
+        });
+    }
+
+    if (!rows.length) {
+        return {
+            total: 0,
+            imported: 0,
+            updated: 0,
+            skipped: inputItems.length
+        };
+    }
+
+    const phones = rows.map((row) => row.phone);
+    const placeholders = phones.map(() => '?').join(', ');
+    const existingRows = await runQuery(
+        `SELECT phone
+         FROM phone_assets
+         WHERE phone IN (${placeholders})`,
+        phones
+    );
+    const existingSet = new Set(existingRows.map((row) => String(row.phone || '').trim()).filter(Boolean));
+    const orderRows = await runQuery(
+        `SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order
+         FROM phone_assets`
+    );
+    const nextOrder = Math.max(0, Number(orderRows[0]?.next_order || 0) || 0);
+    const values = rows.map((row, index) => [
+        row.phone,
+        row.key,
+        nextOrder + index,
+        1,
+        '正常',
+        0,
+        0,
+        0
+    ]);
+
+    await getPool().query(
+        `INSERT INTO phone_assets (
+            phone, sms_api_key, sort_order, is_active, status,
+            paypal_rejected_count, sms_no_code_count, in_use
+         ) VALUES ?
+         ON DUPLICATE KEY UPDATE
+            sms_api_key = VALUES(sms_api_key),
+            sort_order = VALUES(sort_order),
+            is_active = 1,
+            status = '正常',
+            paypal_rejected_count = 0,
+            sms_no_code_count = 0,
+            in_use = 0,
+            locked_at = NULL,
+            locked_by = NULL`,
+        [values]
+    );
+
+    const updated = rows.filter((row) => existingSet.has(row.phone)).length;
+    const imported = rows.length - updated;
+    return {
+        total: rows.length,
+        imported,
+        updated,
+        skipped: Math.max(0, inputItems.length - rows.length)
+    };
 }
 
 async function deletePhoneAsset(phone) {
@@ -3638,6 +4048,83 @@ async function bulkImportPoolEmails(text) {
     return { applied, parsed: rows.length, skipped, oauthCount, apiCount };
 }
 
+async function lookupPoolEmailRowsByEmails(emails = []) {
+    const normalizedEmails = normalizeEmailList(emails);
+    const map = new Map();
+    if (!normalizedEmails.length) {
+        return map;
+    }
+
+    for (const chunk of chunkList(normalizedEmails, POOL_EMAIL_CLASSIFICATION_QUERY_CHUNK_SIZE)) {
+        const placeholders = chunk.map(() => '?').join(', ');
+        const activeRows = await runQuery(
+            `SELECT 'pool_emails' AS source_table, pe.*
+               FROM pool_emails pe
+              WHERE LOWER(pe.email) IN (${placeholders})`,
+            chunk
+        );
+        for (const row of activeRows) {
+            const email = String(row.email || '').trim().toLowerCase();
+            if (email) {
+                map.set(email, row);
+            }
+        }
+
+        const archiveRows = await runQuery(
+            `SELECT 'pool_email_archive' AS source_table, pea.*
+               FROM pool_email_archive pea
+              WHERE LOWER(pea.email) IN (${placeholders})`,
+            chunk
+        ).catch((error) => {
+            if (/pool_email_archive/i.test(error.message || '')) {
+                return [];
+            }
+            throw error;
+        });
+        for (const row of archiveRows) {
+            const email = String(row.email || '').trim().toLowerCase();
+            if (email && !map.has(email)) {
+                map.set(email, row);
+            }
+        }
+    }
+
+    return map;
+}
+
+async function classifyPoolEmailList(emails = []) {
+    const normalizedEmails = normalizeEmailList(emails);
+    const rowsByEmail = await lookupPoolEmailRowsByEmails(normalizedEmails);
+    const counts = {
+        registered: 0,
+        failed: 0,
+        suspected: 0,
+        unknown: 0
+    };
+    const items = normalizedEmails.map((email) => {
+        const item = classifyPoolEmailRow(rowsByEmail.get(email), email);
+        counts[item.category] = Number(counts[item.category] || 0) + 1;
+        return item;
+    });
+    return {
+        requested: normalizedEmails.length,
+        items,
+        counts
+    };
+}
+
+async function classifyPoolEmailText(text) {
+    const { rows, skipped } = parseMailTxtImport(text);
+    const emails = normalizeEmailList(rows.map((row) => row.email));
+    const result = await classifyPoolEmailList(emails);
+    return {
+        parsed: rows.length,
+        unique: emails.length,
+        skipped,
+        ...result
+    };
+}
+
 async function listPoolEmails() {
     const rows = await runQuery(
         `SELECT pe.id, pe.email,
@@ -3665,16 +4152,6 @@ async function listPoolEmails() {
                 pe.split_parent_email,
                 COALESCE(pe.split_index, 0) AS split_index,
                 pe.split_created_at,
-                (
-                    SELECT COUNT(*)
-                    FROM pool_emails child
-                    WHERE child.is_active = 1
-                      AND COALESCE(child.split_child, 0) = 1
-                      AND (
-                          child.split_parent_id = pe.id
-                          OR LOWER(COALESCE(child.split_parent_email, '')) = LOWER(pe.email)
-                      )
-                ) AS split_child_count,
                 pe.in_use, pe.locked_at, pe.is_active, pe.created_at,
                 COALESCE(pe.pool_email_source, '') AS pool_email_source,
                 pe.pool_email_requested_at, pe.pool_email_expires_at,
@@ -3693,19 +4170,66 @@ async function listPoolEmails() {
                 CASE WHEN pa.id IS NOT NULL THEN 1 ELSE 0 END AS has_plus
          FROM pool_emails pe
          LEFT JOIN product_assets pa
-           ON LOWER(pa.email) = LOWER(pe.email)
+           ON pa.email = pe.email
           AND COALESCE(pa.plus_confirmed, 0) = 1
-         LEFT JOIN sub_account_pool sap
-           ON sap.is_active = 1
-          AND (sap.source_pool_email_id = pe.id OR LOWER(sap.email) = LOWER(pe.email))
-         LEFT JOIN mother_account_pool mapool
-           ON mapool.is_active = 1
-          AND (mapool.source_pool_email_id = pe.id OR LOWER(mapool.email) = LOWER(pe.email))
          WHERE pe.is_active = 1
-           AND sap.id IS NULL
-           AND mapool.id IS NULL
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM sub_account_pool sap
+                WHERE sap.is_active = 1
+                  AND sap.source_pool_email_id = pe.id
+                LIMIT 1
+           )
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM sub_account_pool sap_email
+                WHERE sap_email.is_active = 1
+                  AND sap_email.email = pe.email
+                LIMIT 1
+           )
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM mother_account_pool mapool
+                WHERE mapool.is_active = 1
+                  AND mapool.source_pool_email_id = pe.id
+                LIMIT 1
+           )
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM mother_account_pool mapool_email
+                WHERE mapool_email.is_active = 1
+                  AND mapool_email.email = pe.email
+                LIMIT 1
+           )
          ORDER BY pe.id ASC`
     );
+    const splitRows = await runQuery(
+        `SELECT parent_id, COUNT(DISTINCT child_id) AS child_count
+           FROM (
+                SELECT child.id AS child_id,
+                       child.split_parent_id AS parent_id
+                  FROM pool_emails child
+                 WHERE child.is_active = 1
+                   AND child.split_child = 1
+                   AND child.split_parent_id IS NOT NULL
+                UNION ALL
+                SELECT child.id AS child_id,
+                       parent.id AS parent_id
+                  FROM pool_emails child
+                  JOIN pool_emails parent
+                    ON parent.email = child.split_parent_email
+                 WHERE child.is_active = 1
+                   AND child.split_child = 1
+                   AND child.split_parent_email IS NOT NULL
+                   AND child.split_parent_email <> ''
+           ) split_map
+          WHERE parent_id IS NOT NULL
+          GROUP BY parent_id`
+    );
+    const splitChildCountByParentId = new Map(splitRows.map((row) => [
+        Number(row.parent_id),
+        Number(row.child_count || 0)
+    ]));
 
     return rows.map((row) => {
         const motherRegisterFailCount = Number(row.mother_register_fail_count || 0);
@@ -3749,7 +4273,7 @@ async function listPoolEmails() {
             split_parent_email: row.split_parent_email || '',
             split_index: Number(row.split_index || 0),
             split_created_at: row.split_created_at,
-            split_child_count: Number(row.split_child_count || 0),
+            split_child_count: Number(splitChildCountByParentId.get(Number(row.id)) || 0),
             product_success: Number(row.product_success || 0) === 1,
             product_success_at: row.product_success_at,
             no_promo: noPromo,
@@ -4334,6 +4858,11 @@ async function listSubAccounts() {
                 sa.source_registered_at,
                 COALESCE(sa.exported, 0) AS exported,
                 sa.exported_at,
+                COALESCE(sa.sub2api_submitted, 0) AS sub2api_submitted,
+                sa.sub2api_submitted_at,
+                COALESCE(sa.sub2api_account_id, '') AS sub2api_account_id,
+                COALESCE(sa.sub2api_last_error, '') AS sub2api_last_error,
+                sa.sub2api_last_attempt_at,
                 COALESCE(sa.is_active, 0) AS is_active,
                 sa.created_at,
                 sa.updated_at,
@@ -4356,6 +4885,11 @@ async function listSubAccounts() {
         source_registered_at: row.source_registered_at,
         exported: Number(row.exported || 0) === 1,
         exported_at: row.exported_at,
+        sub2api_submitted: Number(row.sub2api_submitted || 0) === 1,
+        sub2api_submitted_at: row.sub2api_submitted_at,
+        sub2api_account_id: row.sub2api_account_id || '',
+        sub2api_last_error: row.sub2api_last_error || '',
+        sub2api_last_attempt_at: row.sub2api_last_attempt_at,
         is_active: Number(row.is_active || 0) === 1,
         created_at: row.created_at,
         updated_at: row.updated_at
@@ -4372,7 +4906,8 @@ async function listSubAccountCredentialExportRows(ids = []) {
     const rows = await runQuery(
         `SELECT id, email, password, mfa_link,
                 usage_limit_type, usage_limit_marked, login_verified,
-                source_registered_at, exported, exported_at
+                source_registered_at, exported, exported_at,
+                sub2api_submitted, sub2api_submitted_at, sub2api_account_id
            FROM sub_account_pool
           WHERE is_active = 1
             AND COALESCE(login_verified, 0) = 1
@@ -4392,7 +4927,10 @@ async function listSubAccountCredentialExportRows(ids = []) {
         loginVerified: Number(row.login_verified || 0) === 1,
         sourceRegisteredAt: row.source_registered_at,
         exported: Number(row.exported || 0) === 1,
-        exportedAt: row.exported_at
+        exportedAt: row.exported_at,
+        sub2apiSubmitted: Number(row.sub2api_submitted || 0) === 1,
+        sub2apiSubmittedAt: row.sub2api_submitted_at,
+        sub2apiAccountId: row.sub2api_account_id || ''
     }));
 }
 
@@ -4411,6 +4949,33 @@ async function markSubAccountCredentialsExported(ids = []) {
         normalizedIds
     );
     return Number(result?.affectedRows || 0);
+}
+
+async function markSubAccountSub2apiResult(id, result = {}) {
+    const normalizedId = Number(id);
+    if (!Number.isInteger(normalizedId) || normalizedId <= 0) {
+        return 0;
+    }
+    const success = Boolean(result.success);
+    const accountId = String(result.accountId || result.account_id || '').trim().slice(0, 128);
+    const message = String(result.message || result.error || '').trim().slice(0, 4000);
+    const updateResult = await runExecute(
+        success
+            ? `UPDATE sub_account_pool
+                  SET sub2api_submitted = 1,
+                      sub2api_submitted_at = CURRENT_TIMESTAMP,
+                      sub2api_account_id = ?,
+                      sub2api_last_error = '',
+                      sub2api_last_attempt_at = CURRENT_TIMESTAMP
+                WHERE id = ?`
+            : `UPDATE sub_account_pool
+                  SET sub2api_submitted = 0,
+                      sub2api_last_error = ?,
+                      sub2api_last_attempt_at = CURRENT_TIMESTAMP
+                WHERE id = ?`,
+        [success ? accountId : message, normalizedId]
+    );
+    return Number(updateResult?.affectedRows || 0);
 }
 
 
@@ -4459,6 +5024,7 @@ async function cleanupExpiredSmsbowerPoolEmails(options = {}) {
         if (!deleteIds.length) {
             return { deleted: 0, ids: [], emails: [] };
         }
+        await archivePoolEmailsByIds(deleteIds, { connection });
         const resourceKeys = Array.from(new Set(rows.map((row) => String(row.code_resource_key || '').trim()).filter(Boolean)));
         const lockWhere = [`pool_email_id IN (${deleteIds.map(() => '?').join(', ')})`];
         const lockParams = [...deleteIds];
@@ -4794,8 +5360,35 @@ async function splitPoolEmails(ids = [], splitCountInput = 5, splitModeInput = '
     return result;
 }
 
+async function archivePoolEmailsByIds(ids = [], options = {}) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    if (!normalizedIds.length) {
+        return { requested: 0, archived: 0 };
+    }
+
+    const placeholders = normalizedIds.map(() => '?').join(', ');
+    const columnList = POOL_EMAIL_ARCHIVE_COLUMNS.map((column) => `\`${column}\``).join(', ');
+    const selectList = POOL_EMAIL_ARCHIVE_COLUMNS.map((column) => `pe.\`${column}\``).join(', ');
+    const result = await runExecute(
+        `REPLACE INTO pool_email_archive (${columnList})
+         SELECT ${selectList}
+           FROM pool_emails pe
+          WHERE pe.id IN (${placeholders})`,
+        normalizedIds,
+        { connection: options.connection }
+    );
+    return {
+        requested: normalizedIds.length,
+        // REPLACE 命中旧记录时 affectedRows 可能按 delete+insert 计 2；这里单独用 requested 表示目标数量。
+        archived: Number(result?.affectedRows || 0)
+    };
+}
+
 async function deletePoolEmail(id) {
-    await runExecute(`DELETE FROM pool_emails WHERE id = ?`, [Number(id)]);
+    const result = await hardDeletePoolEmails([Number(id)]);
+    return Number(result.deleted || 0);
 }
 
 async function deactivatePoolEmails(ids = []) {
@@ -4830,9 +5423,48 @@ async function deactivatePoolEmails(ids = []) {
     });
 }
 
+async function hardDeletePoolEmails(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    if (!normalizedIds.length) {
+        return { requested: 0, deleted: 0, locksReleased: 0, archived: 0 };
+    }
+
+    return withTransaction(async (connection) => {
+        const placeholders = normalizedIds.map(() => '?').join(', ');
+        const archiveResult = await archivePoolEmailsByIds(normalizedIds, { connection });
+        const [lockResult] = await connection.execute(
+            `DELETE FROM pool_email_code_resource_locks
+              WHERE pool_email_id IN (${placeholders})`,
+            normalizedIds
+        );
+        const [deleteResult] = await connection.execute(
+            `DELETE FROM pool_emails
+              WHERE id IN (${placeholders})`,
+            normalizedIds
+        );
+        return {
+            requested: normalizedIds.length,
+            deleted: Number(deleteResult?.affectedRows || 0),
+            locksReleased: Number(lockResult?.affectedRows || 0),
+            archived: Number(archiveResult?.archived || 0)
+        };
+    });
+}
+
 async function clearPoolEmails() {
-    const result = await runExecute(`DELETE FROM pool_emails`);
-    return Number(result.affectedRows || 0);
+    const rows = await runQuery(`SELECT id FROM pool_emails`);
+    const ids = rows.map((row) => Number(row.id)).filter((id) => Number.isInteger(id) && id > 0);
+    if (!ids.length) {
+        return 0;
+    }
+    let deleted = 0;
+    for (const chunk of chunkList(ids, 500)) {
+        const result = await hardDeletePoolEmails(chunk);
+        deleted += Number(result.deleted || 0);
+    }
+    return deleted;
 }
 
 async function clearPoolEmailMotherCooldown(ids = []) {
@@ -4937,6 +5569,42 @@ async function releasePoolEmailCodeResourceLockForTarget(input = {}) {
         params
     );
     return Number(result?.affectedRows || 0);
+}
+
+async function getPoolEmailUsedCountsByCodeResourceKeys(resourceKeys = [], options = {}) {
+    const keys = [...new Set(
+        (Array.isArray(resourceKeys) ? resourceKeys : [])
+            .map((key) => String(key || '').trim())
+            .filter(Boolean)
+    )];
+    const counts = new Map();
+    if (!keys.length) {
+        return counts;
+    }
+    for (const chunk of chunkList(keys, 500)) {
+        const rows = await runQuery(
+            `SELECT code_resource_key,
+                    COUNT(*) AS used_count
+              FROM pool_emails
+              WHERE code_resource_key IN (${chunk.map(() => '?').join(', ')})
+                AND is_active = 1
+                AND no_promo = 0
+                AND (
+                    mother_registered = 1
+                    OR mother_register_fail_count > 0
+                )
+              GROUP BY code_resource_key`,
+            chunk,
+            { connection: options.connection }
+        );
+        for (const row of rows) {
+            const key = String(row.code_resource_key || '').trim();
+            if (key) {
+                counts.set(key, Number(row.used_count || 0));
+            }
+        }
+    }
+    return counts;
 }
 
 async function getPoolEmailReservationDiagnostics(excludedIds = []) {
@@ -5200,10 +5868,6 @@ async function listMotherBatchRegisterAvailablePoolEmailIds(limit = 10000) {
     const staleThreshold = new Date(Date.now() - ASSET_LOCK_STALE_MS);
     const lockStaleThreshold = new Date(Date.now() - POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS);
     const maxRows = Math.max(1, Math.min(100000, Math.floor(Number(limit) || 10000)));
-    const resourceExpr = "COALESCE(NULLIF(pe.code_resource_key, ''), SHA2(TRIM(pe.password), 256))";
-    const usedResourceExpr = "COALESCE(NULLIF(used.code_resource_key, ''), SHA2(TRIM(used.password), 256))";
-    const aliasRankExpr = motherBatchRegisterAliasRankSql('pe');
-    const rootEmailExpr = motherBatchRegisterRootEmailSql('pe');
     const freshRegistrationSql = poolEmailFreshRegistrationSql('pe');
     const queryLimit = Math.min(
         100000,
@@ -5211,34 +5875,23 @@ async function listMotherBatchRegisterAvailablePoolEmailIds(limit = 10000) {
     );
     const rows = await runQuery(
         `SELECT pe.id,
-                ${resourceExpr} AS code_resource_key,
-                (
-                    SELECT COUNT(*)
-                      FROM pool_emails used
-                     WHERE used.is_active = 1
-                       AND COALESCE(used.no_promo, 0) = 0
-                       AND ${usedResourceExpr} = ${resourceExpr}
-                       AND (
-                            COALESCE(used.mother_registered, 0) = 1
-                            OR COALESCE(used.mother_register_fail_count, 0) > 0
-                       )
-                ) AS used_count,
-                ${aliasRankExpr} AS alias_rank,
-                ${rootEmailExpr} AS root_email
+                pe.code_resource_key
            FROM pool_emails pe
            LEFT JOIN pool_email_code_resource_locks crl
-             ON crl.resource_key = ${resourceExpr}
+             ON crl.resource_key = pe.code_resource_key
             AND crl.locked_at >= ?
           WHERE pe.is_active = 1
             AND ${freshRegistrationSql}
-            AND (LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%')
+            AND pe.code_resource_key <> ''
+            AND (pe.password LIKE 'http://%' OR pe.password LIKE 'https://%')
             AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
             AND crl.resource_key IS NULL
-          ORDER BY alias_rank ASC,
-                   root_email ASC,
-                   pe.id ASC
+          ORDER BY pe.id ASC
           LIMIT ${queryLimit}`,
         [lockStaleThreshold, staleThreshold]
+    );
+    const usedCountsByResource = await getPoolEmailUsedCountsByCodeResourceKeys(
+        rows.map((row) => row.code_resource_key)
     );
     const remainingByResource = new Map();
     const ids = [];
@@ -5249,7 +5902,7 @@ async function listMotherBatchRegisterAvailablePoolEmailIds(limit = 10000) {
         }
         const resourceKey = String(row.code_resource_key || '').trim() || `pool-email:${id}`;
         if (!remainingByResource.has(resourceKey)) {
-            const usedCount = Math.max(0, Math.floor(Number(row.used_count || 0) || 0));
+            const usedCount = Math.max(0, Math.floor(Number(usedCountsByResource.get(resourceKey) || 0) || 0));
             remainingByResource.set(
                 resourceKey,
                 Math.max(0, MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE - usedCount)
@@ -5286,10 +5939,6 @@ async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], opti
     const ownerPrefix = String(ownerKey || 'mother-batch').trim() || 'mother-batch';
     const reservationOwner = `${ownerPrefix}:${Date.now().toString(36)}:${crypto.randomBytes(3).toString('hex')}`.slice(0, 64);
     const lockStaleThreshold = new Date(Date.now() - POOL_EMAIL_CODE_RESOURCE_LOCK_STALE_MS);
-    const resourceExpr = "COALESCE(NULLIF(pe.code_resource_key, ''), SHA2(TRIM(pe.password), 256))";
-    const usedResourceExpr = "COALESCE(NULLIF(used.code_resource_key, ''), SHA2(TRIM(used.password), 256))";
-    const aliasRankExpr = motherBatchRegisterAliasRankSql('pe');
-    const rootEmailExpr = motherBatchRegisterRootEmailSql('pe');
     const freshRegistrationSql = poolEmailFreshRegistrationSql('pe');
 
     await releaseStalePoolEmailCodeResourceLocks().catch(() => 0);
@@ -5300,39 +5949,41 @@ async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], opti
                     COALESCE(pe.mother_password, '') AS mother_password,
                     COALESCE(pe.mother_mfa_link, '') AS mother_mfa_link,
                     COALESCE(pe.mother_login_verified, 0) AS mother_login_verified,
-                    ${resourceExpr} AS code_resource_key,
-                    ${aliasRankExpr} AS alias_rank,
-                    ${rootEmailExpr} AS root_email
+                    pe.code_resource_key
                FROM pool_emails pe
                LEFT JOIN pool_email_code_resource_locks crl
-                 ON crl.resource_key = ${resourceExpr}
+                 ON crl.resource_key = pe.code_resource_key
                 AND crl.locked_at >= ?
               WHERE pe.is_active = 1
                 AND ${freshRegistrationSql}
-                AND (LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%')
+                AND pe.code_resource_key <> ''
+                AND (pe.password LIKE 'http://%' OR pe.password LIKE 'https://%')
                 AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
                 AND crl.resource_key IS NULL
-                AND (
-                    SELECT COUNT(*)
-                      FROM pool_emails used
-                     WHERE used.is_active = 1
-                       AND COALESCE(used.no_promo, 0) = 0
-                       AND ${usedResourceExpr} = ${resourceExpr}
-                       AND (
-                            COALESCE(used.mother_registered, 0) = 1
-                            OR COALESCE(used.mother_register_fail_count, 0) > 0
-                       )
-                ) < ?
                 ${allowedSql}
                 ${excludedSql}
-              ORDER BY alias_rank ASC,
-                       root_email ASC,
-                       pe.id ASC
-              LIMIT 1`,
-            [lockStaleThreshold, staleThreshold, MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE, ...allowedPoolEmailIds, ...excludedPoolEmailIds]
+              ORDER BY pe.id ASC
+              LIMIT 500`,
+            [lockStaleThreshold, staleThreshold, ...allowedPoolEmailIds, ...excludedPoolEmailIds]
         );
-        const candidate = candidates[0];
+        const usedCountsByResource = await getPoolEmailUsedCountsByCodeResourceKeys(
+            candidates.map((row) => row.code_resource_key)
+        );
+        const candidate = candidates.find((row) => {
+            const codeResourceKey = String(row.code_resource_key || '').trim();
+            return codeResourceKey
+                && Number(usedCountsByResource.get(codeResourceKey) || 0) < MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE;
+        });
         if (!candidate) {
+            if (candidates.length > 0) {
+                for (const row of candidates) {
+                    const id = Number(row.id);
+                    if (Number.isInteger(id) && id > 0) {
+                        excludedPoolEmailIds.push(id);
+                    }
+                }
+                continue;
+            }
             return null;
         }
         const codeResourceKey = String(candidate.code_resource_key || normalizePoolEmailCodeResourceKey(candidate.password)).trim();
@@ -6894,6 +7545,7 @@ module.exports = {
     getActivationAttemptLimit,
     recordActivationAttemptFailure,
     resetActivationAttemptFailure,
+    importPhoneAssets,
     deletePhoneAsset,
     recordPhoneSmsNoCodeFailure,
     recordPhonePaypalRejectedFailure,
@@ -6901,6 +7553,8 @@ module.exports = {
     updatePhoneAssetStatus,
     deleteCardAsset,
     bulkImportPoolEmails,
+    classifyPoolEmailText,
+    classifyPoolEmailList,
     importSmsbowerPoolEmails,
     cleanupExpiredSmsbowerPoolEmails,
     listPoolEmails,
@@ -6918,10 +7572,13 @@ module.exports = {
     listSubAccounts,
     listSubAccountCredentialExportRows,
     markSubAccountCredentialsExported,
+    markSubAccountSub2apiResult,
     deleteSubAccounts,
     splitPoolEmails,
     deletePoolEmail,
     deactivatePoolEmails,
+    archivePoolEmailsByIds,
+    hardDeletePoolEmails,
     clearPoolEmails,
     clearPoolEmailMotherCooldown,
     getPoolEmailReservationDiagnostics,

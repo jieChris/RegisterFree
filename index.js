@@ -208,6 +208,8 @@ function parseSmsApiTimestampMs(value) {
         'createdAt',
         'sent_at',
         'sentAt',
+        'dateTime',
+        'datetime',
         'date',
         'time',
         'timestamp'
@@ -226,6 +228,15 @@ function parseSmsApiTimestampMs(value) {
         const parsed = new Date(text.replace(/Z$/, '+00:00')).getTime();
         if (Number.isFinite(parsed) && parsed > 0) {
             return parsed;
+        }
+    }
+    for (const key of ['sms', 'message', 'msg', 'data', 'result']) {
+        const nested = value[key];
+        if (nested && typeof nested === 'object') {
+            const nestedMs = parseSmsApiTimestampMs(nested);
+            if (nestedMs > 0) {
+                return nestedMs;
+            }
         }
     }
     return 0;
@@ -333,7 +344,7 @@ function classifySmsApiResponseText(rawBody) {
     }
 
     const fatalMatch = text.match(
-        /查询码错误|查询码无效|查询码(?:已)?(?:到期|过期)|订单不存在|订单号不存在|订单已失效|项目不存在|项目ID错误|参数错误|请求参数错误|签名错误|invalid\s+(?:query|order|request|parameter)|(?:query|order|request|parameter)\s+invalid|(?:query|order)\s+(?:expired|disabled)|expired\s+(?:query|order)|bad\s+request/i
+        /查询码错误|查询码无效|查询码(?:已)?(?:到期|过期)|订单不存在|订单号不存在|订单已失效|项目不存在|项目ID错误|参数错误|请求参数错误|签名错误|invalid\s+(?:query|order|request|parameter)|(?:query|order|request|parameter)\s+invalid|(?:query|order)\s+(?:expired|disabled)|expired\s+(?:query|order)|bad\s+request|BAD_KEY|BAD_ACTION|NO_ACTIVATION|NOT_FOUND|ACCESS_CANCEL|STATUS_CANCEL/i
     );
     if (fatalMatch) {
         return {
@@ -344,7 +355,7 @@ function classifySmsApiResponseText(rawBody) {
 
     if (text.includes('no|')
         || text.includes('暂无验证码')
-        || /no\s*(message|sms|code)|not\s*received|no\s*data|没有.*验证码|未收到.*验证码|pending|wait|waiting|not\s*ready|try\s*again|unprocessable/i.test(text)) {
+        || /no\s*(message|sms|code)|not\s*received|no\s*data|没有.*验证码|未收到.*验证码|pending|wait|waiting|not\s*ready|try\s*again|unprocessable|"sms"\s*:\s*null|verificationType"\s*:\s*0/i.test(text)) {
         return {
             kind: 'no_code',
             message: text.slice(0, 200)

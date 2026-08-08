@@ -284,6 +284,25 @@ def _extract_register_email_verification_mode(payload: Any) -> str:
     return ""
 
 
+def _extract_register_login_method_types(payload: Any) -> set[str]:
+    page_payload = _extract_auth_page_payload(payload)
+    login_methods = page_payload.get("login_methods")
+    if not isinstance(login_methods, list):
+        return set()
+    return {
+        str(item.get("type") or item.get("method") or "").strip().lower()
+        for item in login_methods
+        if isinstance(item, dict)
+    }
+
+
+def _payload_offers_login_password_from_email_otp(payload: Any) -> bool:
+    return bool(
+        _extract_auth_page_type(payload) == "email_otp_verification"
+        and "password" in _extract_register_login_method_types(payload)
+    )
+
+
 def _payload_points_to_password_step(payload: Any) -> bool:
     continue_url = str(_extract_continue_url(payload) or "").strip().lower()
     page_type = _extract_auth_page_type(payload)
@@ -310,14 +329,39 @@ def _payload_allows_register_password_before_email_otp(payload: Any) -> bool:
         return False
     page_type = _extract_auth_page_type(payload)
     continue_url = str(_extract_continue_url(payload) or "").strip().lower()
-    # 这是注册模块；只要提交邮箱后进入 email-verification，就优先按页面上的
-    # “Continue with password / 使用密码继续”路径尝试设置密码，然后再提交 OTP。
+    # 这是注册模块；邮箱提交后只要出现「密码页」或「邮箱验证码页上可选择
+    # Continue with password / 使用密码继续」，都必须先走密码，再看下一步
+    # 是否需要邮箱 OTP。即使 passwordless/send-otp 可用，也不再绕过密码。
+    #
+    # 三类正常入口：
+    #   1) email_otp_verification / email-verification：在 OTP 页选择“使用密码继续”；
+    #   2) signup_password / /create-account/password：注册流程直接进入设置密码；
+    #   3) login_password / /log-in/password：邮箱实际已注册，走密码登录分支。
+    #
     # 实测有些注册会话 payload 会标成 passwordless_login，但页面路径仍可进入
     # /create-account/password；因此不能只限定 passwordless_signup。
     return bool(
-        page_type == "email_otp_verification"
+        _payload_points_to_password_step(payload)
+        or page_type in {"signup_password", "login_password"}
+        or page_type == "email_otp_verification"
         or "email-verification" in continue_url
     )
+
+
+def _resolve_register_password_before_email_otp_url(payload: Any) -> str:
+    continue_url = str(_extract_continue_url(payload) or "").strip()
+    lowered_url = continue_url.lower()
+    page_type = _extract_auth_page_type(payload)
+    if continue_url and (
+        "/log-in/password" in lowered_url
+        or "/create-account/password" in lowered_url
+        or lowered_url.endswith("/password")
+        or "/password?" in lowered_url
+    ):
+        return str(urljoin("https://auth.openai.com/", continue_url)).strip()
+    if page_type == "login_password" or _payload_offers_login_password_from_email_otp(payload):
+        return "https://auth.openai.com/log-in/password"
+    return "https://auth.openai.com/create-account/password"
 
 
 def _build_after_page_payload(*, url: str) -> dict[str, Any]:
@@ -1337,7 +1381,7 @@ async def run_chatgpt_http_register(
         original_email_continue_url = email_continue_url
         password_before_email_otp_enabled = _payload_allows_register_password_before_email_otp(email_payload)
         if password_before_email_otp_enabled:
-            password_page_url = "https://auth.openai.com/create-account/password"
+            password_page_url = _resolve_register_password_before_email_otp_url(email_payload)
             trace.write(
                 {
                     "ts": _iso_now(),
@@ -1415,26 +1459,41 @@ async def run_chatgpt_http_register(
                     else:
                         candidate_email_payload = password_res.get("payload") if isinstance(password_res.get("payload"), dict) else {}
                         candidate_email_continue_url = str(password_res.get("continueUrl") or _extract_continue_url(candidate_email_payload) or "").strip()
-                        password_after_page_type = _extract_auth_page_type(candidate_email_payload)
-                        password_after_mode = _extract_register_email_verification_mode(candidate_email_payload)
-                        if password_after_page_type == "email_otp_verification" and password_after_mode == "passwordless_login":
-                            password_before_email_otp_fallback_reason = "still_passwordless_login"
+                        candidate_next_payload = (
+                            candidate_email_payload
+                            if candidate_email_payload
+                            else _build_after_page_payload(url=candidate_email_continue_url)
+                        )
+                        password_after_page_type = _extract_auth_page_type(candidate_next_payload)
+                        password_after_mode = _extract_register_email_verification_mode(candidate_next_payload)
+                        if _payload_points_to_password_step(candidate_next_payload):
+                            password_before_email_otp_fallback_reason = "still_password_step"
                             trace.write(
                                 {
                                     "ts": _iso_now(),
-                                    "stage": "http_register_password_before_otp_not_applied",
+                                    "stage": "http_register_password_before_otp_not_advanced",
                                     "reason": password_before_email_otp_fallback_reason,
                                     "continueUrl": _sanitize_url_for_log(candidate_email_continue_url),
                                     "pageType": password_after_page_type,
                                     "emailVerificationMode": password_after_mode,
-                                    "hints": _collect_auth_step_hints(candidate_email_payload),
+                                    "hints": _collect_auth_step_hints(candidate_next_payload),
                                 }
                             )
-                            if candidate_email_payload:
-                                email_payload = candidate_email_payload
+                            if candidate_next_payload:
+                                email_payload = candidate_next_payload
                                 email_continue_url = candidate_email_continue_url or email_continue_url
+                        elif not candidate_next_payload and not candidate_email_continue_url:
+                            password_before_email_otp_fallback_reason = "password_submit_no_next_step"
+                            trace.write(
+                                {
+                                    "ts": _iso_now(),
+                                    "stage": "http_register_password_before_otp_no_next_step",
+                                    "reason": password_before_email_otp_fallback_reason,
+                                    "passwordPageUrl": _sanitize_url_for_log(loaded_password_page_url),
+                                }
+                            )
                         else:
-                            email_payload = candidate_email_payload
+                            email_payload = candidate_next_payload
                             email_continue_url = candidate_email_continue_url
                             last_known_url = email_continue_url or loaded_password_page_url or last_known_url
                             password_before_email_otp_completed = True
@@ -1618,6 +1677,8 @@ async def run_chatgpt_http_register(
 
         final_payload = password_res.get("payload") if isinstance(password_res.get("payload"), dict) else {}
         final_continue_url = str(password_res.get("continueUrl") or _extract_continue_url(final_payload) or "").strip()
+        if (not final_payload) and final_continue_url:
+            final_payload = _build_after_page_payload(url=final_continue_url)
         last_known_url = final_continue_url or last_known_url
         if needs_password_step:
             await _report_http_stage(

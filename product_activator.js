@@ -498,7 +498,8 @@ function buildProtocolWorkerIsolationEnv(runtimeJobKey = '', options = {}) {
 const REGISTRATION_PROGRESS_MARKERS = [
     ['[HTTP注册] 已选择纯 HTTP 注册模式', 3, '正在启动 HTTP 注册流程...'],
     ['[HTTP注册] 已选择纯 HTTP 模式', 3, '正在启动 HTTP 账号流程...'],
-    ['邮箱已标记为已注册，改用邮箱验证码登录', 8, '正在通过邮箱验证码登录已注册账号...'],
+    ['邮箱已标记为已注册，改用密码登录', 8, '正在通过密码登录已注册账号...'],
+    ['starting pure HTTP password login', 10, '正在通过 HTTP 密码登录账号...'],
     ['starting pure HTTP passwordless login', 10, '正在通过 HTTP 验证码登录账号...'],
     ['ChatGPT HTTP 登录', 10, 'HTTP 登录进行中...'],
     ['HTTP 登录】使用邮箱验证码登录', 14, '正在发送登录验证码...'],
@@ -2402,8 +2403,13 @@ async function runRegistrationProcess(onProgress, runtimeJobKey = '', excludedPo
     const poolEmailApiReady = childEnv.POOL_EMAIL_API_ENABLED !== '0' && poolSlotHasApiUrl;
     const poolSlotHasDirectCredential = Boolean(poolSlotPassword && !poolSlotHasApiUrl);
     const poolMasterRouterReady = poolMasterImapReady && Boolean(childEnv.MAIL_ROUTER_URL);
+    const poolSlotExistingPasswordMfaReady = Boolean(
+        poolSlot?.registered
+        && String(poolSlot?.motherPassword || '').trim()
+        && String(poolSlot?.motherMfaLink || '').trim()
+    );
     const poolSlotUsableForRegistration = registrationMode === 'http'
-        ? (poolEmailApiReady || poolMasterRouterReady)
+        ? (poolEmailApiReady || poolMasterRouterReady || poolSlotExistingPasswordMfaReady)
         : (poolMasterRouterReady || poolEmailApiReady || Boolean(poolSlot?.refreshToken) || poolSlotHasDirectCredential);
 
     if (poolSlot && poolSlot.email && poolSlotUsableForRegistration) {
@@ -2413,11 +2419,15 @@ async function runRegistrationProcess(onProgress, runtimeJobKey = '', excludedPo
         childEnv.POOL_EMAIL_CLIENT_ID = poolSlot.clientId || '';
         childEnv.POOL_EMAIL_REFRESH_TOKEN = poolSlot.refreshToken || '';
         childEnv.POOL_EMAIL_REGISTERED = poolSlot.registered ? '1' : '0';
+        childEnv.POOL_EMAIL_MOTHER_PASSWORD = poolSlot.motherPassword || '';
+        childEnv.POOL_EMAIL_MOTHER_MFA_LINK = poolSlot.motherMfaLink || '';
+        childEnv.OPENAI_ACCOUNT_PASSWORD = poolSlot.motherPassword || '';
+        childEnv.OPENAI_ACCOUNT_MFA_LINK = poolSlot.motherMfaLink || '';
         childEnv.POOL_EMAIL_IMAP_HOST = String(await store.getAppConfigValue('pool_email_imap_host', 'outlook.office365.com')).trim() || 'outlook.office365.com';
         childEnv.POOL_EMAIL_INCLUDE_JUNK = String(await store.getAppConfigValue('pool_email_include_junk', '1')) === '1' ? '1' : '0';
     } else if (poolSlot?.id) {
         poolSlotRejectedReason = registrationMode === 'http'
-            ? 'HTTP 注册邮箱池需要邮箱 API URL，或开启主邮箱 IMAP + mail-router'
+            ? 'HTTP 注册邮箱池需要邮箱 API URL，或开启主邮箱 IMAP + mail-router；已注册登录则需要 mother_password + mother_mfa_link'
             : '邮箱池账号缺少可用收信凭证';
         await store.releasePoolEmailReservation(poolSlot.id).catch(() => { });
         poolSlot = null;

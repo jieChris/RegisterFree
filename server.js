@@ -1,5 +1,5 @@
 const express = require('express');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, fork, execFileSync } = require('child_process');
 const path = require('path');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -15,7 +15,25 @@ const runtimeLog = require('./runtime-log');
 const { isImapAuthConfigured, initializeImapAuth, getImapAuthHeaders } = require('./imap-auth');
 const { buildBillingFromProxy } = require('./us-billing-generator');
 const { generateSafeAccountPassword } = require('./password-generator');
-const { normalizePaymentNetworkMode } = require('./payment-network');
+const { isDirectProxyValue, normalizePaymentNetworkMode } = require('./payment-network');
+const {
+    DEFAULT_TIGER_SMS_BASE_URL,
+    createTigerSmsClient,
+    normalizeTigerSmsBaseUrl,
+    normalizeTigerSmsPhoneForPool,
+    redactTigerSmsSecret
+} = require('./tiger-sms-client');
+const {
+    DEFAULT_SUB2API_OPENAI_REDIRECT_URI,
+    createSub2ApiClient,
+    normalizeSub2ApiBaseUrl,
+    normalizeSub2ApiAdminAuthType,
+    normalizeSub2ApiAdminToken,
+    normalizeSub2ApiRedirectUri,
+    parseSub2ApiGroupIds,
+    normalizeOptionalInteger,
+    redactSub2ApiSecret
+} = require('./sub2api-client');
 const productGenerationQueue = require('./product_generation_queue');
 const {
     RECOVERY_ACTIONS,
@@ -5501,6 +5519,497 @@ async function acquireOnePoolEmailFromConfiguredApi(providerInput = 'smsbower') 
     };
 }
 
+function normalizeTigerSmsText(value, fallback = '') {
+    const text = String(value ?? '').trim();
+    return text || fallback;
+}
+
+function normalizeTigerSmsCount(value) {
+    return Math.max(1, Math.min(50, Number.parseInt(value, 10) || 1));
+}
+
+function normalizeTigerSmsMaxPriceInput(value) {
+    const text = String(value ?? '').trim();
+    if (!text) {
+        return '';
+    }
+    if (!/^\d+(?:\.\d+)?$/.test(text)) {
+        throw new Error('Tiger SMS 最高价必须是数字，例如 0.2；留空表示不限制');
+    }
+    return text;
+}
+
+function redactTigerSmsMessage(message) {
+    return redactTigerSmsSecret(String(message || ''));
+}
+
+async function getStoredTigerSmsConfig() {
+    const [
+        apiKey,
+        baseUrl,
+        serviceCode,
+        country,
+        maxPrice
+    ] = await Promise.all([
+        store.getAppConfigValue('tiger_sms_api_key', process.env.TIGER_SMS_API_KEY || ''),
+        store.getAppConfigValue('tiger_sms_base_url', process.env.TIGER_SMS_BASE_URL || DEFAULT_TIGER_SMS_BASE_URL),
+        store.getAppConfigValue('tiger_sms_service_code', process.env.TIGER_SMS_SERVICE_CODE || ''),
+        store.getAppConfigValue('tiger_sms_country', process.env.TIGER_SMS_COUNTRY || '6'),
+        store.getAppConfigValue('tiger_sms_max_price', process.env.TIGER_SMS_MAX_PRICE || '')
+    ]);
+    return {
+        apiKey: normalizeTigerSmsText(apiKey),
+        baseUrl: normalizeTigerSmsBaseUrl(baseUrl || DEFAULT_TIGER_SMS_BASE_URL),
+        serviceCode: normalizeTigerSmsText(serviceCode),
+        country: normalizeTigerSmsText(country, '6'),
+        maxPrice: normalizeTigerSmsMaxPriceInput(maxPrice)
+    };
+}
+
+async function saveTigerSmsConfigValues(config = {}) {
+    const tasks = [];
+    const apiKey = normalizeTigerSmsText(config.apiKey ?? config.api_key);
+    if (apiKey) {
+        tasks.push(store.setAppConfigValue('tiger_sms_api_key', apiKey));
+    }
+    if (config.baseUrl != null || config.base_url != null) {
+        tasks.push(store.setAppConfigValue('tiger_sms_base_url', normalizeTigerSmsBaseUrl(config.baseUrl ?? config.base_url)));
+    }
+    if (config.serviceCode != null || config.service_code != null || config.service != null) {
+        tasks.push(store.setAppConfigValue('tiger_sms_service_code', normalizeTigerSmsText(config.serviceCode ?? config.service_code ?? config.service)));
+    }
+    if (config.country != null) {
+        tasks.push(store.setAppConfigValue('tiger_sms_country', normalizeTigerSmsText(config.country, '6')));
+    }
+    if (config.maxPrice != null || config.max_price != null) {
+        tasks.push(store.setAppConfigValue('tiger_sms_max_price', normalizeTigerSmsMaxPriceInput(config.maxPrice ?? config.max_price)));
+    }
+    if (tasks.length) {
+        await Promise.all(tasks);
+    }
+}
+
+function buildTigerSmsClientFromConfig(config = {}) {
+    return createTigerSmsClient({
+        apiKey: config.apiKey,
+        baseUrl: config.baseUrl
+    });
+}
+
+function buildTigerSmsConfigResponse(config, extra = {}) {
+    return {
+        apiKeySet: Boolean(config.apiKey),
+        baseUrl: config.baseUrl,
+        serviceCode: config.serviceCode,
+        country: config.country,
+        maxPrice: config.maxPrice,
+        ...extra
+    };
+}
+
+function buildTigerSmsGetNumberParams(config) {
+    const service = normalizeTigerSmsText(config.serviceCode);
+    if (!service) {
+        throw new Error('请先填写 Tiger SMS 服务 code（service），例如对应目标平台的服务代码');
+    }
+    const params = {
+        service,
+        country: normalizeTigerSmsText(config.country, '6')
+    };
+    if (config.maxPrice) {
+        params.maxPrice = config.maxPrice;
+    }
+    return params;
+}
+
+app.post('/api/admin/phones/tiger-sms-config', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const stored = await getStoredTigerSmsConfig();
+        const apiKeyInput = normalizeTigerSmsText(req.body?.apiKey ?? req.body?.api_key);
+        const config = {
+            apiKey: apiKeyInput || stored.apiKey,
+            baseUrl: normalizeTigerSmsBaseUrl(req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl),
+            serviceCode: normalizeTigerSmsText(req.body?.serviceCode ?? req.body?.service_code ?? req.body?.service ?? stored.serviceCode),
+            country: normalizeTigerSmsText(req.body?.country ?? stored.country, '6'),
+            maxPrice: normalizeTigerSmsMaxPriceInput(req.body?.maxPrice ?? req.body?.max_price ?? stored.maxPrice)
+        };
+        await saveTigerSmsConfigValues({
+            apiKey: apiKeyInput,
+            baseUrl: config.baseUrl,
+            serviceCode: config.serviceCode,
+            country: config.country,
+            maxPrice: config.maxPrice
+        });
+        res.json({
+            success: true,
+            message: 'Tiger SMS 配置已保存',
+            ...buildTigerSmsConfigResponse(config)
+        });
+    } catch (error) {
+        res.status(400).json({ success: false, message: redactTigerSmsMessage(error.message || String(error || '')) });
+    }
+});
+
+app.post('/api/admin/phones/tiger-sms-test', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const stored = await getStoredTigerSmsConfig();
+        const apiKeyInput = normalizeTigerSmsText(req.body?.apiKey ?? req.body?.api_key);
+        const config = {
+            apiKey: apiKeyInput || stored.apiKey,
+            baseUrl: normalizeTigerSmsBaseUrl(req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl),
+            serviceCode: normalizeTigerSmsText(req.body?.serviceCode ?? req.body?.service_code ?? req.body?.service ?? stored.serviceCode),
+            country: normalizeTigerSmsText(req.body?.country ?? stored.country, '6'),
+            maxPrice: normalizeTigerSmsMaxPriceInput(req.body?.maxPrice ?? req.body?.max_price ?? stored.maxPrice)
+        };
+        if (!config.apiKey) {
+            return res.status(400).json({ success: false, message: '请先填写 Tiger SMS API Key' });
+        }
+        const client = buildTigerSmsClientFromConfig(config);
+        const balance = await client.getBalance();
+        res.json({
+            success: true,
+            message: `Tiger SMS 连接成功，余额：${balance.balance || '0'}${balance.currency ? `（currency=${balance.currency}）` : ''}`,
+            ...buildTigerSmsConfigResponse(config),
+            balance: balance.balance,
+            currency: balance.currency,
+            raw: balance.raw
+        });
+    } catch (error) {
+        res.status(400).json({ success: false, message: redactTigerSmsMessage(error.message || String(error || '')) });
+    }
+});
+
+app.post('/api/admin/phones/tiger-sms-purchase', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const stored = await getStoredTigerSmsConfig();
+        const apiKeyInput = normalizeTigerSmsText(req.body?.apiKey ?? req.body?.api_key);
+        const config = {
+            apiKey: apiKeyInput || stored.apiKey,
+            baseUrl: normalizeTigerSmsBaseUrl(req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl),
+            serviceCode: normalizeTigerSmsText(req.body?.serviceCode ?? req.body?.service_code ?? req.body?.service ?? stored.serviceCode),
+            country: normalizeTigerSmsText(req.body?.country ?? stored.country, '6'),
+            maxPrice: normalizeTigerSmsMaxPriceInput(req.body?.maxPrice ?? req.body?.max_price ?? stored.maxPrice)
+        };
+        if (!config.apiKey) {
+            return res.status(400).json({ success: false, message: '请先填写 Tiger SMS API Key' });
+        }
+        const count = normalizeTigerSmsCount(req.body?.count ?? 1);
+        const params = buildTigerSmsGetNumberParams(config);
+        await saveTigerSmsConfigValues({
+            apiKey: apiKeyInput,
+            baseUrl: config.baseUrl,
+            serviceCode: config.serviceCode,
+            country: config.country,
+            maxPrice: config.maxPrice
+        });
+
+        const client = buildTigerSmsClientFromConfig(config);
+        const activations = [];
+        const errors = [];
+        for (let i = 0; i < count; i += 1) {
+            try {
+                const activation = await client.getNumber(params, { v2: true, fallbackToV1: true });
+                activations.push(activation);
+            } catch (error) {
+                const message = redactTigerSmsMessage(error.message || String(error || ''));
+                errors.push(message);
+                if (/NO_BALANCE|BAD_KEY|BAD_SERVICE|BAD_COUNTRY|BAD_MAX_PRICE|WRONG_MAX_PRICE|NO_PROVIDERS/i.test(message)) {
+                    break;
+                }
+            }
+        }
+
+        if (!activations.length) {
+            return res.status(400).json({
+                success: false,
+                message: errors[0] || 'Tiger SMS 未获取到可用号码',
+                errors,
+                ...buildTigerSmsConfigResponse(config, { count })
+            });
+        }
+
+        const importResult = await store.importPhoneAssets(activations.map((activation) => ({
+            phone: activation.phoneForPool || normalizeTigerSmsPhoneForPool(activation.phoneNumber),
+            key: activation.statusUrl,
+            statusUrl: activation.statusUrl
+        })));
+        const parts = [
+            `Tiger SMS 获取 ${activations.length}/${count} 个号码`,
+            `新写入 ${importResult.imported} 个手机号`
+        ];
+        if (importResult.updated) {
+            parts.push(`更新 ${importResult.updated} 个已有号码`);
+        }
+        if (errors.length) {
+            parts.push(`失败 ${errors.length} 次`);
+        }
+        res.json({
+            success: true,
+            message: parts.join('，'),
+            ...buildTigerSmsConfigResponse(config, { count }),
+            activations: activations.map((activation) => ({
+                activationId: activation.activationId,
+                phoneNumber: activation.phoneNumber,
+                phone: activation.phoneForPool || normalizeTigerSmsPhoneForPool(activation.phoneNumber),
+                statusUrl: activation.statusUrl,
+                activationCost: activation.activationCost,
+                currency: activation.currency
+            })),
+            errors,
+            ...importResult
+        });
+    } catch (error) {
+        res.status(400).json({ success: false, message: redactTigerSmsMessage(error.message || String(error || '')) });
+    }
+});
+
+function normalizeSub2ApiText(value, fallback = '') {
+    const text = String(value ?? '').trim();
+    return text || fallback;
+}
+
+function normalizeSub2ApiConfigShape(raw = {}, fallback = {}) {
+    const adminToken = normalizeSub2ApiAdminToken(raw.adminToken ?? raw.admin_token ?? fallback.adminToken ?? '');
+    const proxyId = normalizeOptionalInteger(raw.proxyId ?? raw.proxy_id ?? fallback.proxyId ?? null, { min: 1, fallback: null });
+    const baseUrlRaw = normalizeSub2ApiText(raw.baseUrl ?? raw.base_url ?? fallback.baseUrl ?? '');
+    return {
+        baseUrl: baseUrlRaw ? normalizeSub2ApiBaseUrl(baseUrlRaw) : '',
+        adminToken,
+        authType: normalizeSub2ApiAdminAuthType(raw.authType ?? raw.auth_type ?? fallback.authType ?? 'api_key', adminToken),
+        redirectUri: normalizeSub2ApiRedirectUri(raw.redirectUri ?? raw.redirect_uri ?? fallback.redirectUri ?? DEFAULT_SUB2API_OPENAI_REDIRECT_URI),
+        groupIdsText: Array.isArray(raw.groupIds ?? raw.group_ids)
+            ? parseSub2ApiGroupIds(raw.groupIds ?? raw.group_ids).join(',')
+            : normalizeSub2ApiText(raw.groupIds ?? raw.group_ids ?? fallback.groupIdsText ?? ''),
+        proxyId,
+        concurrency: Math.max(0, Number(raw.concurrency ?? fallback.concurrency ?? 1) || 1),
+        priority: Math.max(0, Number(raw.priority ?? fallback.priority ?? 50) || 50),
+        namePrefix: normalizeSub2ApiText(raw.namePrefix ?? raw.name_prefix ?? fallback.namePrefix ?? '')
+    };
+}
+
+async function getStoredSub2ApiConfig() {
+    const [
+        baseUrl,
+        adminToken,
+        authType,
+        redirectUri,
+        groupIdsText,
+        proxyId,
+        concurrency,
+        priority,
+        namePrefix
+    ] = await Promise.all([
+        store.getAppConfigValue('sub2api_base_url', process.env.SUB2API_BASE_URL || ''),
+        store.getAppConfigValue('sub2api_admin_token', process.env.SUB2API_ADMIN_TOKEN || ''),
+        store.getAppConfigValue('sub2api_admin_auth_type', process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key'),
+        store.getAppConfigValue('sub2api_openai_redirect_uri', process.env.SUB2API_OPENAI_REDIRECT_URI || DEFAULT_SUB2API_OPENAI_REDIRECT_URI),
+        store.getAppConfigValue('sub2api_openai_group_ids', process.env.SUB2API_OPENAI_GROUP_IDS || ''),
+        store.getAppConfigValue('sub2api_openai_proxy_id', process.env.SUB2API_OPENAI_PROXY_ID || ''),
+        store.getAppConfigValue('sub2api_openai_concurrency', process.env.SUB2API_OPENAI_CONCURRENCY || '1'),
+        store.getAppConfigValue('sub2api_openai_priority', process.env.SUB2API_OPENAI_PRIORITY || '50'),
+        store.getAppConfigValue('sub2api_openai_name_prefix', process.env.SUB2API_OPENAI_NAME_PREFIX || '')
+    ]);
+    return normalizeSub2ApiConfigShape({
+        baseUrl,
+        adminToken,
+        authType,
+        redirectUri,
+        groupIds: groupIdsText,
+        proxyId,
+        concurrency,
+        priority,
+        namePrefix
+    });
+}
+
+async function saveSub2ApiConfigValues(config = {}) {
+    const stored = await getStoredSub2ApiConfig().catch(() => ({
+        baseUrl: '',
+        adminToken: '',
+        authType: 'api_key',
+        redirectUri: DEFAULT_SUB2API_OPENAI_REDIRECT_URI,
+        groupIdsText: '',
+        proxyId: null,
+        concurrency: 1,
+        priority: 50,
+        namePrefix: ''
+    }));
+    const next = normalizeSub2ApiConfigShape(config, stored);
+    const tasks = [
+        store.setAppConfigValue('sub2api_base_url', next.baseUrl),
+        store.setAppConfigValue('sub2api_admin_auth_type', next.authType),
+        store.setAppConfigValue('sub2api_openai_redirect_uri', next.redirectUri),
+        store.setAppConfigValue('sub2api_openai_group_ids', next.groupIdsText),
+        store.setAppConfigValue('sub2api_openai_proxy_id', next.proxyId ? String(next.proxyId) : ''),
+        store.setAppConfigValue('sub2api_openai_concurrency', String(next.concurrency)),
+        store.setAppConfigValue('sub2api_openai_priority', String(next.priority)),
+        store.setAppConfigValue('sub2api_openai_name_prefix', next.namePrefix)
+    ];
+    const adminTokenInput = normalizeSub2ApiAdminToken(config.adminToken ?? config.admin_token ?? '');
+    if (adminTokenInput) {
+        tasks.push(store.setAppConfigValue('sub2api_admin_token', adminTokenInput));
+        next.adminToken = adminTokenInput;
+        next.authType = normalizeSub2ApiAdminAuthType(next.authType, adminTokenInput);
+    }
+    await Promise.all(tasks);
+    return next;
+}
+
+function buildSub2ApiConfigResponse(config, extra = {}) {
+    return {
+        baseUrl: config.baseUrl,
+        adminTokenSet: Boolean(config.adminToken),
+        authType: config.authType,
+        redirectUri: config.redirectUri,
+        groupIds: config.groupIdsText,
+        proxyId: config.proxyId || '',
+        concurrency: config.concurrency,
+        priority: config.priority,
+        namePrefix: config.namePrefix,
+        ...extra
+    };
+}
+
+async function getSub2ApiOAuthBrowserProxy() {
+    for (const key of ['register_proxy', 'proxy']) {
+        const raw = await store.getAppConfigValue(key, '').catch(() => '');
+        if (isDirectProxyValue(raw)) {
+            return '';
+        }
+        const picked = await store.getActiveProxy(key).catch(() => '');
+        if (picked && !isDirectProxyValue(picked)) {
+            return picked;
+        }
+    }
+    return '';
+}
+
+function runSub2ApiOAuthBrowserChild(flowConfig = {}) {
+    return new Promise((resolve, reject) => {
+        const scriptPath = path.join(__dirname, 'sub2api-oauth-submit.js');
+        const runDir = path.join(__dirname, 'logs', 'sub2api_oauth');
+        fs.mkdirSync(runDir, { recursive: true });
+        const fileName = `flow_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.json`;
+        const configPath = path.join(runDir, fileName);
+        fs.writeFileSync(configPath, JSON.stringify(flowConfig, null, 2), 'utf8');
+        const child = fork(scriptPath, ['--config', configPath], {
+            env: {
+                ...process.env,
+                HEADFUL: String(flowConfig.headful ? '1' : (process.env.HEADFUL || '0'))
+            },
+            stdio: ['ignore', 'pipe', 'pipe', 'ipc']
+        });
+        activeProcesses.add(child);
+        let settled = false;
+        let output = '';
+        let resultPayload = null;
+        let errorMessage = '';
+        const timeoutMs = Math.max(60000, Number(flowConfig.timeoutMs || 8 * 60 * 1000) || 8 * 60 * 1000);
+        const timer = setTimeout(() => {
+            if (settled) return;
+            errorMessage = 'Sub2API OAuth 浏览器子进程超时';
+            child.kill('SIGKILL');
+        }, timeoutMs + 30000);
+        const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            activeProcesses.delete(child);
+            try {
+                fs.unlinkSync(configPath);
+            } catch (_) { }
+            fn(value);
+        };
+        const appendOutput = (chunk) => {
+            const text = String(chunk || '');
+            output += text;
+            if (output.length > 20000) {
+                output = output.slice(-20000);
+            }
+        };
+        child.stdout?.on('data', appendOutput);
+        child.stderr?.on('data', appendOutput);
+        child.on('message', (msg) => {
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.type === 'result') {
+                resultPayload = msg.result || {};
+            } else if (msg.type === 'error') {
+                errorMessage = String(msg.message || '').trim();
+            }
+        });
+        child.on('error', (error) => {
+            errorMessage = error.message || String(error || '');
+        });
+        child.on('close', (code, signal) => {
+            if (code === 0 && resultPayload) {
+                finish(resolve, { result: resultPayload, output });
+                return;
+            }
+            const detail = errorMessage || output.split(/\r?\n/).filter(Boolean).slice(-3).join(' | ') || `exit=${code} signal=${signal || ''}`;
+            finish(reject, new Error(redactSub2ApiSecret(redactTigerSmsSecret(detail))));
+        });
+    });
+}
+
+app.post('/api/admin/sub2api/config', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const config = await saveSub2ApiConfigValues({
+            adminToken: req.body?.adminToken ?? req.body?.admin_token ?? '',
+            baseUrl: req.body?.baseUrl ?? req.body?.base_url ?? '',
+            authType: req.body?.authType ?? req.body?.auth_type ?? 'api_key',
+            redirectUri: req.body?.redirectUri ?? req.body?.redirect_uri ?? DEFAULT_SUB2API_OPENAI_REDIRECT_URI,
+            groupIds: req.body?.groupIds ?? req.body?.group_ids ?? '',
+            proxyId: req.body?.proxyId ?? req.body?.proxy_id ?? '',
+            concurrency: req.body?.concurrency ?? 1,
+            priority: req.body?.priority ?? 50,
+            namePrefix: req.body?.namePrefix ?? req.body?.name_prefix ?? ''
+        });
+        res.json({
+            success: true,
+            message: 'Sub2API 配置已保存',
+            ...buildSub2ApiConfigResponse(config)
+        });
+    } catch (error) {
+        res.status(400).json({ success: false, message: redactSub2ApiSecret(error.message || String(error || '')) });
+    }
+});
+
+app.post('/api/admin/sub2api/test', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const stored = await getStoredSub2ApiConfig();
+        const adminTokenInput = normalizeSub2ApiAdminToken(req.body?.adminToken ?? req.body?.admin_token ?? '');
+        const config = normalizeSub2ApiConfigShape({
+            baseUrl: req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl,
+            adminToken: adminTokenInput || stored.adminToken,
+            authType: req.body?.authType ?? req.body?.auth_type ?? stored.authType,
+            redirectUri: req.body?.redirectUri ?? req.body?.redirect_uri ?? stored.redirectUri,
+            groupIds: req.body?.groupIds ?? req.body?.group_ids ?? stored.groupIdsText,
+            proxyId: req.body?.proxyId ?? req.body?.proxy_id ?? stored.proxyId,
+            concurrency: req.body?.concurrency ?? stored.concurrency,
+            priority: req.body?.priority ?? stored.priority,
+            namePrefix: req.body?.namePrefix ?? req.body?.name_prefix ?? stored.namePrefix
+        });
+        const client = createSub2ApiClient({
+            baseUrl: config.baseUrl,
+            adminToken: config.adminToken,
+            authType: config.authType
+        });
+        await client.request('/api/v1/admin/accounts?page=1&page_size=1', {}, { method: 'GET' });
+        res.json({
+            success: true,
+            message: 'Sub2API 连接成功',
+            ...buildSub2ApiConfigResponse(config)
+        });
+    } catch (error) {
+        res.status(400).json({ success: false, message: redactSub2ApiSecret(error.message || String(error || '')) });
+    }
+});
+
 app.get('/api/admin/pool-emails', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
@@ -5755,14 +6264,16 @@ app.post('/api/admin/pool-emails/export-failed-code-links', authenticateAdmin, a
         const datePart = new Date().toISOString().slice(0, 10);
         const fileName = `注册失败邮箱-取码链接_${datePart}_${Date.now()}.txt`;
         const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
-        const deactivation = await store.deactivatePoolEmails(exportRows.map((row) => row.id));
+        const deletion = await store.hardDeletePoolEmails(exportRows.map((row) => row.id));
         res.setHeader('X-PPlus-Exported-Count', String(exportRows.length));
         res.setHeader('X-PPlus-Failed-Count', String(rows.length));
         res.setHeader('X-PPlus-Requested-Count', String(ids.length || rows.length));
         res.setHeader('X-PPlus-Skipped-Non-Failed', String(ids.length ? Math.max(0, ids.length - rows.length) : 0));
         res.setHeader('X-PPlus-Skipped-Missing-Code-Link', String(Math.max(0, skippedMissingCodeLink)));
         res.setHeader('X-PPlus-Skipped-Suspected-Registered', String(Math.max(0, skippedSuspectedRegistered)));
-        res.setHeader('X-PPlus-Deactivated-Count', String(deactivation.deactivated || 0));
+        res.setHeader('X-PPlus-Deleted-Count', String(deletion.deleted || 0));
+        // 兼容旧前端字段名；现在这里代表“已物理删除”。
+        res.setHeader('X-PPlus-Deactivated-Count', String(deletion.deleted || 0));
         res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.send(fileBuffer);
@@ -5809,7 +6320,7 @@ app.post('/api/admin/pool-emails/export-passwordless-registered-candidates', aut
         const datePart = new Date().toISOString().slice(0, 10);
         const fileName = `疑似已注册邮箱-密码-取码链接_${datePart}_${Date.now()}.txt`;
         const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
-        const deactivation = await store.deactivatePoolEmails(exportRows.map((row) => row.id));
+        const deletion = await store.hardDeletePoolEmails(exportRows.map((row) => row.id));
         res.setHeader('X-PPlus-Exported-Count', String(exportRows.length));
         res.setHeader('X-PPlus-Candidate-Count', String(rows.length));
         res.setHeader('X-PPlus-Requested-Count', String(ids.length || rows.length));
@@ -5817,7 +6328,9 @@ app.post('/api/admin/pool-emails/export-passwordless-registered-candidates', aut
         res.setHeader('X-PPlus-Skipped-Missing-Password', String(missingPassword.length));
         res.setHeader('X-PPlus-Skipped-Missing-Code-Link', String(missingCodeLink.length));
         res.setHeader('X-PPlus-Skipped-Unconfirmed-Already-Exists', String(skippedUnconfirmedAlreadyExists.length));
-        res.setHeader('X-PPlus-Deactivated-Count', String(deactivation.deactivated || 0));
+        res.setHeader('X-PPlus-Deleted-Count', String(deletion.deleted || 0));
+        // 兼容旧前端字段名；现在这里代表“已物理删除”。
+        res.setHeader('X-PPlus-Deactivated-Count', String(deletion.deleted || 0));
         res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.send(fileBuffer);
@@ -6408,7 +6921,19 @@ const MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_URLS = String(process.env.MOTHER_BATC
     .map((value) => value.trim())
     .filter(Boolean)
     .slice(0, 8);
-const MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS = Math.max(0, Math.min(60 * 60 * 1000, Number(process.env.MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS || 5 * 60 * 1000) || 5 * 60 * 1000));
+// 注册代理出口 IP 冷却固定 2 分钟，并从“开始使用该出口 IP”时计时；
+// 释放 worker 时不再重新延长冷却，避免长流程结束后额外再等一轮。
+const MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS = 2 * 60 * 1000;
+
+function isMotherBatchRegisterDbTransientError(error) {
+    const raw = String(error?.message || error || '').toLowerCase();
+    const code = String(error?.code || error?.cause?.code || '').toUpperCase();
+    const errno = Number(error?.errno || error?.cause?.errno || 0);
+    return code === 'ER_QUERY_INTERRUPTED'
+        || errno === 1317
+        || raw.includes('query execution was interrupted')
+        || raw.includes('mysql 执行失败: query execution was interrupted');
+}
 
 function isMotherBatchRegisterEmailOtpNoCodeFailure(error) {
     const raw = String(error?.message || error || '');
@@ -7091,7 +7616,7 @@ async function reserveMotherBatchRegisterProxyForSlot({
                             warnedExitIpWait = true;
                             logTask(
                                 task.jobKey,
-                                `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}注册代理池暂无可立即使用的出口 IP，等待使用中 IP 释放或 5 分钟冷却后继续。`,
+                                `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}注册代理池暂无可立即使用的出口 IP，等待使用中 IP 释放或 2 分钟冷却后继续。`,
                                 'warn'
                             );
                         }
@@ -7115,7 +7640,15 @@ async function reserveMotherBatchRegisterProxyForSlot({
             pick.proxyProbeLatencyMs = probe.latencyMs;
             pick.proxyProbeUrl = probe.probedVia;
             if (exitIpKey) {
+                const cooldownStartedAt = Date.now();
+                const cooldownUntil = cooldownStartedAt + MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS;
                 proxyExitIpState?.activeExitIps?.set(exitIpKey, ownerKey);
+                proxyExitIpState?.cooldownExitIps?.set(
+                    exitIpKey,
+                    Math.max(Number(proxyExitIpState?.cooldownExitIps?.get(exitIpKey) || 0), cooldownUntil)
+                );
+                pick.proxyExitIpCooldownStartedAt = cooldownStartedAt;
+                pick.proxyExitIpCooldownUntil = cooldownUntil;
                 if (!proxyExitIpState?.usedExitIps?.has(exitIpKey)) {
                     proxyExitIpState?.usedExitIps?.set(exitIpKey, ownerKey);
                 }
@@ -7206,6 +7739,7 @@ async function startMotherBatchRegisterTask(options = {}) {
     let activeCount = 0;
     let noMoreSlots = false;
     let codeResourceWaitCount = 0;
+    let dbTransientRetryCount = 0;
     let apiAutoAcquireAttemptCount = 0;
     let apiAutoAcquireSuccessCount = 0;
     let apiAutoAcquireImportedCount = 0;
@@ -7345,6 +7879,8 @@ async function startMotherBatchRegisterTask(options = {}) {
         activeCount,
         noMoreSlots,
         codeResourceWaitCount,
+        dbTransientRetryCount,
+        dbTransientReserveRetryCount: dbTransientRetryCount,
         lastError,
         aborted,
         stats: buildMotherBatchStats(),
@@ -7375,6 +7911,29 @@ async function startMotherBatchRegisterTask(options = {}) {
             summary: transportSummary,
             stats: transportSummary?.stats || null
         });
+    };
+    const runMotherBatchDbOperationWithRetry = async (label, operation, retryOptions = {}) => {
+        const attempts = Math.max(1, Math.min(5, Number(retryOptions.attempts || 3) || 3));
+        const retryDelayMs = Math.max(250, Math.min(5000, Number(retryOptions.delayMs || 1000) || 1000));
+        for (let dbTry = 1; dbTry <= attempts; dbTry += 1) {
+            try {
+                return await operation();
+            } catch (error) {
+                if (!isMotherBatchRegisterDbTransientError(error) || aborted || dbTry >= attempts) {
+                    throw error;
+                }
+                dbTransientRetryCount += 1;
+                lastError = error.message || String(error || '');
+                logTask(
+                    task.jobKey,
+                    `${label} 被 MySQL 中断，${retryDelayMs}ms 后重试（${dbTry}/${attempts}）：${lastError}`,
+                    'warn'
+                );
+                await updateProgress(`${label} 被 MySQL 中断，正在重试（${dbTry}/${attempts}，不会停止任务）`);
+                await sleep(retryDelayMs);
+            }
+        }
+        return null;
     };
 
     registerAdminGenerationStop(task.jobKey, () => {
@@ -7461,10 +8020,6 @@ async function startMotherBatchRegisterTask(options = {}) {
                 return;
             }
             activeProxyExitIps.delete(exitIpKey);
-            if (MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS > 0) {
-                const cooldownUntil = Date.now() + MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS;
-                coolingProxyExitIps.set(exitIpKey, Math.max(Number(coolingProxyExitIps.get(exitIpKey) || 0), cooldownUntil));
-            }
         };
 
         const processSlot = async (slot, workerIndex, attemptNo) => {
@@ -7511,7 +8066,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                             : (proxyPick.unavailableReason === 'active_exit_ip'
                                 ? '注册代理出口 IP 正在使用中'
                                 : (proxyPick.unavailableReason === 'cooling_exit_ip'
-                                    ? '注册代理出口 IP 仍在 5 分钟冷却中'
+                                    ? '注册代理出口 IP 仍在 2 分钟冷却中'
                                 : (proxyPick.unavailableReason === 'probe_failed'
                                     ? '注册代理出口 IP 探测均失败'
                                     : `注册代理不可用：${proxyPick.unavailableReason || 'unknown'}`)));
@@ -7596,7 +8151,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                 // 默认按 monthly 下放到子号号池，只有明确 weekly/marked 才进母号号池。
                 const rawLimitType = enableMfa ? String(result.usageLimitType || '').trim().toLowerCase() : '';
                 const limitType = enableMfa ? (rawLimitType || (finalLoginVerified && !marked ? 'monthly' : '')) : '';
-                await store.markPoolEmailMotherBatchResult({
+                await runMotherBatchDbOperationWithRetry(`标记母号成功 ${slot.email}`, () => store.markPoolEmailMotherBatchResult({
                     id: slot.id,
                     email: slot.email,
                     password: finalPassword,
@@ -7604,7 +8159,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                     loginVerified: finalLoginVerified,
                     usageLimitType: limitType,
                     usageLimitMarked: marked
-                });
+                }));
                 successCount += 1;
                 recordMotherBatchOutcome('success', { email: slot.email, detail: limitType || (enableMfa ? 'mfa_verified' : 'base_registered') });
                 consecutiveFailureCount = 0;
@@ -7677,10 +8232,10 @@ async function startMotherBatchRegisterTask(options = {}) {
                     consecutiveFailureCount += 1;
                 }
                 skippedIds.add(Number(slot.id));
-                const failureMark = await store.markPoolEmailMotherBatchFailure({
+                const failureMark = await runMotherBatchDbOperationWithRetry(`标记母号失败 ${slot.email}`, () => store.markPoolEmailMotherBatchFailure({
                     id: slot.id,
                     error: lastError
-                }).catch(async () => {
+                })).catch(async () => {
                     await store.releasePoolEmailReservation(slot.id).catch(() => { });
                     return { cooldownMinutes: 0 };
                 });
@@ -7728,11 +8283,29 @@ async function startMotherBatchRegisterTask(options = {}) {
                 let slot = null;
                 let released = false;
                 try {
-                    slot = await store.reserveMotherBatchPoolEmail(
-                        task.jobKey,
-                        [...skippedIds],
-                        mode === 'continuous' ? { allowedIds: [...continuousPoolEmailIdSet], onlyAllowed: true } : {}
-                    );
+                    try {
+                        slot = await store.reserveMotherBatchPoolEmail(
+                            task.jobKey,
+                            [...skippedIds],
+                            mode === 'continuous' ? { allowedIds: [...continuousPoolEmailIdSet], onlyAllowed: true } : {}
+                        );
+                    } catch (error) {
+                        if (isMotherBatchRegisterDbTransientError(error) && !aborted) {
+                            dbTransientRetryCount += 1;
+                            lastError = error.message || String(error || '');
+                            logTask(
+                                task.jobKey,
+                                `worker ${workerIndex} 抢邮箱查询被 MySQL 中断，已忽略并重试：${lastError}`,
+                                'warn'
+                            );
+                            await updateProgress(`worker ${workerIndex} 抢邮箱查询被 MySQL 中断，1 秒后重试（不会停止任务）`);
+                            releaseTicket();
+                            released = true;
+                            await sleep(1000);
+                            continue;
+                        }
+                        throw error;
+                    }
                     if (!slot) {
                         if (autoAcquireEmailApi && mode === 'auto' && successCount < targetCount && !aborted) {
                             try {
@@ -8031,6 +8604,140 @@ app.post('/api/admin/sub-accounts/export', authenticateAdmin, async (req, res) =
         res.send(fileBuffer);
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的子号账号' });
+        }
+
+        const storedConfig = await getStoredSub2ApiConfig();
+        if (!storedConfig.baseUrl) {
+            return res.status(400).json({ success: false, message: '请先配置 Sub2API Base URL' });
+        }
+        if (!storedConfig.adminToken) {
+            return res.status(400).json({ success: false, message: '请先配置 Sub2API Admin Token / Admin API Key' });
+        }
+        const tigerConfig = await getStoredTigerSmsConfig();
+        if (!tigerConfig.apiKey) {
+            return res.status(400).json({ success: false, message: '请先配置 Tiger SMS API Key' });
+        }
+        if (!tigerConfig.serviceCode) {
+            return res.status(400).json({ success: false, message: '请先配置 Tiger SMS 服务 code，用于 OAuth 手机验证' });
+        }
+
+        const rows = await store.listSubAccountCredentialExportRows(ids);
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: '选中的账号里没有可提交的子号；需要账号已完成密码、MFA，并通过全新登录验证'
+            });
+        }
+        const requestedMap = new Set(rows.map((row) => Number(row.id)));
+        const skipped = ids.filter((id) => !requestedMap.has(Number(id))).length;
+        const client = createSub2ApiClient({
+            baseUrl: storedConfig.baseUrl,
+            adminToken: storedConfig.adminToken,
+            authType: storedConfig.authType
+        });
+        const browserProxy = await getSub2ApiOAuthBrowserProxy();
+        const results = [];
+        let successCount = 0;
+        let failedCount = 0;
+        for (const row of rows) {
+            const item = {
+                id: row.id,
+                email: row.email,
+                success: false,
+                message: ''
+            };
+            try {
+                if (row.sub2apiSubmitted && !req.body?.resubmit) {
+                    item.success = true;
+                    item.skipped = true;
+                    item.message = '已提交过，跳过；如需重提请勾选强制重提';
+                    results.push(item);
+                    continue;
+                }
+                const auth = await client.generateOpenAIAuthUrl({
+                    redirectUri: storedConfig.redirectUri,
+                    proxyId: storedConfig.proxyId
+                });
+                const authUrl = String(auth.auth_url || auth.authUrl || '').trim();
+                const sessionId = String(auth.session_id || auth.sessionId || '').trim();
+                if (!authUrl || !sessionId) {
+                    throw new Error('Sub2API 未返回 auth_url/session_id');
+                }
+                const childResult = await runSub2ApiOAuthBrowserChild({
+                    authUrl,
+                    redirectUri: storedConfig.redirectUri,
+                    email: row.email,
+                    password: row.password,
+                    mfaLink: row.mfaLink,
+                    proxy: browserProxy,
+                    tiger: {
+                        apiKey: tigerConfig.apiKey,
+                        baseUrl: tigerConfig.baseUrl,
+                        serviceCode: tigerConfig.serviceCode,
+                        country: tigerConfig.country,
+                        maxPrice: tigerConfig.maxPrice
+                    },
+                    timeoutMs: Math.max(60000, Number(req.body?.timeoutMs || req.body?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000),
+                    headful: String(req.body?.headful || '').trim() === '1' || req.body?.headful === true
+                });
+                const callback = childResult.result || {};
+                const created = await client.createOpenAIAccountFromOAuth({
+                    sessionId,
+                    code: callback.code,
+                    state: callback.state,
+                    redirectUri: storedConfig.redirectUri,
+                    proxyId: storedConfig.proxyId,
+                    name: `${storedConfig.namePrefix || ''}${row.email}`,
+                    groupIds: parseSub2ApiGroupIds(storedConfig.groupIdsText),
+                    concurrency: storedConfig.concurrency,
+                    priority: storedConfig.priority
+                });
+                const accountId = String(created.id || created.account_id || created.accountId || created?.account?.id || '').trim();
+                await store.markSubAccountSub2apiResult(row.id, {
+                    success: true,
+                    accountId
+                });
+                item.success = true;
+                item.accountId = accountId;
+                item.phone = callback.phone || null;
+                item.message = accountId ? `已提交到 Sub2API，account_id=${accountId}` : '已提交到 Sub2API';
+                successCount += 1;
+            } catch (error) {
+                const message = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+                await store.markSubAccountSub2apiResult(row.id, {
+                    success: false,
+                    error: message
+                }).catch(() => { });
+                item.success = false;
+                item.message = message;
+                failedCount += 1;
+            }
+            results.push(item);
+        }
+
+        res.json({
+            success: successCount > 0,
+            message: `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}`,
+            requested: ids.length,
+            matched: rows.length,
+            skipped,
+            successCount,
+            failedCount,
+            results
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
     }
 });
 

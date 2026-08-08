@@ -39,12 +39,19 @@ CREATE TABLE IF NOT EXISTS sub_account_pool (
     source_registered_at TIMESTAMP NULL DEFAULT NULL,
     exported TINYINT(1) NOT NULL DEFAULT 0,
     exported_at TIMESTAMP NULL DEFAULT NULL,
+    sub2api_submitted TINYINT(1) NOT NULL DEFAULT 0,
+    sub2api_submitted_at TIMESTAMP NULL DEFAULT NULL,
+    sub2api_account_id VARCHAR(128) NULL,
+    sub2api_last_error TEXT NULL,
+    sub2api_last_attempt_at TIMESTAMP NULL DEFAULT NULL,
     is_active TINYINT(1) NOT NULL DEFAULT 1,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     UNIQUE KEY uniq_sub_account_pool_email (email),
     KEY idx_sub_account_pool_source (source_pool_email_id),
-    KEY idx_sub_account_pool_export (is_active, exported, id)
+    KEY idx_sub_account_pool_source_active (source_pool_email_id, is_active),
+    KEY idx_sub_account_pool_export (is_active, exported, id),
+    KEY idx_sub_account_pool_sub2api (is_active, sub2api_submitted, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS mother_account_pool (
@@ -64,6 +71,7 @@ CREATE TABLE IF NOT EXISTS mother_account_pool (
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     UNIQUE KEY uniq_mother_account_pool_email (email),
     KEY idx_mother_account_pool_source (source_pool_email_id),
+    KEY idx_mother_account_pool_source_active (source_pool_email_id, is_active),
     KEY idx_mother_account_pool_export (is_active, exported, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -262,6 +270,10 @@ CREATE TABLE IF NOT EXISTS pool_emails (
     split_parent_email VARCHAR(255) NULL DEFAULT NULL,
     split_index INT NOT NULL DEFAULT 0,
     split_created_at TIMESTAMP NULL DEFAULT NULL,
+    code_resource_key CHAR(64) NOT NULL DEFAULT '',
+    pool_email_source VARCHAR(32) NOT NULL DEFAULT '',
+    pool_email_requested_at TIMESTAMP NULL DEFAULT NULL,
+    pool_email_expires_at TIMESTAMP NULL DEFAULT NULL,
     in_use TINYINT(1) NOT NULL DEFAULT 0,
     locked_at TIMESTAMP NULL DEFAULT NULL,
     locked_by VARCHAR(64) NULL DEFAULT NULL,
@@ -271,5 +283,11 @@ CREATE TABLE IF NOT EXISTS pool_emails (
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     UNIQUE KEY uniq_pool_emails_email (email),
     KEY idx_pool_emails_pick (product_success, no_promo, registered, is_active, in_use, locked_at, id),
-    KEY idx_pool_emails_split_parent (split_parent_id, split_child, split_index)
+    KEY idx_pool_emails_split_parent (split_parent_id, split_child, split_index),
+    KEY idx_pool_emails_code_resource (code_resource_key, in_use, locked_at),
+    KEY idx_pool_emails_code_resource_used (code_resource_key, is_active, no_promo, mother_registered, mother_register_fail_count),
+    KEY idx_pool_emails_source_expire (pool_email_source, pool_email_expires_at, registered, mother_registered, in_use),
+    KEY idx_pool_emails_mother_batch_pick (is_active, registered, mother_registered, product_success, no_promo, in_use, locked_at, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS pool_email_archive LIKE pool_emails;

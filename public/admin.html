@@ -2945,6 +2945,52 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 <h1>手机号池管理</h1>
                 <p>管理用于验证的手机号池与 SMS 服务密钥 / 取码 URL</p>
             </div>
+            <div class="panel" style="margin-bottom: 24px;">
+                <div class="panel-header">
+                    <h2 class="panel-title">Tiger SMS 接码 API</h2>
+                </div>
+                <div class="batch-actions" style="gap:10px; align-items:flex-end; margin-top: 16px;">
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        API Key
+                        <input type="password" id="tiger_sms_api_key" class="asset-input" placeholder="Tiger SMS api_key，留空不修改" autocomplete="new-password" style="width:250px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        Base URL
+                        <input type="text" id="tiger_sms_base_url" class="asset-input" value="https://api.tiger-sms.com" placeholder="https://api.tiger-sms.com" style="width:260px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        服务 code
+                        <input type="text" id="tiger_sms_service_code" class="asset-input" placeholder="例如 tg / oi 等，以 Tiger 服务列表为准" style="width:210px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        国家 code
+                        <input type="text" id="tiger_sms_country" class="asset-input" value="6" placeholder="6" style="width:95px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        最高价
+                        <input type="text" id="tiger_sms_max_price" class="asset-input" placeholder="可空" style="width:95px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        请求数量
+                        <input type="number" id="tiger_sms_count" class="asset-input" min="1" max="50" value="1" style="width:95px;">
+                    </label>
+                    <button type="button" class="btn btn-primary" onclick="purchaseTigerSmsPhones(this)">
+                        <i data-lucide="shopping-cart"></i>
+                        请求并导入
+                    </button>
+                    <button type="button" class="btn btn-secondary" onclick="testTigerSmsConfig(this)">
+                        <i data-lucide="activity"></i>
+                        测试余额
+                    </button>
+                    <button type="button" class="btn btn-success" onclick="saveTigerSmsConfig(this)">
+                        <i data-lucide="save"></i>
+                        保存配置
+                    </button>
+                </div>
+                <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
+                    购号成功后会把手机号直接写入手机号池，SMS API KEY / URL 保存为 Tiger SMS 的 getStatusV2 取码 URL；现有注册流程会按 URL 轮询并自动识别 Tiger 返回的 sms.code。
+                </p>
+            </div>
             <div class="panel">
                 <div class="panel-header">
                     <h2 class="panel-title">手机号池列表</h2>
@@ -2964,10 +3010,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         <div class="import-box-title">批量导入手机号池</div>
                     </div>
                     <div class="import-box-tip">
-                        每行一条，支持 `号码-APIKEY` 或 `号码|完整取码URL`。美国号码会自动省略国家码 `+1`，例如 `+15722232845` 会保存为 `5722232845`。
+                        每行一条，支持 `号码-APIKEY` 或 `号码|完整取码URL`。可直接粘贴 Tiger SMS getStatusV2 取码 URL；美国号码会自动省略国家码 `+1`，例如 `+15722232845` 会保存为 `5722232845`。
                     </div>
                     <textarea id="phone_import_text" class="import-textarea"
-                        placeholder="3502474143-4a4d713c8077b0bc82a0b05ed07d16fa&#10;+15722232845|http://a.62-us.com/api/get_sms?key=0c1da..."></textarea>
+                        placeholder="3502474143-4a4d713c8077b0bc82a0b05ed07d16fa&#10;+15722232845|http://a.62-us.com/api/get_sms?key=0c1da...&#10;+15722232845|https://api.tiger-sms.com/stubs/handler_api.php?action=getStatusV2&api_key=xxx&id=557860099"></textarea>
                     <div class="import-actions">
                         <button class="btn btn-success" onclick="importAssets('phone_pool')">
                             <i data-lucide="check-check"></i>
@@ -3566,6 +3612,77 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 <h1>子号号池</h1>
                 <p>这里独立存放母号批量注册链路里判定为「月额度」的账号；这是账号下放池，和邮箱分裂的母/子邮箱标记无关。</p>
             </div>
+            <div class="panel" style="margin-bottom: 24px;">
+                <div class="panel-header">
+                    <h2 class="panel-title">Sub2API OAuth 提交</h2>
+                </div>
+                <div class="batch-actions" style="gap:10px; align-items:flex-end; margin-top: 16px;">
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        Base URL
+                        <input type="text" id="sub2api_base_url" class="asset-input" placeholder="http://sub2api:8080" style="width:250px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        Admin Token / API Key
+                        <input type="password" id="sub2api_admin_token" class="asset-input" placeholder="留空不修改" autocomplete="new-password" style="width:250px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        鉴权方式
+                        <select id="sub2api_admin_auth_type" class="asset-input" style="width:120px;">
+                            <option value="api_key">x-api-key</option>
+                            <option value="bearer">Bearer</option>
+                        </select>
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        Redirect URI
+                        <input type="text" id="sub2api_openai_redirect_uri" class="asset-input" value="http://localhost:1455/auth/callback" placeholder="http://localhost:1455/auth/callback" style="width:310px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        Group IDs
+                        <input type="text" id="sub2api_openai_group_ids" class="asset-input" placeholder="1,2，可空" style="width:135px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        Proxy ID
+                        <input type="number" id="sub2api_openai_proxy_id" class="asset-input" min="1" placeholder="可空" style="width:95px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        并发
+                        <input type="number" id="sub2api_openai_concurrency" class="asset-input" min="0" value="1" style="width:82px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        优先级
+                        <input type="number" id="sub2api_openai_priority" class="asset-input" min="0" value="50" style="width:82px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        名称前缀
+                        <input type="text" id="sub2api_openai_name_prefix" class="asset-input" placeholder="可空" style="width:150px;">
+                    </label>
+                    <button type="button" class="btn btn-secondary" onclick="testSub2apiConfig(this)">
+                        <i data-lucide="activity"></i>
+                        测试连接
+                    </button>
+                    <button type="button" class="btn btn-success" onclick="saveSub2apiConfig(this)">
+                        <i data-lucide="save"></i>
+                        保存配置
+                    </button>
+                </div>
+                <div class="batch-actions" style="gap:12px; align-items:center; margin-top: 14px;">
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="已成功提交过的账号也重新执行 OAuth 提交流程">
+                        <input type="checkbox" id="sub2api_submit_resubmit" style="width:16px; height:16px;">
+                        强制重提
+                    </label>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="调试 OAuth 流程时打开可见浏览器">
+                        <input type="checkbox" id="sub2api_submit_headful" style="width:16px; height:16px;">
+                        有头模式
+                    </label>
+                    <button type="button" class="btn btn-primary" onclick="submitSelectedSubAccountsToSub2api(this)">
+                        <i data-lucide="send"></i>
+                        提交选中到 Sub2API
+                    </button>
+                </div>
+                <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
+                    流程：Sub2API 生成 OpenAI OAuth 授权链接 → 用子号邮箱/密码/MFA 登录 → 如要求手机号验证则自动调用 Tiger SMS 取号、发短信、取码 → 授权回调后写入 Sub2API 账号。
+                </p>
+            </div>
             <div class="panel">
                 <div class="panel-header">
                     <h2 class="panel-title">子号列表</h2>
@@ -3606,6 +3723,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <th width="140px" style="text-align:center">额度</th>
                                 <th width="130px" style="text-align:center">登录验证</th>
                                 <th width="130px" style="text-align:center">导出状态</th>
+                                <th width="180px" style="text-align:center">Sub2API</th>
                                 <th width="220px">来源</th>
                                 <th width="200px">下放时间</th>
                             </tr>
@@ -4036,6 +4154,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         let smsbowerApiKeySaved = false;
         let gmailnatorApiKeySaved = false;
         let mailGatewayApiKeySaved = false;
+        let tigerSmsApiKeySaved = false;
+        let sub2apiAdminTokenSaved = false;
         let poolEmailApiProvider = 'smsbower';
         let errorScreenshots = [];
         const errorScreenshotState = {
@@ -6390,7 +6510,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const skippedNonFailed = Number(res.headers.get('X-PPlus-Skipped-Non-Failed') || 0);
                 const skippedMissingCodeLink = Number(res.headers.get('X-PPlus-Skipped-Missing-Code-Link') || 0);
                 const skippedSuspectedRegistered = Number(res.headers.get('X-PPlus-Skipped-Suspected-Registered') || 0);
-                const deactivatedCount = Number(res.headers.get('X-PPlus-Deactivated-Count') || 0);
+                const deletedCount = Number(res.headers.get('X-PPlus-Deleted-Count') || res.headers.get('X-PPlus-Deactivated-Count') || 0);
                 const skippedParts = [];
                 if (skippedNonFailed > 0) skippedParts.push(`跳过 ${skippedNonFailed} 个非失败邮箱`);
                 if (skippedSuspectedRegistered > 0) skippedParts.push(`跳过 ${skippedSuspectedRegistered} 个疑似已注册，请用“导出疑似已注册”`);
@@ -6399,7 +6519,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 await loadPoolEmails(false);
                 const scopeText = selectedIds.length ? '选中范围内' : '全部';
                 showMessage(
-                    `${scopeText}已导出 ${exportedCount} 个注册失败邮箱取码链接，已从邮箱池移除 ${deactivatedCount} 个${failedCount && failedCount !== exportedCount ? `（匹配失败记录 ${failedCount} 个）` : ''}${skippedParts.length ? `，${skippedParts.join('，')}` : ''}`,
+                    `${scopeText}已导出 ${exportedCount} 个注册失败邮箱取码链接，已从邮箱池永久删除 ${deletedCount} 个${failedCount && failedCount !== exportedCount ? `（匹配失败记录 ${failedCount} 个）` : ''}${skippedParts.length ? `，${skippedParts.join('，')}` : ''}`,
                     skippedParts.length ? 'warning' : 'success'
                 );
             } catch (error) {
@@ -6455,7 +6575,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const skippedMissingPassword = Number(res.headers.get('X-PPlus-Skipped-Missing-Password') || 0);
                 const skippedMissingCodeLink = Number(res.headers.get('X-PPlus-Skipped-Missing-Code-Link') || 0);
                 const skippedUnconfirmedAlreadyExists = Number(res.headers.get('X-PPlus-Skipped-Unconfirmed-Already-Exists') || 0);
-                const deactivatedCount = Number(res.headers.get('X-PPlus-Deactivated-Count') || 0);
+                const deletedCount = Number(res.headers.get('X-PPlus-Deleted-Count') || res.headers.get('X-PPlus-Deactivated-Count') || 0);
                 const skippedParts = [];
                 if (skippedNonCandidate > 0) skippedParts.push(`跳过 ${skippedNonCandidate} 个非疑似已注册邮箱`);
                 if (skippedUnconfirmedAlreadyExists > 0) skippedParts.push(`跳过 ${skippedUnconfirmedAlreadyExists} 个 trace 未确认已存在`);
@@ -6465,11 +6585,309 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 await loadPoolEmails(false);
                 const scopeText = selectedIds.length ? '选中范围内' : '全部';
                 showMessage(
-                    `${scopeText}已导出 ${exportedCount} 个疑似已注册邮箱（邮箱--密码--取码链接），已从邮箱池移除 ${deactivatedCount} 个${candidateCount && candidateCount !== exportedCount ? `，匹配候选 ${candidateCount} 个` : ''}${skippedParts.length ? `，${skippedParts.join('，')}` : ''}`,
+                    `${scopeText}已导出 ${exportedCount} 个疑似已注册邮箱（邮箱--密码--取码链接），已从邮箱池永久删除 ${deletedCount} 个${candidateCount && candidateCount !== exportedCount ? `，匹配候选 ${candidateCount} 个` : ''}${skippedParts.length ? `，${skippedParts.join('，')}` : ''}`,
                     skippedParts.length ? 'warning' : 'success'
                 );
             } catch (error) {
                 showMessage(error.message || '导出疑似已注册邮箱失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        function readTigerSmsConfigPayload() {
+            const apiKey = String(document.getElementById('tiger_sms_api_key')?.value || '').trim();
+            const baseUrl = String(document.getElementById('tiger_sms_base_url')?.value || 'https://api.tiger-sms.com').trim().replace(/\/+$/, '') || 'https://api.tiger-sms.com';
+            const serviceCode = String(document.getElementById('tiger_sms_service_code')?.value || '').trim();
+            const country = String(document.getElementById('tiger_sms_country')?.value || '6').trim() || '6';
+            const maxPrice = String(document.getElementById('tiger_sms_max_price')?.value || '').trim();
+            const count = Math.max(1, Math.min(50, parseInt(document.getElementById('tiger_sms_count')?.value, 10) || 1));
+            return { apiKey, baseUrl, serviceCode, country, maxPrice, count };
+        }
+
+        function applyTigerSmsConfigResult(data = {}) {
+            if (data.apiKeySet || data.tiger_sms_api_key_set) {
+                tigerSmsApiKeySaved = true;
+                const keyEl = document.getElementById('tiger_sms_api_key');
+                if (keyEl) {
+                    keyEl.value = '';
+                    keyEl.placeholder = '已保存，留空继续使用';
+                }
+            }
+            const baseUrl = data.baseUrl || data.base_url || data.tiger_sms_base_url;
+            if (baseUrl) {
+                const el = document.getElementById('tiger_sms_base_url');
+                if (el) el.value = baseUrl;
+            }
+            const serviceCode = data.serviceCode ?? data.service_code ?? data.service ?? data.tiger_sms_service_code;
+            if (serviceCode != null) {
+                const el = document.getElementById('tiger_sms_service_code');
+                if (el) el.value = serviceCode || '';
+            }
+            const country = data.country ?? data.tiger_sms_country;
+            if (country != null) {
+                const el = document.getElementById('tiger_sms_country');
+                if (el) el.value = country || '6';
+            }
+            const maxPrice = data.maxPrice ?? data.max_price ?? data.tiger_sms_max_price;
+            if (maxPrice != null) {
+                const el = document.getElementById('tiger_sms_max_price');
+                if (el) el.value = maxPrice || '';
+            }
+        }
+
+        async function saveTigerSmsConfig(btn = null) {
+            const payload = readTigerSmsConfigPayload();
+            if (!payload.apiKey && !tigerSmsApiKeySaved) {
+                showMessage('请先填写 Tiger SMS API Key', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 保存中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/phones/tiger-sms-config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || 'Tiger SMS 配置保存失败');
+                }
+                applyTigerSmsConfigResult(data);
+                showMessage(data.message || 'Tiger SMS 配置已保存', 'success');
+            } catch (error) {
+                showMessage(error.message || 'Tiger SMS 配置保存失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function testTigerSmsConfig(btn = null) {
+            const payload = readTigerSmsConfigPayload();
+            if (!payload.apiKey && !tigerSmsApiKeySaved) {
+                showMessage('请先填写 Tiger SMS API Key', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 测试中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/phones/tiger-sms-test', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || 'Tiger SMS 余额测试失败');
+                }
+                applyTigerSmsConfigResult(data);
+                showMessage(data.message || `Tiger SMS 余额：${data.balance || '0'}`, 'success');
+            } catch (error) {
+                showMessage(error.message || 'Tiger SMS 余额测试失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function purchaseTigerSmsPhones(btn = null) {
+            const payload = readTigerSmsConfigPayload();
+            if (!payload.apiKey && !tigerSmsApiKeySaved) {
+                showMessage('请先填写 Tiger SMS API Key', 'warning');
+                return;
+            }
+            if (!payload.serviceCode) {
+                showMessage('请先填写 Tiger SMS 服务 code', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 请求中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/phones/tiger-sms-purchase', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || 'Tiger SMS 请求号码失败');
+                }
+                applyTigerSmsConfigResult(data);
+                paginationState.phone_pool.page = 1;
+                await loadData(true);
+                showMessage(data.message || 'Tiger SMS 号码已导入手机号池', 'success');
+            } catch (error) {
+                showMessage(error.message || 'Tiger SMS 请求号码失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        function readSub2apiConfigPayload() {
+            const baseUrl = String(document.getElementById('sub2api_base_url')?.value || '').trim().replace(/\/+$/, '');
+            const adminToken = String(document.getElementById('sub2api_admin_token')?.value || '').trim();
+            const authTypeRaw = String(document.getElementById('sub2api_admin_auth_type')?.value || 'api_key').trim().toLowerCase();
+            const redirectUri = String(document.getElementById('sub2api_openai_redirect_uri')?.value || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback';
+            const groupIds = String(document.getElementById('sub2api_openai_group_ids')?.value || '').trim();
+            const proxyId = String(document.getElementById('sub2api_openai_proxy_id')?.value || '').trim();
+            const concurrency = Math.max(0, parseInt(document.getElementById('sub2api_openai_concurrency')?.value, 10) || 1);
+            const priority = Math.max(0, parseInt(document.getElementById('sub2api_openai_priority')?.value, 10) || 50);
+            const namePrefix = String(document.getElementById('sub2api_openai_name_prefix')?.value || '').trim();
+            return {
+                baseUrl,
+                adminToken,
+                authType: authTypeRaw === 'bearer' ? 'bearer' : 'api_key',
+                redirectUri,
+                groupIds,
+                proxyId,
+                concurrency,
+                priority,
+                namePrefix
+            };
+        }
+
+        function applySub2apiConfigResult(data = {}) {
+            if (data.adminTokenSet || data.admin_token_set || data.sub2api_admin_token_set) {
+                sub2apiAdminTokenSaved = true;
+                const tokenEl = document.getElementById('sub2api_admin_token');
+                if (tokenEl) {
+                    tokenEl.value = '';
+                    tokenEl.placeholder = '已保存，留空继续使用';
+                }
+            }
+            const baseUrl = data.baseUrl ?? data.base_url ?? data.sub2api_base_url;
+            if (baseUrl != null) {
+                const el = document.getElementById('sub2api_base_url');
+                if (el) el.value = baseUrl || '';
+            }
+            const authType = String(data.authType ?? data.auth_type ?? data.sub2api_admin_auth_type ?? 'api_key').toLowerCase();
+            const authEl = document.getElementById('sub2api_admin_auth_type');
+            if (authEl) authEl.value = authType === 'bearer' ? 'bearer' : 'api_key';
+            const redirectUri = data.redirectUri ?? data.redirect_uri ?? data.sub2api_openai_redirect_uri;
+            if (redirectUri != null) {
+                const el = document.getElementById('sub2api_openai_redirect_uri');
+                if (el) el.value = redirectUri || 'http://localhost:1455/auth/callback';
+            }
+            const groupIds = data.groupIds ?? data.group_ids ?? data.sub2api_openai_group_ids;
+            if (groupIds != null) {
+                const el = document.getElementById('sub2api_openai_group_ids');
+                if (el) el.value = Array.isArray(groupIds) ? groupIds.join(',') : String(groupIds || '');
+            }
+            const proxyId = data.proxyId ?? data.proxy_id ?? data.sub2api_openai_proxy_id;
+            if (proxyId != null) {
+                const el = document.getElementById('sub2api_openai_proxy_id');
+                if (el) el.value = proxyId ? String(proxyId) : '';
+            }
+            const concurrency = data.concurrency ?? data.sub2api_openai_concurrency;
+            if (concurrency != null) {
+                const el = document.getElementById('sub2api_openai_concurrency');
+                if (el) el.value = String(Math.max(0, Number(concurrency) || 1));
+            }
+            const priority = data.priority ?? data.sub2api_openai_priority;
+            if (priority != null) {
+                const el = document.getElementById('sub2api_openai_priority');
+                if (el) el.value = String(Math.max(0, Number(priority) || 50));
+            }
+            const namePrefix = data.namePrefix ?? data.name_prefix ?? data.sub2api_openai_name_prefix;
+            if (namePrefix != null) {
+                const el = document.getElementById('sub2api_openai_name_prefix');
+                if (el) el.value = String(namePrefix || '');
+            }
+        }
+
+        async function saveSub2apiConfig(btn = null) {
+            const payload = readSub2apiConfigPayload();
+            if (!payload.baseUrl) {
+                showMessage('请先填写 Sub2API Base URL', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 保存中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/sub2api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || 'Sub2API 配置保存失败');
+                }
+                applySub2apiConfigResult(data);
+                showMessage(data.message || 'Sub2API 配置已保存', 'success');
+            } catch (error) {
+                showMessage(error.message || 'Sub2API 配置保存失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function testSub2apiConfig(btn = null) {
+            const payload = readSub2apiConfigPayload();
+            if (!payload.baseUrl) {
+                showMessage('请先填写 Sub2API Base URL', 'warning');
+                return;
+            }
+            if (!payload.adminToken && !sub2apiAdminTokenSaved) {
+                showMessage('请先填写 Sub2API Admin Token / Admin API Key', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 测试中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/sub2api/test', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || 'Sub2API 连接测试失败');
+                }
+                applySub2apiConfigResult(data);
+                showMessage(data.message || 'Sub2API 连接成功', 'success');
+            } catch (error) {
+                showMessage(error.message || 'Sub2API 连接测试失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -7399,6 +7817,18 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const exportBadge = row.exported
                     ? `<span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="导出时间：${escapeHtml(exportedAt)}">已导出</span>`
                     : '<span class="status-badge" style="opacity:.78;">未导出</span>';
+                const sub2apiAttemptAt = row.sub2api_last_attempt_at ? String(row.sub2api_last_attempt_at).replace('T', ' ').slice(0, 19) : '-';
+                const sub2apiSubmittedAt = row.sub2api_submitted_at ? String(row.sub2api_submitted_at).replace('T', ' ').slice(0, 19) : '-';
+                const sub2apiAccountId = String(row.sub2api_account_id || '').trim();
+                const sub2apiError = String(row.sub2api_last_error || '').trim();
+                const sub2apiBadge = row.sub2api_submitted
+                    ? `<span class="status-badge status-success" title="提交时间：${escapeHtml(sub2apiSubmittedAt)}${sub2apiAccountId ? ` · account_id=${escapeHtml(sub2apiAccountId)}` : ''}">已提交</span>`
+                    : (sub2apiError
+                        ? `<span class="status-badge status-failed" title="${escapeHtml(sub2apiError)}">提交失败</span>`
+                        : '<span class="status-badge" style="opacity:.78;">未提交</span>');
+                const sub2apiDetail = sub2apiError
+                    ? `<div style="margin-top:4px; font-size:12px; color:#fca5a5; line-height:1.35;" title="${escapeHtml(sub2apiError)}">${escapeHtml(sub2apiError.slice(0, 80))}${sub2apiError.length > 80 ? '…' : ''}</div>`
+                    : (sub2apiAccountId ? `<div style="margin-top:4px; font-size:12px; color:#93c5fd;">${escapeHtml(sub2apiAccountId)}</div>` : '');
                 const sourceText = row.source_email
                     ? row.source_email
                     : (row.source_pool_email_id ? `#${row.source_pool_email_id}` : '-');
@@ -7412,6 +7842,11 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <td style="text-align:center">${limitBadge}</td>
                     <td style="text-align:center">${verifyBadge}</td>
                     <td style="text-align:center">${exportBadge}</td>
+                    <td style="text-align:center">
+                        ${sub2apiBadge}
+                        <div style="margin-top:4px; font-size:12px; color:var(--text-dim);">最近尝试：${escapeHtml(sub2apiAttemptAt)}</div>
+                        ${sub2apiDetail}
+                    </td>
                     <td>${escapeHtml(sourceText)}</td>
                     <td>${escapeHtml(downAtText)}</td>
                 </tr>`;
@@ -7530,6 +7965,56 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 showMessage(data.message || `已删除 ${data.deleted || 0} 个子号账号`, 'success');
             } catch (error) {
                 showMessage(error.message || '删除子号账号失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function submitSelectedSubAccountsToSub2api(btn = null) {
+            const selectedIds = Array.from(selectedItems.sub_accounts || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要提交到 Sub2API 的子号账号', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 提交中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/sub-accounts/sub2api-submit', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ids: selectedIds,
+                        headful: Boolean(document.getElementById('sub2api_submit_headful')?.checked),
+                        resubmit: Boolean(document.getElementById('sub2api_submit_resubmit')?.checked)
+                    })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || 'Sub2API 提交失败');
+                }
+                selectedIds.forEach((id) => selectedItems.sub_accounts.delete(String(id)));
+                await loadSubAccounts(false);
+                const successCount = Number(data.successCount || 0);
+                const failedCount = Number(data.failedCount || 0);
+                const skipped = Number(data.skipped || 0);
+                const failedItems = Array.isArray(data.results) ? data.results.filter((item) => item && item.success === false).slice(0, 3) : [];
+                const detail = failedItems.length
+                    ? `；失败示例：${failedItems.map((item) => `${item.email || item.id}: ${item.message || '未知错误'}`).join(' / ')}`
+                    : '';
+                showMessage(
+                    `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}${detail}`,
+                    failedCount > 0 ? 'warning' : 'success'
+                );
+            } catch (error) {
+                showMessage(error.message || 'Sub2API 提交失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -7778,6 +8263,26 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     if (protocolBrowserFallbackEl) protocolBrowserFallbackEl.checked = Boolean(data.config.protocol_browser_fallback);
                     document.getElementById('max_concurrent_activations').value = data.config.max_concurrent_activations || 1;
                     document.getElementById('max_background_concurrent').value = data.config.max_background_concurrent || 1;
+                    tigerSmsApiKeySaved = Boolean(data.config.tiger_sms_api_key_set);
+                    applyTigerSmsConfigResult({
+                        apiKeySet: tigerSmsApiKeySaved,
+                        baseUrl: data.config.tiger_sms_base_url || 'https://api.tiger-sms.com',
+                        serviceCode: data.config.tiger_sms_service_code || '',
+                        country: data.config.tiger_sms_country || '6',
+                        maxPrice: data.config.tiger_sms_max_price || ''
+                    });
+                    sub2apiAdminTokenSaved = Boolean(data.config.sub2api_admin_token_set);
+                    applySub2apiConfigResult({
+                        adminTokenSet: sub2apiAdminTokenSaved,
+                        baseUrl: data.config.sub2api_base_url || '',
+                        authType: data.config.sub2api_admin_auth_type || 'api_key',
+                        redirectUri: data.config.sub2api_openai_redirect_uri || 'http://localhost:1455/auth/callback',
+                        groupIds: data.config.sub2api_openai_group_ids || '',
+                        proxyId: data.config.sub2api_openai_proxy_id || '',
+                        concurrency: data.config.sub2api_openai_concurrency ?? 1,
+                        priority: data.config.sub2api_openai_priority ?? 50,
+                        namePrefix: data.config.sub2api_openai_name_prefix || ''
+                    });
                     smsbowerApiKeySaved = Boolean(data.config.smsbower_api_key_set);
                     applySmsbowerConfigResult({
                         apiKeySet: smsbowerApiKeySaved,
@@ -8296,7 +8801,21 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 'supplier_warehouse_base_url',
                 'supplier_warehouse_username',
                 'supplier_warehouse_password',
-                'supplier_warehouse_auto_upload'
+                'supplier_warehouse_auto_upload',
+                'tiger_sms_api_key',
+                'tiger_sms_base_url',
+                'tiger_sms_service_code',
+                'tiger_sms_country',
+                'tiger_sms_max_price',
+                'sub2api_base_url',
+                'sub2api_admin_token',
+                'sub2api_admin_auth_type',
+                'sub2api_openai_redirect_uri',
+                'sub2api_openai_group_ids',
+                'sub2api_openai_proxy_id',
+                'sub2api_openai_concurrency',
+                'sub2api_openai_priority',
+                'sub2api_openai_name_prefix'
             ];
             ids.forEach((id) => {
                 const el = document.getElementById(id);
@@ -8552,6 +9071,20 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 supplier_warehouse_username: String(document.getElementById('supplier_warehouse_username')?.value || '').trim(),
                 supplier_warehouse_password: String(document.getElementById('supplier_warehouse_password')?.value || '').trim(),
                 supplier_warehouse_auto_upload: Boolean(document.getElementById('supplier_warehouse_auto_upload')?.checked),
+                tiger_sms_api_key: String(document.getElementById('tiger_sms_api_key')?.value || '').trim(),
+                tiger_sms_base_url: String(document.getElementById('tiger_sms_base_url')?.value || 'https://api.tiger-sms.com').trim().replace(/\/+$/, '') || 'https://api.tiger-sms.com',
+                tiger_sms_service_code: String(document.getElementById('tiger_sms_service_code')?.value || '').trim(),
+                tiger_sms_country: String(document.getElementById('tiger_sms_country')?.value || '6').trim() || '6',
+                tiger_sms_max_price: String(document.getElementById('tiger_sms_max_price')?.value || '').trim(),
+                sub2api_base_url: String(document.getElementById('sub2api_base_url')?.value || '').trim().replace(/\/+$/, ''),
+                sub2api_admin_token: String(document.getElementById('sub2api_admin_token')?.value || '').trim(),
+                sub2api_admin_auth_type: String(document.getElementById('sub2api_admin_auth_type')?.value || 'api_key').trim().toLowerCase() === 'bearer' ? 'bearer' : 'api_key',
+                sub2api_openai_redirect_uri: String(document.getElementById('sub2api_openai_redirect_uri')?.value || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback',
+                sub2api_openai_group_ids: String(document.getElementById('sub2api_openai_group_ids')?.value || '').trim(),
+                sub2api_openai_proxy_id: String(document.getElementById('sub2api_openai_proxy_id')?.value || '').trim(),
+                sub2api_openai_concurrency: Math.max(0, parseInt(document.getElementById('sub2api_openai_concurrency')?.value, 10) || 1),
+                sub2api_openai_priority: Math.max(0, parseInt(document.getElementById('sub2api_openai_priority')?.value, 10) || 50),
+                sub2api_openai_name_prefix: String(document.getElementById('sub2api_openai_name_prefix')?.value || '').trim(),
                 smsbower_api_key: String(document.getElementById('smsbower_api_key')?.value || '').trim(),
                 smsbower_service_code: String(document.getElementById('smsbower_service')?.value || 'chatgpt').trim() || 'chatgpt',
                 smsbower_domain: String(document.getElementById('smsbower_domain')?.value || 'gmail.com').trim() || 'gmail.com',

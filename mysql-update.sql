@@ -42,3 +42,34 @@ ALTER TABLE pool_emails
     ADD COLUMN IF NOT EXISTS mother_register_failure_code VARCHAR(64) NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS mother_register_failure_en VARCHAR(128) NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS mother_register_failure_zh VARCHAR(128) NOT NULL DEFAULT '';
+
+-- 6. 子号号池 Sub2API OAuth 提交状态
+ALTER TABLE sub_account_pool
+    ADD COLUMN IF NOT EXISTS sub2api_submitted TINYINT(1) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS sub2api_submitted_at TIMESTAMP NULL DEFAULT NULL,
+    ADD COLUMN IF NOT EXISTS sub2api_account_id VARCHAR(128) NULL,
+    ADD COLUMN IF NOT EXISTS sub2api_last_error TEXT NULL,
+    ADD COLUMN IF NOT EXISTS sub2api_last_attempt_at TIMESTAMP NULL DEFAULT NULL;
+
+ALTER TABLE sub_account_pool
+    ADD KEY IF NOT EXISTS idx_sub_account_pool_source_active (source_pool_email_id, is_active),
+    ADD KEY IF NOT EXISTS idx_sub_account_pool_sub2api (is_active, sub2api_submitted, id);
+
+ALTER TABLE mother_account_pool
+    ADD KEY IF NOT EXISTS idx_mother_account_pool_source_active (source_pool_email_id, is_active);
+
+-- 7. 邮箱池接码资源字段
+ALTER TABLE pool_emails
+    ADD COLUMN IF NOT EXISTS code_resource_key CHAR(64) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS pool_email_source VARCHAR(32) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS pool_email_requested_at TIMESTAMP NULL DEFAULT NULL,
+    ADD COLUMN IF NOT EXISTS pool_email_expires_at TIMESTAMP NULL DEFAULT NULL;
+
+ALTER TABLE pool_emails
+    ADD KEY IF NOT EXISTS idx_pool_emails_code_resource (code_resource_key, in_use, locked_at),
+    ADD KEY IF NOT EXISTS idx_pool_emails_code_resource_used (code_resource_key, is_active, no_promo, mother_registered, mother_register_fail_count),
+    ADD KEY IF NOT EXISTS idx_pool_emails_source_expire (pool_email_source, pool_email_expires_at, registered, mother_registered, in_use),
+    ADD KEY IF NOT EXISTS idx_pool_emails_mother_batch_pick (is_active, registered, mother_registered, product_success, no_promo, in_use, locked_at, id);
+
+-- 8. 邮箱池删除前归档表：保持与 pool_emails 同结构，导出/清空/手动删除前先 REPLACE 进去
+CREATE TABLE IF NOT EXISTS pool_email_archive LIKE pool_emails;

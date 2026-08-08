@@ -281,6 +281,33 @@ def env_int(name: str, default: int, *, minimum: int | None = None, maximum: int
     return value
 
 
+def env_flag(name: str, default: bool = False) -> bool:
+    raw = str(os.getenv(name, "") or "").strip().lower()
+    if not raw:
+        return bool(default)
+    if raw in {"1", "true", "yes", "y", "on"}:
+        return True
+    if raw in {"0", "false", "no", "n", "off"}:
+        return False
+    return bool(default)
+
+
+def extract_totp_secret_from_link_or_value(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("otpauth://"):
+        try:
+            parsed = urllib.parse.urlsplit(text)
+            params = urllib.parse.parse_qs(parsed.query or "")
+            secret = str((params.get("secret") or [""])[0] or "").strip()
+            if secret:
+                return re.sub(r"\s+", "", secret)
+        except Exception:
+            return ""
+    return re.sub(r"\s+", "", text)
+
+
 def load_tool_modules(tool_root: str):
     candidates: list[Path] = []
     for item in (
@@ -1350,6 +1377,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--flow", choices=("register", "login"), default="register")
     parser.add_argument("--email", required=True)
     parser.add_argument("--password", default="")
+    parser.add_argument("--mfa-totp-secret", default=os.getenv("MFA_TOTP_SECRET", ""))
+    parser.add_argument("--mfa-link", default=os.getenv("MFA_LINK", ""))
     parser.add_argument("--proxy", default="")
     parser.add_argument("--pay-proxy", default="")
     parser.add_argument("--email-api-url", default="")
@@ -1399,43 +1428,74 @@ async def amain() -> int:
     Path(args.trace_path).parent.mkdir(parents=True, exist_ok=True)
 
     flow = str(args.flow or "register").strip().lower()
-    async def run_passwordless_login_result():
-        os.environ["PPLUS_HTTP_LOGIN_PASSWORDLESS_ONLY"] = "1"
-        return await login_mod.run_chatgpt_http_login(
-            profile=login_mod.ChatGptHttpLoginProfile(
-                email=args.email,
-                password="",
-            ),
-            config=login_mod.ChatGptHttpLoginConfig(
-                timeoutSeconds=float(args.timeout_seconds or 360.0),
-                traceEnabled=True,
-                tracePath=args.trace_path,
-                storageStatePath=args.storage_state_path,
-                proxyUrl=args.proxy or "",
-                useManagedMailOtp=False,
-                useImapOtp=True,
-                otpTimeoutSeconds=float(args.otp_timeout_seconds or 180.0),
-                otpIntervalSeconds=float(args.otp_interval_seconds or 1.0),
-                imapHost=str(args.imap_host or "imap.mail.me.com").strip() or "imap.mail.me.com",
-                imapPort=int(args.imap_port or 993),
-                imapUser=str(args.imap_user or args.email).strip(),
-                imapPass=str(args.imap_pass or "__URL_QUERY_OTP__"),
-                imapFolder=str(args.imap_folder or "INBOX").strip() or "INBOX",
-                imapLatestN=int(args.imap_latest_n or 80),
-            ),
-            logInfo=lambda msg: log(str(msg)),
-            logWarn=lambda msg: log(str(msg)),
-            logError=lambda msg: log(str(msg)),
-        )
+    login_mfa_secret = (
+        extract_totp_secret_from_link_or_value(args.mfa_totp_secret)
+        or extract_totp_secret_from_link_or_value(args.mfa_link)
+    )
 
-    if flow == "login":
-        log(f"[HTTP注册] starting pure HTTP passwordless login for {args.email}")
-        result = await run_passwordless_login_result()
-    else:
+    async def run_login_result(*, passwordless_only: bool = False, reason: str = ""):
+        login_password = "" if passwordless_only else str(args.password or "")
+        if not passwordless_only and not str(login_password or "").strip():
+            raise RuntimeError("HTTP 登录需要账号密码；当前流程不再自动退回邮箱验证码 passwordless 登录。")
+        old_passwordless_env = os.environ.get("PPLUS_HTTP_LOGIN_PASSWORDLESS_ONLY")
+        old_fallback_env = os.environ.get("AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK")
+        if passwordless_only:
+            os.environ["PPLUS_HTTP_LOGIN_PASSWORDLESS_ONLY"] = "1"
+            log(f"[HTTP注册] starting pure HTTP passwordless login for {args.email}{f' ({reason})' if reason else ''}")
+        else:
+            os.environ["PPLUS_HTTP_LOGIN_PASSWORDLESS_ONLY"] = "0"
+            os.environ["AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK"] = "0"
+            log(f"[HTTP注册] starting pure HTTP password login for {args.email}{f' ({reason})' if reason else ''}")
+        try:
+            return await login_mod.run_chatgpt_http_login(
+                profile=login_mod.ChatGptHttpLoginProfile(
+                    email=args.email,
+                    password=login_password,
+                    mfaTotpSecret="" if passwordless_only else login_mfa_secret,
+                ),
+                config=login_mod.ChatGptHttpLoginConfig(
+                    timeoutSeconds=float(args.timeout_seconds or 360.0),
+                    traceEnabled=True,
+                    tracePath=args.trace_path,
+                    storageStatePath=args.storage_state_path,
+                    proxyUrl=args.proxy or "",
+                    useManagedMailOtp=False,
+                    useImapOtp=True,
+                    otpTimeoutSeconds=float(args.otp_timeout_seconds or 180.0),
+                    otpIntervalSeconds=float(args.otp_interval_seconds or 1.0),
+                    imapHost=str(args.imap_host or "imap.mail.me.com").strip() or "imap.mail.me.com",
+                    imapPort=int(args.imap_port or 993),
+                    imapUser=str(args.imap_user or args.email).strip(),
+                    imapPass=str(args.imap_pass or "__URL_QUERY_OTP__"),
+                    imapFolder=str(args.imap_folder or "INBOX").strip() or "INBOX",
+                    imapLatestN=int(args.imap_latest_n or 80),
+                ),
+                logInfo=lambda msg: log(str(msg)),
+                logWarn=lambda msg: log(str(msg)),
+                logError=lambda msg: log(str(msg)),
+            )
+        finally:
+            if old_passwordless_env is None:
+                os.environ.pop("PPLUS_HTTP_LOGIN_PASSWORDLESS_ONLY", None)
+            else:
+                os.environ["PPLUS_HTTP_LOGIN_PASSWORDLESS_ONLY"] = old_passwordless_env
+            if old_fallback_env is None:
+                os.environ.pop("AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK", None)
+            else:
+                os.environ["AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK"] = old_fallback_env
+
+    async def run_passwordless_login_result():
+        # 旧兼容入口，仅在显式允许时使用。默认注册/登录链路都必须走密码页：
+        # 1) OTP 页有“使用密码继续” -> 先切密码；
+        # 2) 直接进入密码页 -> 正常提交密码，再处理后续 OTP/MFA；
+        # 3) 密码失败不再退回纯邮箱 OTP。
+        return await run_login_result(passwordless_only=True, reason="explicit_passwordless_compat")
+
+    async def run_register_result():
         if not str(args.password or "").strip():
             raise RuntimeError("register flow requires --password")
         log(f"[HTTP注册] starting pure HTTP register for {args.email}")
-        result = await register_mod.run_chatgpt_http_register(
+        return await register_mod.run_chatgpt_http_register(
             profile=register_mod.ChatGptHttpRegisterProfile(
                 email=args.email,
                 password=args.password,
@@ -1463,16 +1523,27 @@ async def amain() -> int:
             logWarn=lambda msg: log(str(msg)),
             logError=lambda msg: log(str(msg)),
         )
+
+    if flow == "login":
+        if str(args.password or "").strip():
+            result = await run_login_result(passwordless_only=False, reason="flow_login")
+        elif env_flag("PPLUS_HTTP_REGISTER_ALLOW_PASSWORDLESS_LOGIN", False):
+            result = await run_passwordless_login_result()
+        else:
+            raise RuntimeError("HTTP 登录流程缺少 --password；已禁用自动 passwordless OTP 登录。")
+    else:
+        result = await run_register_result()
         if not bool(getattr(result, "success", False)):
             failure_text = "\n".join(
                 [
                     str(getattr(result, "errorCode", "") or ""),
                     str(getattr(result, "message", "") or ""),
+                    json.dumps(dict(getattr(result, "details", {}) or {}), ensure_ascii=False, default=str),
                 ]
             ).lower()
             if "user_already_exists" in failure_text or "already exists" in failure_text or "已被注册" in failure_text:
-                log("[HTTP注册] register reported existing account; switching to passwordless OTP login.")
-                result = await run_passwordless_login_result()
+                log("[HTTP注册] register reported existing account; switching to password login (no passwordless fallback).")
+                result = await run_login_result(passwordless_only=False, reason="register_user_already_exists")
 
     output: dict[str, Any] | None = None
     for materialize_attempt in range(1, 3):
@@ -1542,8 +1613,14 @@ async def amain() -> int:
                 storage_state_path=args.storage_state_path,
             )
             if trace_has_oauth_callback_error(args.trace_path) and materialize_attempt < 2:
-                log("[HTTP注册] ChatGPT OAuth callback 未落 session，重新执行一次邮箱验证码登录。")
-                result = await run_passwordless_login_result()
+                log("[HTTP注册] ChatGPT OAuth callback 未落 session，重新执行一次密码登录。")
+                if str(args.password or "").strip():
+                    result = await run_login_result(passwordless_only=False, reason="oauth_callback_session_missing")
+                elif env_flag("PPLUS_HTTP_REGISTER_ALLOW_PASSWORDLESS_LOGIN", False):
+                    result = await run_passwordless_login_result()
+                else:
+                    output["details"]["materializeRetrySkipped"] = "missing_password_passwordless_disabled"
+                    break
                 continue
             output["success"] = False
             output["errorCode"] = error_code
