@@ -2797,6 +2797,18 @@ async function sendTaskSnapshot(ws, jobKey) {
     }
 
     const productCounters = getProductTaskCounterPayload(task);
+    let summary = null;
+    if (task.raw_output) {
+        try {
+            const parsed = JSON.parse(task.raw_output);
+            if (parsed && typeof parsed === 'object' && parsed.kind === 'mother_batch_register') {
+                summary = parsed;
+            }
+        } catch (_) {
+            summary = null;
+        }
+    }
+    const transportSummary = prepareMotherBatchSummaryForTransport(summary);
     ws.send(JSON.stringify({
         type: 'snapshot',
         jobKey,
@@ -2807,6 +2819,8 @@ async function sendTaskSnapshot(ws, jobKey) {
         phone: task.phone || null,
         cardLast4: task.card_last4 || null,
         isTerminal: TERMINAL_TASK_STATUSES.has(task.status),
+        summary: transportSummary,
+        stats: transportSummary?.stats || null,
         ...productCounters
     }));
 }
@@ -2820,6 +2834,15 @@ function logTask(jobKey, message, level = 'log') {
     });
     const logger = console[level] || console.log;
     logger(`[Task ${jobKey}] ${message}`);
+}
+
+function prepareMotherBatchSummaryForTransport(summary) {
+    if (!summary || typeof summary !== 'object') {
+        return null;
+    }
+    const transportSummary = { ...summary };
+    delete transportSummary.results;
+    return transportSummary;
 }
 
 function logTaskChunk(jobKey, attempt, source, chunk) {
@@ -5518,6 +5541,291 @@ app.post('/api/admin/pool-emails/import', authenticateAdmin, async (req, res) =>
     }
 });
 
+function getMotherBatchRegisterLogDir() {
+    return path.join(__dirname, 'logs', 'mother_batch_register');
+}
+
+function getHttpRegisterTraceDir() {
+    return path.join(__dirname, 'logs', 'http_register', 'trace');
+}
+
+function readJsonFileSafe(filePath) {
+    try {
+        return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch (_) {
+        return null;
+    }
+}
+
+function extractCandidatePasswordFromMotherBatchResult(payload = {}) {
+    if (!payload || typeof payload !== 'object') {
+        return '';
+    }
+    const directCandidates = [
+        payload.password,
+        payload.motherPassword,
+        payload.mother_password,
+        payload.registerPassword,
+        payload.register_password
+    ];
+    for (const candidate of directCandidates) {
+        const value = String(candidate || '').trim();
+        if (value) {
+            return value;
+        }
+    }
+    const nestedCandidates = [
+        payload.result,
+        payload.partialResult,
+        payload.partial_result,
+        payload.data
+    ];
+    for (const nested of nestedCandidates) {
+        if (nested && typeof nested === 'object') {
+            const value = extractCandidatePasswordFromMotherBatchResult(nested);
+            if (value) {
+                return value;
+            }
+        }
+    }
+    return '';
+}
+
+function findPasswordlessCandidatePassword(email) {
+    const targetEmail = String(email || '').trim();
+    if (!targetEmail) {
+        return { password: '', fileName: '' };
+    }
+    const logDir = getMotherBatchRegisterLogDir();
+    let entries = [];
+    try {
+        entries = fs.readdirSync(logDir, { withFileTypes: true });
+    } catch (_) {
+        return { password: '', fileName: '' };
+    }
+    const prefix = `${targetEmail}_`;
+    const files = entries
+        .filter((entry) => entry.isFile())
+        .map((entry) => entry.name)
+        .filter((name) => name.startsWith(prefix) && name.endsWith('.json'))
+        .filter((name) => !name.startsWith('password-set-') && !name.endsWith('.config.json'))
+        .map((name) => {
+            const filePath = path.join(logDir, name);
+            let mtimeMs = 0;
+            try {
+                mtimeMs = fs.statSync(filePath).mtimeMs;
+            } catch (_) { }
+            return { name, filePath, mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    for (const file of files) {
+        const payload = readJsonFileSafe(file.filePath);
+        const password = extractCandidatePasswordFromMotherBatchResult(payload);
+        if (password) {
+            return { password, fileName: file.name };
+        }
+    }
+    return { password: '', fileName: '' };
+}
+
+function analyzePasswordlessCandidateTrace(email) {
+    const targetEmail = String(email || '').trim();
+    if (!targetEmail) {
+        return {
+            hasTrace: false,
+            hasUserAlreadyExists: false,
+            hasRegisterPasswordSuccess: false,
+            hasOtpSuccess: false
+        };
+    }
+    const traceDir = getHttpRegisterTraceDir();
+    let entries = [];
+    try {
+        entries = fs.readdirSync(traceDir, { withFileTypes: true });
+    } catch (_) {
+        return {
+            hasTrace: false,
+            hasUserAlreadyExists: false,
+            hasRegisterPasswordSuccess: false,
+            hasOtpSuccess: false
+        };
+    }
+    const prefix = `${targetEmail}_`;
+    const files = entries
+        .filter((entry) => entry.isFile())
+        .map((entry) => entry.name)
+        .filter((name) => name.startsWith(prefix) && name.endsWith('.jsonl'))
+        .map((name) => {
+            const filePath = path.join(traceDir, name);
+            let mtimeMs = 0;
+            try {
+                mtimeMs = fs.statSync(filePath).mtimeMs;
+            } catch (_) { }
+            return { name, filePath, mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, 5);
+    let merged = '';
+    for (const file of files) {
+        try {
+            merged += `\n${fs.readFileSync(file.filePath, 'utf8')}`;
+        } catch (_) { }
+    }
+    return {
+        hasTrace: files.length > 0,
+        hasUserAlreadyExists: /user_already_exists|An account already exists for this email address/i.test(merged),
+        hasRegisterPasswordSuccess: /http_register_password_before_otp_completed/i.test(merged),
+        hasOtpSuccess: /http_login_otp_submit[\w_-]*"[\s\S]{0,800}"status"\s*:\s*200/i.test(merged)
+            || /"stage"\s*:\s*"http_login_otp_submit[^"]*"[\s\S]{0,800}"status"\s*:\s*200/i.test(merged)
+    };
+}
+
+
+function buildPasswordlessRegisteredCandidateRows(rows = []) {
+    const missingPassword = [];
+    const missingCodeLink = [];
+    const skippedUnconfirmedAlreadyExists = [];
+    const exportRows = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+        const traceInfo = analyzePasswordlessCandidateTrace(row.email);
+        if (!traceInfo.hasUserAlreadyExists) {
+            skippedUnconfirmedAlreadyExists.push(row.email);
+            continue;
+        }
+        const passwordInfo = findPasswordlessCandidatePassword(row.email);
+        if (!passwordInfo.password) {
+            missingPassword.push(row.email);
+            continue;
+        }
+        if (!row.codeLink) {
+            missingCodeLink.push(row.email);
+            continue;
+        }
+        exportRows.push({
+            ...row,
+            password: passwordInfo.password,
+            passwordSourceFile: passwordInfo.fileName,
+            traceInfo
+        });
+    }
+    return {
+        exportRows,
+        missingPassword,
+        missingCodeLink,
+        skippedUnconfirmedAlreadyExists
+    };
+}
+
+app.post('/api/admin/pool-emails/export-failed-code-links', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        const rows = await store.listFailedPoolEmailCodeLinkExportRows(ids);
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: ids.length
+                    ? '选中的邮箱里没有注册失败记录'
+                    : '当前没有注册失败邮箱可导出'
+            });
+        }
+
+        // 冲突处理：passwordless_login + user_already_exists 的账号应走
+        // “疑似已注册”导出，保留密码列；普通失败导出排除它们，避免格式丢密码。
+        const candidateRows = await store.listPasswordlessRegisteredCandidateExportRows(ids);
+        const candidatePrepared = buildPasswordlessRegisteredCandidateRows(candidateRows);
+        const suspectedRegisteredIds = new Set(candidatePrepared.exportRows.map((row) => Number(row.id)).filter((id) => id > 0));
+        const ordinaryRows = rows.filter((row) => !suspectedRegisteredIds.has(Number(row.id)));
+        const exportRows = ordinaryRows.filter((row) => row.email && row.codeLink);
+        const skippedSuspectedRegistered = rows.length - ordinaryRows.length;
+        const skippedMissingCodeLink = ordinaryRows.length - exportRows.length;
+        if (!exportRows.length) {
+            return res.status(400).json({
+                success: false,
+                message: skippedSuspectedRegistered > 0
+                    ? '匹配到的失败邮箱均为「疑似已注册」，请使用“导出疑似已注册”按钮导出邮箱--密码--取码链接'
+                    : '注册失败邮箱缺少取码链接，无法导出'
+            });
+        }
+
+        const lines = exportRows.map((row) => `${row.email}----${row.codeLink}`);
+        const datePart = new Date().toISOString().slice(0, 10);
+        const fileName = `注册失败邮箱-取码链接_${datePart}_${Date.now()}.txt`;
+        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
+        const deactivation = await store.deactivatePoolEmails(exportRows.map((row) => row.id));
+        res.setHeader('X-PPlus-Exported-Count', String(exportRows.length));
+        res.setHeader('X-PPlus-Failed-Count', String(rows.length));
+        res.setHeader('X-PPlus-Requested-Count', String(ids.length || rows.length));
+        res.setHeader('X-PPlus-Skipped-Non-Failed', String(ids.length ? Math.max(0, ids.length - rows.length) : 0));
+        res.setHeader('X-PPlus-Skipped-Missing-Code-Link', String(Math.max(0, skippedMissingCodeLink)));
+        res.setHeader('X-PPlus-Skipped-Suspected-Registered', String(Math.max(0, skippedSuspectedRegistered)));
+        res.setHeader('X-PPlus-Deactivated-Count', String(deactivation.deactivated || 0));
+        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.send(fileBuffer);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/pool-emails/export-passwordless-registered-candidates', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        const rows = await store.listPasswordlessRegisteredCandidateExportRows(ids);
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: ids.length
+                    ? '选中的邮箱里没有 passwordless_login 疑似已注册记录'
+                    : '当前没有 passwordless_login 疑似已注册邮箱可导出'
+            });
+        }
+
+        const {
+            exportRows,
+            missingPassword,
+            missingCodeLink,
+            skippedUnconfirmedAlreadyExists
+        } = buildPasswordlessRegisteredCandidateRows(rows);
+
+        if (!exportRows.length) {
+            const parts = [];
+            if (skippedUnconfirmedAlreadyExists.length) parts.push(`${skippedUnconfirmedAlreadyExists.length} 个 trace 未确认 user_already_exists`);
+            if (missingPassword.length) parts.push(`${missingPassword.length} 个缺母号任务密码日志`);
+            if (missingCodeLink.length) parts.push(`${missingCodeLink.length} 个缺取码链接`);
+            return res.status(400).json({
+                success: false,
+                message: `没有可导出的疑似已注册邮箱${parts.length ? `：${parts.join('，')}` : ''}`
+            });
+        }
+
+        const lines = exportRows.map((row) => `${row.email}--${row.password}--${row.codeLink}`);
+        const datePart = new Date().toISOString().slice(0, 10);
+        const fileName = `疑似已注册邮箱-密码-取码链接_${datePart}_${Date.now()}.txt`;
+        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
+        const deactivation = await store.deactivatePoolEmails(exportRows.map((row) => row.id));
+        res.setHeader('X-PPlus-Exported-Count', String(exportRows.length));
+        res.setHeader('X-PPlus-Candidate-Count', String(rows.length));
+        res.setHeader('X-PPlus-Requested-Count', String(ids.length || rows.length));
+        res.setHeader('X-PPlus-Skipped-Non-Candidate', String(ids.length ? Math.max(0, ids.length - rows.length) : 0));
+        res.setHeader('X-PPlus-Skipped-Missing-Password', String(missingPassword.length));
+        res.setHeader('X-PPlus-Skipped-Missing-Code-Link', String(missingCodeLink.length));
+        res.setHeader('X-PPlus-Skipped-Unconfirmed-Already-Exists', String(skippedUnconfirmedAlreadyExists.length));
+        res.setHeader('X-PPlus-Deactivated-Count', String(deactivation.deactivated || 0));
+        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.send(fileBuffer);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
 app.post('/api/admin/pool-emails/smsbower-config', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
@@ -6922,6 +7230,77 @@ async function startMotherBatchRegisterTask(options = {}) {
     const usedProxyExitIps = new Map();
     const activeProxyExitIps = new Map();
     const coolingProxyExitIps = new Map();
+    const taskStartedAtMs = Date.now();
+    const motherBatchOutcomeEvents = [];
+    const recordMotherBatchOutcome = (type, extra = {}) => {
+        const now = Date.now();
+        motherBatchOutcomeEvents.push({
+            type: String(type || '').trim(),
+            ts: now,
+            email: String(extra.email || '').trim().slice(0, 255),
+            detail: String(extra.detail || '').trim().slice(0, 120)
+        });
+        const keepAfter = now - 24 * 60 * 60 * 1000;
+        while (motherBatchOutcomeEvents.length && Number(motherBatchOutcomeEvents[0].ts || 0) < keepAfter) {
+            motherBatchOutcomeEvents.shift();
+        }
+    };
+    const roundOne = (value) => Math.round(Number(value || 0) * 10) / 10;
+    const calcRate = (success, failed) => {
+        const total = Math.max(0, Number(success || 0) + Number(failed || 0));
+        return total > 0 ? roundOne((Number(success || 0) / total) * 100) : null;
+    };
+    const buildMotherBatchStats = () => {
+        const now = Date.now();
+        const cutoff = now - 60 * 60 * 1000;
+        const recent = motherBatchOutcomeEvents.filter((item) => Number(item.ts || 0) >= cutoff);
+        const countType = (items, type) => items.filter((item) => item.type === type).length;
+        const success1h = countType(recent, 'success');
+        const failed1h = countType(recent, 'failure');
+        const proxySkipped1h = countType(recent, 'proxy_skipped');
+        const completed1h = success1h + failed1h;
+        const totalCompleted = successCount + failedCount;
+        const elapsedSeconds = Math.max(0, Math.floor((now - taskStartedAtMs) / 1000));
+        const elapsedHours = Math.max(1 / 3600, elapsedSeconds / 3600);
+        return {
+            startedAt: new Date(taskStartedAtMs).toISOString(),
+            updatedAt: new Date(now).toISOString(),
+            elapsedSeconds,
+            total: {
+                target: targetCount,
+                maxAttempts,
+                attempted: attemptCount,
+                completed: totalCompleted,
+                success: successCount,
+                failed: failedCount,
+                active: activeCount,
+                successRate: calcRate(successCount, failedCount),
+                avgCompletedPerHour: roundOne(totalCompleted / elapsedHours),
+                avgSuccessPerHour: roundOne(successCount / elapsedHours)
+            },
+            lastHour: {
+                success: success1h,
+                failed: failed1h,
+                completed: completed1h,
+                successRate: calcRate(success1h, failed1h),
+                proxySkipped: proxySkipped1h,
+                completedPerHour: completed1h,
+                successPerHour: success1h
+            },
+            proxy: {
+                infrastructureFailure: proxyInfrastructureFailureCount,
+                retry: proxyFailureRetryCount,
+                unavailableWait: proxyUnavailableWaitCount,
+                probeSuccess: proxyIpProbeSuccessCount,
+                probeFailure: proxyIpProbeFailureCount,
+                exitIpCooldownSkip: proxyExitIpCooldownSkipCount
+            },
+            recentEvents: motherBatchOutcomeEvents.slice(-10).map((item) => ({
+                ...item,
+                at: new Date(Number(item.ts || 0)).toISOString()
+            }))
+        };
+    };
     const buildSummary = () => ({
         kind: 'mother_batch_register',
         mode,
@@ -6968,6 +7347,7 @@ async function startMotherBatchRegisterTask(options = {}) {
         codeResourceWaitCount,
         lastError,
         aborted,
+        stats: buildMotherBatchStats(),
         activeSlots: Array.from(activeSlots.values()),
         results
     });
@@ -6979,17 +7359,21 @@ async function startMotherBatchRegisterTask(options = {}) {
                     : 100)
                 : Math.max(1, Math.min(99, Math.round((successCount / targetCount) * 100))))
             : progress;
+        const summary = buildSummary();
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
         await store.updateTaskLog(task.jobKey, {
             status,
             message: String(message || '').slice(0, 255),
             progress: computed,
-            rawOutput: JSON.stringify(buildSummary())
+            rawOutput: JSON.stringify(summary)
         }).catch(() => { });
         broadcastToTask(task.jobKey, {
             jobKey: task.jobKey,
             status,
             message,
-            progress: computed
+            progress: computed,
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
         });
     };
 
@@ -7222,6 +7606,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                     usageLimitMarked: marked
                 });
                 successCount += 1;
+                recordMotherBatchOutcome('success', { email: slot.email, detail: limitType || (enableMfa ? 'mfa_verified' : 'base_registered') });
                 consecutiveFailureCount = 0;
                 if (marked || limitType === 'weekly') {
                     weeklyMarkedCount += 1;
@@ -7262,6 +7647,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                 });
                 if (isMotherBatchRegisterProxyFailure(error)) {
                     proxyInfrastructureFailureCount += 1;
+                    recordMotherBatchOutcome('proxy_skipped', { email: slot.email, detail: 'proxy_or_network_failure' });
                     skippedIds.add(Number(slot.id));
                     await store.releasePoolEmailReservation(slot.id).catch(() => { });
                     const proxyText = `，不计入邮箱注册失败/连续失败（当前连续失败 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES}）`;
@@ -7281,6 +7667,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                 const excludedAddPasswordUnconfirmedFailure = isMotherBatchRegisterAddPasswordUnconfirmedFailure(error);
                 const excludedFromConsecutiveFailure = excludedEmailOtpNoCodeFailure || excludedSmsbowerCodeLimitFailure || excludedAddPasswordUnconfirmedFailure;
                 failedCount += 1;
+                recordMotherBatchOutcome('failure', { email: slot.email, detail: lastError });
                 if (excludedFromConsecutiveFailure) {
                     consecutiveFailureExcludedCount += 1;
                     if (excludedSmsbowerCodeLimitFailure) {

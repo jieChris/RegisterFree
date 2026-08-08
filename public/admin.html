@@ -3363,6 +3363,43 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <div style="width:100%; height:8px; background: rgba(255, 255, 255, 0.05); border-radius:4px; overflow:hidden;">
                         <div id="mother_batch_register_bar" style="width:0%; height:100%; background:linear-gradient(90deg, var(--accent), #14b8a6); transition:width .3s ease;"></div>
                     </div>
+                    <div id="mother_batch_register_stats" style="display:none; margin-top:14px;">
+                        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap:10px;">
+                            <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">1h 成功</div>
+                                <div id="mother_batch_stat_1h_success" style="font-size:22px;font-weight:800;color:var(--success);line-height:1.2;">0</div>
+                            </div>
+                            <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">1h 失败</div>
+                                <div id="mother_batch_stat_1h_failed" style="font-size:22px;font-weight:800;color:var(--error);line-height:1.2;">0</div>
+                            </div>
+                            <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">1h 成功率</div>
+                                <div id="mother_batch_stat_1h_rate" style="font-size:22px;font-weight:800;color:var(--accent);line-height:1.2;">-</div>
+                            </div>
+                            <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">总成功 / 失败</div>
+                                <div id="mother_batch_stat_total" style="font-size:22px;font-weight:800;color:var(--text-main);line-height:1.2;">0 / 0</div>
+                            </div>
+                            <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">总成功率</div>
+                                <div id="mother_batch_stat_total_rate" style="font-size:22px;font-weight:800;color:var(--accent);line-height:1.2;">-</div>
+                            </div>
+                            <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">进度</div>
+                                <div id="mother_batch_stat_progress" style="font-size:22px;font-weight:800;color:var(--text-main);line-height:1.2;">0/0</div>
+                            </div>
+                            <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">当前并发</div>
+                                <div id="mother_batch_stat_active" style="font-size:22px;font-weight:800;color:var(--primary);line-height:1.2;">0</div>
+                            </div>
+                            <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">平均速度</div>
+                                <div id="mother_batch_stat_speed" style="font-size:22px;font-weight:800;color:var(--text-main);line-height:1.2;">0/h</div>
+                            </div>
+                        </div>
+                        <div id="mother_batch_register_stats_detail" style="margin-top:10px;font-size:12px;color:var(--text-dim);line-height:1.6;word-break:break-word;"></div>
+                    </div>
                     <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">链路：提邮箱 → 注册账号 → 使用密码继续 → 输入邮箱验证码注册 → 注册完毕；“注册后添加 MFA 并验登”勾选后，会在注册完毕后继续开启 Authenticator MFA 并验证可登录。导出格式为 邮箱--密码--MFA链接（未添加 MFA 时第三列为空）。</p>
                 </div>
             </div>
@@ -3404,6 +3441,14 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         <button type="button" class="btn btn-success" onclick="clearSelectedPoolEmailCooldown(this)">
                             <i data-lucide="unlock"></i>
                             解除选中冷却
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportFailedPoolEmails(this)" title="未勾选时导出全部注册失败邮箱；勾选时只导出选中项里的失败邮箱。格式：邮箱----取码链接">
+                            <i data-lucide="download"></i>
+                            导出失败邮箱
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportPasswordlessRegisteredCandidates(this)" title="导出 passwordless_login 且 trace 显示 user_already_exists 的疑似已注册邮箱；格式：邮箱--密码--取码链接">
+                            <i data-lucide="key-round"></i>
+                            导出疑似已注册
                         </button>
                         <button type="button" class="btn btn-delete" onclick="clearPoolEmails()">
                             <i data-lucide="trash-2"></i>
@@ -6304,6 +6349,136 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             await clearPoolEmailCooldown(selectedIds, btn);
         }
 
+        async function exportFailedPoolEmails(btn = null) {
+            const selectedIds = Array.from(selectedItems.pool_emails || []);
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 导出中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/pool-emails/export-failed-code-links', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids: selectedIds })
+                });
+                if (!res.ok) {
+                    let message = '导出注册失败邮箱失败';
+                    try {
+                        const data = await res.json();
+                        message = data.message || message;
+                    } catch (_) { }
+                    throw new Error(message);
+                }
+
+                const blob = await res.blob();
+                const disposition = res.headers.get('Content-Disposition') || '';
+                const match = disposition.match(/filename=([^;]+)/i);
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `注册失败邮箱-取码链接_${Date.now()}.txt`;
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+
+                const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
+                const failedCount = Number(res.headers.get('X-PPlus-Failed-Count') || 0);
+                const skippedNonFailed = Number(res.headers.get('X-PPlus-Skipped-Non-Failed') || 0);
+                const skippedMissingCodeLink = Number(res.headers.get('X-PPlus-Skipped-Missing-Code-Link') || 0);
+                const skippedSuspectedRegistered = Number(res.headers.get('X-PPlus-Skipped-Suspected-Registered') || 0);
+                const deactivatedCount = Number(res.headers.get('X-PPlus-Deactivated-Count') || 0);
+                const skippedParts = [];
+                if (skippedNonFailed > 0) skippedParts.push(`跳过 ${skippedNonFailed} 个非失败邮箱`);
+                if (skippedSuspectedRegistered > 0) skippedParts.push(`跳过 ${skippedSuspectedRegistered} 个疑似已注册，请用“导出疑似已注册”`);
+                if (skippedMissingCodeLink > 0) skippedParts.push(`跳过 ${skippedMissingCodeLink} 个缺取码链接`);
+                selectedItems.pool_emails.clear();
+                await loadPoolEmails(false);
+                const scopeText = selectedIds.length ? '选中范围内' : '全部';
+                showMessage(
+                    `${scopeText}已导出 ${exportedCount} 个注册失败邮箱取码链接，已从邮箱池移除 ${deactivatedCount} 个${failedCount && failedCount !== exportedCount ? `（匹配失败记录 ${failedCount} 个）` : ''}${skippedParts.length ? `，${skippedParts.join('，')}` : ''}`,
+                    skippedParts.length ? 'warning' : 'success'
+                );
+            } catch (error) {
+                showMessage(error.message || '导出注册失败邮箱失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function exportPasswordlessRegisteredCandidates(btn = null) {
+            const selectedIds = Array.from(selectedItems.pool_emails || []);
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 导出中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/pool-emails/export-passwordless-registered-candidates', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids: selectedIds })
+                });
+                if (!res.ok) {
+                    let message = '导出疑似已注册邮箱失败';
+                    try {
+                        const data = await res.json();
+                        message = data.message || message;
+                    } catch (_) { }
+                    throw new Error(message);
+                }
+
+                const blob = await res.blob();
+                const disposition = res.headers.get('Content-Disposition') || '';
+                const match = disposition.match(/filename=([^;]+)/i);
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `疑似已注册邮箱-密码-取码链接_${Date.now()}.txt`;
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+
+                const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
+                const candidateCount = Number(res.headers.get('X-PPlus-Candidate-Count') || 0);
+                const skippedNonCandidate = Number(res.headers.get('X-PPlus-Skipped-Non-Candidate') || 0);
+                const skippedMissingPassword = Number(res.headers.get('X-PPlus-Skipped-Missing-Password') || 0);
+                const skippedMissingCodeLink = Number(res.headers.get('X-PPlus-Skipped-Missing-Code-Link') || 0);
+                const skippedUnconfirmedAlreadyExists = Number(res.headers.get('X-PPlus-Skipped-Unconfirmed-Already-Exists') || 0);
+                const deactivatedCount = Number(res.headers.get('X-PPlus-Deactivated-Count') || 0);
+                const skippedParts = [];
+                if (skippedNonCandidate > 0) skippedParts.push(`跳过 ${skippedNonCandidate} 个非疑似已注册邮箱`);
+                if (skippedUnconfirmedAlreadyExists > 0) skippedParts.push(`跳过 ${skippedUnconfirmedAlreadyExists} 个 trace 未确认已存在`);
+                if (skippedMissingPassword > 0) skippedParts.push(`跳过 ${skippedMissingPassword} 个缺密码日志`);
+                if (skippedMissingCodeLink > 0) skippedParts.push(`跳过 ${skippedMissingCodeLink} 个缺取码链接`);
+                selectedItems.pool_emails.clear();
+                await loadPoolEmails(false);
+                const scopeText = selectedIds.length ? '选中范围内' : '全部';
+                showMessage(
+                    `${scopeText}已导出 ${exportedCount} 个疑似已注册邮箱（邮箱--密码--取码链接），已从邮箱池移除 ${deactivatedCount} 个${candidateCount && candidateCount !== exportedCount ? `，匹配候选 ${candidateCount} 个` : ''}${skippedParts.length ? `，${skippedParts.join('，')}` : ''}`,
+                    skippedParts.length ? 'warning' : 'success'
+                );
+            } catch (error) {
+                showMessage(error.message || '导出疑似已注册邮箱失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
         function switchPoolEmailApiProvider(provider = 'smsbower') {
             const raw = String(provider || '').trim().toLowerCase();
             const normalized = ['smsbower', 'gmailnator', 'mail_gateway'].includes(raw) ? raw : 'smsbower';
@@ -6694,6 +6869,115 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             });
         }
 
+        function formatMotherBatchStatInteger(value) {
+            const n = Number(value || 0);
+            if (!Number.isFinite(n)) return '0';
+            return String(Math.max(0, Math.floor(n))).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+        }
+
+        function formatMotherBatchStatRate(value) {
+            if (value === null || value === undefined || value === '') return '-';
+            const n = Number(value);
+            if (!Number.isFinite(n)) return '-';
+            return `${Math.round(n * 10) / 10}%`;
+        }
+
+        function formatMotherBatchStatSpeed(value) {
+            const n = Number(value || 0);
+            if (!Number.isFinite(n) || n <= 0) return '0/h';
+            return `${Math.round(n * 10) / 10}/h`;
+        }
+
+        function formatMotherBatchElapsed(seconds) {
+            const total = Math.max(0, Math.floor(Number(seconds || 0) || 0));
+            const h = Math.floor(total / 3600);
+            const m = Math.floor((total % 3600) / 60);
+            const s = total % 60;
+            if (h > 0) return `${h}h ${m}m`;
+            if (m > 0) return `${m}m ${s}s`;
+            return `${s}s`;
+        }
+
+        function setMotherBatchStatText(id, value) {
+            const el = document.getElementById(id);
+            if (el) el.textContent = value;
+        }
+
+        function updateMotherBatchRegisterStats(message = {}) {
+            const box = document.getElementById('mother_batch_register_stats');
+            if (!box) return;
+            box.style.display = 'block';
+            const summary = message && typeof message.summary === 'object' && message.summary ? message.summary : {};
+            const stats = message && typeof message.stats === 'object' && message.stats ? message.stats : (summary.stats || {});
+            const total = stats.total || {};
+            const lastHour = stats.lastHour || {};
+            const proxy = stats.proxy || {};
+            const target = Number(total.target ?? summary.targetCount ?? 0) || 0;
+            const attempted = Number(total.attempted ?? summary.attemptCount ?? 0) || 0;
+            const success = Number(total.success ?? summary.successCount ?? 0) || 0;
+            const failed = Number(total.failed ?? summary.failedCount ?? 0) || 0;
+            const active = Number(total.active ?? summary.activeCount ?? 0) || 0;
+            const completed = Number(total.completed ?? (success + failed)) || 0;
+            const oneHourSuccess = Number(lastHour.success || 0) || 0;
+            const oneHourFailed = Number(lastHour.failed || 0) || 0;
+            const avgSuccessPerHour = Number(total.avgSuccessPerHour ?? lastHour.successPerHour ?? 0) || 0;
+            const elapsedSeconds = Number(stats.elapsedSeconds || 0) || 0;
+            const activeSlots = Array.isArray(summary.activeSlots) ? summary.activeSlots : [];
+            setMotherBatchStatText('mother_batch_stat_1h_success', formatMotherBatchStatInteger(oneHourSuccess));
+            setMotherBatchStatText('mother_batch_stat_1h_failed', formatMotherBatchStatInteger(oneHourFailed));
+            setMotherBatchStatText('mother_batch_stat_1h_rate', formatMotherBatchStatRate(lastHour.successRate));
+            setMotherBatchStatText('mother_batch_stat_total', `${formatMotherBatchStatInteger(success)} / ${formatMotherBatchStatInteger(failed)}`);
+            setMotherBatchStatText('mother_batch_stat_total_rate', formatMotherBatchStatRate(total.successRate));
+            setMotherBatchStatText('mother_batch_stat_progress', target > 0 ? `${formatMotherBatchStatInteger(completed)}/${formatMotherBatchStatInteger(target)}` : `${formatMotherBatchStatInteger(completed)}`);
+            setMotherBatchStatText('mother_batch_stat_active', `${formatMotherBatchStatInteger(active)} / ${formatMotherBatchStatInteger(summary.concurrency || 0)}`);
+            setMotherBatchStatText('mother_batch_stat_speed', formatMotherBatchStatSpeed(avgSuccessPerHour));
+            const detail = document.getElementById('mother_batch_register_stats_detail');
+            if (detail) {
+                const activePreview = activeSlots.slice(0, 3).map((slot) => `W${slot.workerIndex || '?'} ${slot.email || ''}`).filter(Boolean).join('；');
+                const parts = [
+                    `已运行 ${formatMotherBatchElapsed(elapsedSeconds)}`,
+                    `已尝试 ${formatMotherBatchStatInteger(attempted)}`,
+                    `当前并发 ${formatMotherBatchStatInteger(active)}/${formatMotherBatchStatInteger(summary.concurrency || 0)}`,
+                    `连续失败 ${formatMotherBatchStatInteger(summary.consecutiveFailureCount || 0)}/${formatMotherBatchStatInteger(summary.maxConsecutiveFailures || 0)}`,
+                    Number(proxy.infrastructureFailure || 0) ? `代理/网络跳过 ${formatMotherBatchStatInteger(proxy.infrastructureFailure)}` : '',
+                    Number(lastHour.proxySkipped || 0) ? `1h 代理跳过 ${formatMotherBatchStatInteger(lastHour.proxySkipped)}` : '',
+                    activePreview ? `运行中：${activePreview}${activeSlots.length > 3 ? ` 等 ${activeSlots.length} 个` : ''}` : ''
+                ].filter(Boolean);
+                detail.innerHTML = parts.map((item) => `<span class="status-badge" style="margin:2px 4px 2px 0;">${escapeHtml(item)}</span>`).join('');
+            }
+        }
+
+        function resetMotherBatchRegisterStats(payload = {}) {
+            updateMotherBatchRegisterStats({
+                summary: {
+                    targetCount: Number(payload.count || 0) || 0,
+                    concurrency: Number(payload.concurrency || 0) || 0,
+                    attemptCount: 0,
+                    successCount: 0,
+                    failedCount: 0,
+                    activeCount: 0,
+                    consecutiveFailureCount: 0,
+                    maxConsecutiveFailures: 0,
+                    activeSlots: []
+                },
+                stats: {
+                    elapsedSeconds: 0,
+                    total: {
+                        target: Number(payload.count || 0) || 0,
+                        attempted: 0,
+                        completed: 0,
+                        success: 0,
+                        failed: 0,
+                        active: 0,
+                        successRate: null,
+                        avgSuccessPerHour: 0
+                    },
+                    lastHour: { success: 0, failed: 0, successRate: null, proxySkipped: 0 },
+                    proxy: { infrastructureFailure: 0 }
+                }
+            });
+        }
+
         async function stopMotherBatchRegister() {
             const jobKey = String(window.__motherBatchRegisterJobKey || '').trim();
             try {
@@ -6764,6 +7048,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     lucide.createIcons();
                 }
                 if (progressBox) progressBox.style.display = 'block';
+                resetMotherBatchRegisterStats(payload);
                 const mfaFlowText = payload.enableMfa ? '注册完毕后添加 MFA 并验登' : '不添加 MFA';
                 if (statusText) statusText.textContent = isContinuous
                     ? `准备按当前邮箱池数量持续注册母号，并发 ${payload.concurrency}，${mfaFlowText}...`
@@ -6799,6 +7084,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         try {
                             const msg = JSON.parse(event.data);
                             if (msg.jobKey !== activeJobKey) return;
+                            updateMotherBatchRegisterStats(msg);
                             const progress = Math.max(0, Math.min(100, Math.round(Number(msg.progress) || 0)));
                             if (isContinuous) {
                                 if (bar) bar.style.width = '100%';

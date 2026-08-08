@@ -112,6 +112,37 @@ function classifyPoolEmailFailureReason(input = {}) {
     return makeReason('UNKNOWN_FAILURE', 'Unknown failure', '未分类失败');
 }
 
+function poolEmailRegistrationFailedSql(alias = 'pe') {
+    const a = String(alias || 'pe').trim() || 'pe';
+    return `(
+        COALESCE(${a}.mother_register_fail_count, 0) > 0
+        OR TRIM(COALESCE(${a}.mother_register_last_error, '')) <> ''
+        OR TRIM(COALESCE(${a}.mother_register_failure_code, '')) <> ''
+        OR TRIM(COALESCE(${a}.mother_register_failure_en, '')) <> ''
+        OR TRIM(COALESCE(${a}.mother_register_failure_zh, '')) <> ''
+        OR ${a}.mother_register_failed_at IS NOT NULL
+        OR ${a}.mother_register_cooldown_until IS NOT NULL
+    )`;
+}
+
+// 注册池严格只允许“全新邮箱”：未注册、未成功、无母号材料、无任何历史失败记录。
+// 失败记录需要管理员手动“解除冷却/清除失败”后才会重新进入候选，避免冷却到期后自动回流。
+function poolEmailFreshRegistrationSql(alias = 'pe') {
+    const a = String(alias || 'pe').trim() || 'pe';
+    return `COALESCE(${a}.registered, 0) = 0
+        AND ${a}.registered_at IS NULL
+        AND COALESCE(${a}.mother_registered, 0) = 0
+        AND ${a}.mother_registered_at IS NULL
+        AND COALESCE(${a}.mother_login_verified, 0) = 0
+        AND ${a}.mother_login_verified_at IS NULL
+        AND LENGTH(TRIM(COALESCE(${a}.mother_password, ''))) = 0
+        AND LENGTH(TRIM(COALESCE(${a}.mother_mfa_link, ''))) = 0
+        AND COALESCE(${a}.product_success, 0) = 0
+        AND ${a}.product_success_at IS NULL
+        AND COALESCE(${a}.no_promo, 0) = 0
+        AND NOT ${poolEmailRegistrationFailedSql(a)}`;
+}
+
 let pool = null;
 let taskEventLogQueue = [];
 let taskEventLogFlushTimer = null;
@@ -3770,6 +3801,128 @@ async function getPoolEmailCredentials(id) {
     };
 }
 
+async function listFailedPoolEmailCodeLinkExportRows(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    const where = [
+        'pe.is_active = 1',
+        poolEmailRegistrationFailedSql('pe')
+    ];
+    const params = [];
+    if (normalizedIds.length > 0) {
+        where.push(`pe.id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
+    }
+    const rows = await runQuery(
+        `SELECT pe.id,
+                pe.email,
+                pe.password,
+                COALESCE(pe.mother_register_fail_count, 0) AS mother_register_fail_count,
+                COALESCE(pe.mother_register_last_error, '') AS mother_register_last_error,
+                COALESCE(pe.mother_register_failure_code, '') AS mother_register_failure_code,
+                COALESCE(pe.mother_register_failure_en, '') AS mother_register_failure_en,
+                COALESCE(pe.mother_register_failure_zh, '') AS mother_register_failure_zh,
+                pe.mother_register_failed_at,
+                pe.mother_register_cooldown_until,
+                COALESCE(pe.registered, 0) AS registered,
+                pe.registered_at,
+                COALESCE(pe.mother_registered, 0) AS mother_registered,
+                pe.mother_registered_at,
+                pe.created_at
+           FROM pool_emails pe
+          WHERE ${where.join(' AND ')}
+          ORDER BY pe.id ASC`,
+        params
+    );
+    return rows.map((row) => {
+        const codeLink = normalizePoolEmailApiUrlValue(row.password || '');
+        const fallbackFailureReason = classifyPoolEmailFailureReason({
+            error: row.mother_register_last_error || '',
+            failCount: Number(row.mother_register_fail_count || 0)
+        });
+        return {
+            id: row.id,
+            email: row.email,
+            codeLink: /^https?:\/\//i.test(codeLink) ? codeLink : '',
+            failCount: Number(row.mother_register_fail_count || 0),
+            lastError: row.mother_register_last_error || '',
+            failureCode: row.mother_register_failure_code || fallbackFailureReason?.code || '',
+            failureEn: row.mother_register_failure_en || fallbackFailureReason?.en || '',
+            failureZh: row.mother_register_failure_zh || fallbackFailureReason?.zh || '',
+            failedAt: row.mother_register_failed_at,
+            cooldownUntil: row.mother_register_cooldown_until,
+            registered: Number(row.registered || 0) === 1,
+            registeredAt: row.registered_at,
+            motherRegistered: Number(row.mother_registered || 0) === 1,
+            motherRegisteredAt: row.mother_registered_at,
+            createdAt: row.created_at
+        };
+    });
+}
+
+async function listPasswordlessRegisteredCandidateExportRows(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    const where = [
+        'pe.is_active = 1',
+        'COALESCE(pe.registered, 0) = 0',
+        'COALESCE(pe.mother_registered, 0) = 0',
+        poolEmailRegistrationFailedSql('pe'),
+        `(
+            pe.mother_register_last_error LIKE '%"stage": "passwordless_login"%'
+            OR pe.mother_register_last_error LIKE '%passwordless_login%'
+        )`,
+        `(
+            pe.mother_register_last_error LIKE '%passwordless_not_available%'
+            OR pe.mother_register_last_error LIKE '%当前登录页未开放邮箱验证码登录%'
+        )`
+    ];
+    const params = [];
+    if (normalizedIds.length > 0) {
+        where.push(`pe.id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
+    }
+    const rows = await runQuery(
+        `SELECT pe.id,
+                pe.email,
+                pe.password,
+                COALESCE(pe.mother_register_fail_count, 0) AS mother_register_fail_count,
+                COALESCE(pe.mother_register_last_error, '') AS mother_register_last_error,
+                COALESCE(pe.mother_register_failure_code, '') AS mother_register_failure_code,
+                COALESCE(pe.mother_register_failure_en, '') AS mother_register_failure_en,
+                COALESCE(pe.mother_register_failure_zh, '') AS mother_register_failure_zh,
+                pe.mother_register_failed_at,
+                pe.mother_register_cooldown_until,
+                pe.created_at
+           FROM pool_emails pe
+          WHERE ${where.join(' AND ')}
+          ORDER BY pe.id ASC`,
+        params
+    );
+    return rows.map((row) => {
+        const codeLink = normalizePoolEmailApiUrlValue(row.password || '');
+        const fallbackFailureReason = classifyPoolEmailFailureReason({
+            error: row.mother_register_last_error || '',
+            failCount: Number(row.mother_register_fail_count || 0)
+        });
+        return {
+            id: row.id,
+            email: row.email,
+            codeLink: /^https?:\/\//i.test(codeLink) ? codeLink : '',
+            failCount: Number(row.mother_register_fail_count || 0),
+            lastError: row.mother_register_last_error || '',
+            failureCode: row.mother_register_failure_code || fallbackFailureReason?.code || '',
+            failureEn: row.mother_register_failure_en || fallbackFailureReason?.en || '',
+            failureZh: row.mother_register_failure_zh || fallbackFailureReason?.zh || '',
+            failedAt: row.mother_register_failed_at,
+            cooldownUntil: row.mother_register_cooldown_until,
+            createdAt: row.created_at
+        };
+    });
+}
+
 async function listMotherBatchCredentialExportRows(ids = []) {
     const normalizedIds = Array.isArray(ids)
         ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
@@ -4352,6 +4505,7 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
         mothers: 0,
         childrenCreated: 0,
         childrenExisting: 0,
+        skippedHistorical: 0,
         splitCount,
         splitMode,
         splitSuffix,
@@ -4362,6 +4516,7 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
     }
 
     await withTransaction(async (connection) => {
+        const reusableExistingSql = `COALESCE(pool_emails.is_active, 0) = 1 AND ${poolEmailFreshRegistrationSql('pool_emails')}`;
         for (let i = 0; i < rows.length; i += 1) {
             const row = rows[i];
             const codeResourceKey = normalizePoolEmailCodeResourceKey(row.codeUrl);
@@ -4371,19 +4526,20 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
                                            pool_email_source, pool_email_requested_at, pool_email_expires_at)
                  VALUES (?, ?, ?, 1, 1, 0, NULL, NULL, 0, ?, ?, ?, ?)
                  ON DUPLICATE KEY UPDATE
-                    password = VALUES(password),
-                    code_resource_key = VALUES(code_resource_key),
-                    pool_email_source = VALUES(pool_email_source),
-                    pool_email_requested_at = VALUES(pool_email_requested_at),
-                    pool_email_expires_at = VALUES(pool_email_expires_at),
-                    split_mother = CASE WHEN COALESCE(pool_emails.split_child, 0) = 1 THEN 0 ELSE 1 END,
-                    split_child = COALESCE(pool_emails.split_child, 0),
-                    is_active = 1`,
+                    password = CASE WHEN ${reusableExistingSql} THEN VALUES(password) ELSE pool_emails.password END,
+                    code_resource_key = CASE WHEN ${reusableExistingSql} THEN VALUES(code_resource_key) ELSE pool_emails.code_resource_key END,
+                    pool_email_source = CASE WHEN ${reusableExistingSql} THEN VALUES(pool_email_source) ELSE pool_emails.pool_email_source END,
+                    pool_email_requested_at = CASE WHEN ${reusableExistingSql} THEN VALUES(pool_email_requested_at) ELSE pool_emails.pool_email_requested_at END,
+                    pool_email_expires_at = CASE WHEN ${reusableExistingSql} THEN VALUES(pool_email_expires_at) ELSE pool_emails.pool_email_expires_at END,
+                    split_mother = CASE WHEN ${reusableExistingSql} THEN CASE WHEN COALESCE(pool_emails.split_child, 0) = 1 THEN 0 ELSE 1 END ELSE pool_emails.split_mother END,
+                    split_child = CASE WHEN ${reusableExistingSql} THEN COALESCE(pool_emails.split_child, 0) ELSE pool_emails.split_child END,
+                    is_active = CASE WHEN ${reusableExistingSql} THEN 1 ELSE pool_emails.is_active END`,
                 [row.email, row.codeUrl, i, codeResourceKey, poolEmailSource, requestedAt, expiresAt]
             );
             const [baseRows] = await connection.query(
                 `SELECT id, email, password, client_id, refresh_token, code_resource_key,
-                        pool_email_source, pool_email_requested_at, pool_email_expires_at
+                        pool_email_source, pool_email_requested_at, pool_email_expires_at,
+                        CASE WHEN ${reusableExistingSql} THEN 1 ELSE 0 END AS fresh_registration_candidate
                    FROM pool_emails
                   WHERE LOWER(email) = LOWER(?)
                   LIMIT 1
@@ -4393,6 +4549,10 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
             const base = baseRows[0];
             if (!base) {
                 result.skippedInvalid += 1;
+                continue;
+            }
+            if (Number(base.fresh_registration_candidate || 0) !== 1) {
+                result.skippedHistorical += 1;
                 continue;
             }
             result.imported += 1;
@@ -4416,15 +4576,34 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
             }
 
             const [existingRows] = await connection.query(
-                `SELECT LOWER(email) AS email
+                `SELECT LOWER(email) AS email,
+                        CASE WHEN ${reusableExistingSql} THEN 1 ELSE 0 END AS fresh_registration_candidate
                    FROM pool_emails
-                  WHERE LOWER(email) IN (${childEmails.map(() => '?').join(', ')})`,
+                  WHERE LOWER(email) IN (${childEmails.map(() => '?').join(', ')})
+                  FOR UPDATE`,
                 childEmails.map((item) => item.email.toLowerCase())
             );
-            const existingSet = new Set(existingRows.map((item) => String(item.email || '').toLowerCase()));
+            const existingFreshSet = new Set();
+            const existingHistoricalSet = new Set();
+            for (const item of existingRows) {
+                const existingEmail = String(item.email || '').toLowerCase();
+                if (!existingEmail) {
+                    continue;
+                }
+                if (Number(item.fresh_registration_candidate || 0) === 1) {
+                    existingFreshSet.add(existingEmail);
+                } else {
+                    existingHistoricalSet.add(existingEmail);
+                }
+            }
 
             for (const child of childEmails) {
-                const existed = existingSet.has(child.email.toLowerCase());
+                const lowerChildEmail = child.email.toLowerCase();
+                if (existingHistoricalSet.has(lowerChildEmail)) {
+                    result.skippedHistorical += 1;
+                    continue;
+                }
+                const existed = existingFreshSet.has(lowerChildEmail);
                 await connection.execute(
                     `INSERT INTO pool_emails (
                          email, password, client_id, refresh_token, sort_order, is_active,
@@ -4433,22 +4612,22 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
                      )
                      VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?)
                      ON DUPLICATE KEY UPDATE
-                        password = VALUES(password),
-                        code_resource_key = VALUES(code_resource_key),
-                        pool_email_source = VALUES(pool_email_source),
-                        pool_email_requested_at = VALUES(pool_email_requested_at),
-                        pool_email_expires_at = VALUES(pool_email_expires_at),
-                        client_id = CASE WHEN VALUES(client_id) <> '' THEN VALUES(client_id) ELSE pool_emails.client_id END,
-                        refresh_token = CASE WHEN VALUES(refresh_token) IS NOT NULL AND VALUES(refresh_token) <> ''
+                        password = CASE WHEN ${reusableExistingSql} THEN VALUES(password) ELSE pool_emails.password END,
+                        code_resource_key = CASE WHEN ${reusableExistingSql} THEN VALUES(code_resource_key) ELSE pool_emails.code_resource_key END,
+                        pool_email_source = CASE WHEN ${reusableExistingSql} THEN VALUES(pool_email_source) ELSE pool_emails.pool_email_source END,
+                        pool_email_requested_at = CASE WHEN ${reusableExistingSql} THEN VALUES(pool_email_requested_at) ELSE pool_emails.pool_email_requested_at END,
+                        pool_email_expires_at = CASE WHEN ${reusableExistingSql} THEN VALUES(pool_email_expires_at) ELSE pool_emails.pool_email_expires_at END,
+                        client_id = CASE WHEN ${reusableExistingSql} AND VALUES(client_id) <> '' THEN VALUES(client_id) ELSE pool_emails.client_id END,
+                        refresh_token = CASE WHEN ${reusableExistingSql} AND VALUES(refresh_token) IS NOT NULL AND VALUES(refresh_token) <> ''
                                              THEN VALUES(refresh_token)
                                              ELSE pool_emails.refresh_token END,
-                        split_mother = 0,
-                        split_child = 1,
-                        split_parent_id = VALUES(split_parent_id),
-                        split_parent_email = VALUES(split_parent_email),
-                        split_index = VALUES(split_index),
-                        split_created_at = COALESCE(pool_emails.split_created_at, CURRENT_TIMESTAMP),
-                        is_active = 1`,
+                        split_mother = CASE WHEN ${reusableExistingSql} THEN 0 ELSE pool_emails.split_mother END,
+                        split_child = CASE WHEN ${reusableExistingSql} THEN 1 ELSE pool_emails.split_child END,
+                        split_parent_id = CASE WHEN ${reusableExistingSql} THEN VALUES(split_parent_id) ELSE pool_emails.split_parent_id END,
+                        split_parent_email = CASE WHEN ${reusableExistingSql} THEN VALUES(split_parent_email) ELSE pool_emails.split_parent_email END,
+                        split_index = CASE WHEN ${reusableExistingSql} THEN VALUES(split_index) ELSE pool_emails.split_index END,
+                        split_created_at = CASE WHEN ${reusableExistingSql} THEN COALESCE(pool_emails.split_created_at, CURRENT_TIMESTAMP) ELSE pool_emails.split_created_at END,
+                        is_active = CASE WHEN ${reusableExistingSql} THEN 1 ELSE pool_emails.is_active END`,
                     [
                         child.email,
                         base.password || row.codeUrl,
@@ -4468,7 +4647,7 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
                     result.childrenExisting += 1;
                 } else {
                     result.childrenCreated += 1;
-                    existingSet.add(child.email.toLowerCase());
+                    existingFreshSet.add(lowerChildEmail);
                 }
             }
         }
@@ -4619,6 +4798,38 @@ async function deletePoolEmail(id) {
     await runExecute(`DELETE FROM pool_emails WHERE id = ?`, [Number(id)]);
 }
 
+async function deactivatePoolEmails(ids = []) {
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    if (!normalizedIds.length) {
+        return { requested: 0, deactivated: 0, locksReleased: 0 };
+    }
+
+    return withTransaction(async (connection) => {
+        const placeholders = normalizedIds.map(() => '?').join(', ');
+        const [lockResult] = await connection.execute(
+            `DELETE FROM pool_email_code_resource_locks
+              WHERE pool_email_id IN (${placeholders})`,
+            normalizedIds
+        );
+        const [updateResult] = await connection.execute(
+            `UPDATE pool_emails
+                SET is_active = 0,
+                    in_use = 0,
+                    locked_at = NULL,
+                    locked_by = NULL
+              WHERE id IN (${placeholders})`,
+            normalizedIds
+        );
+        return {
+            requested: normalizedIds.length,
+            deactivated: Number(updateResult?.affectedRows || 0),
+            locksReleased: Number(lockResult?.affectedRows || 0)
+        };
+    });
+}
+
 async function clearPoolEmails() {
     const result = await runExecute(`DELETE FROM pool_emails`);
     return Number(result.affectedRows || 0);
@@ -4734,6 +4945,9 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
     const excludedSql = excludedPoolEmailIds.length > 0
         ? ` AND pe.id NOT IN (${excludedPoolEmailIds.map(() => '?').join(', ')})`
         : '';
+    const freshRegistrationSql = poolEmailFreshRegistrationSql('pe');
+    const registrationFailedSql = poolEmailRegistrationFailedSql('pe');
+    const visiblePoolEmailSql = 'sap_diag.id IS NULL AND mapool_diag.id IS NULL';
     const params = [
         staleThreshold,
         ...excludedPoolEmailIds,
@@ -4750,12 +4964,16 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
         `SELECT
             COUNT(*) AS total,
             COALESCE(SUM(pe.is_active = 1), 0) AS active,
-            COALESCE(SUM(pe.is_active = 1 AND pe.registered = 0), 0) AS unregistered,
-            COALESCE(SUM(pe.is_active = 1 AND pe.registered = 1), 0) AS registered,
-            COALESCE(SUM(pe.is_active = 1 AND pe.product_success = 1), 0) AS product_success,
-            COALESCE(SUM(pe.is_active = 1 AND COALESCE(pe.no_promo, 0) = 1), 0) AS no_promo,
+            COALESCE(SUM(pe.is_active = 1 AND ${visiblePoolEmailSql}), 0) AS visible,
+            COALESCE(SUM(pe.is_active = 1 AND NOT (${visiblePoolEmailSql})), 0) AS downstream_hidden,
+            COALESCE(SUM(pe.is_active = 1 AND ${visiblePoolEmailSql} AND pe.registered = 0), 0) AS unregistered,
+            COALESCE(SUM(pe.is_active = 1 AND ${visiblePoolEmailSql} AND pe.registered = 1), 0) AS registered,
+            COALESCE(SUM(pe.is_active = 1 AND ${visiblePoolEmailSql} AND pe.product_success = 1), 0) AS product_success,
+            COALESCE(SUM(pe.is_active = 1 AND ${visiblePoolEmailSql} AND COALESCE(pe.no_promo, 0) = 1), 0) AS no_promo,
+            COALESCE(SUM(pe.is_active = 1 AND ${visiblePoolEmailSql} AND ${registrationFailedSql}), 0) AS registration_failed,
             COALESCE(SUM(
                 pe.is_active = 1
+                AND ${visiblePoolEmailSql}
                 AND pe.product_success = 0
                 AND COALESCE(pe.no_promo, 0) = 0
                 AND pe.in_use = 1
@@ -4765,6 +4983,7 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
             ), 0) AS locked,
             COALESCE(SUM(
                 pe.is_active = 1
+                AND ${visiblePoolEmailSql}
                 AND pe.product_success = 0
                 AND COALESCE(pe.no_promo, 0) = 0
                 AND EXISTS (
@@ -4777,6 +4996,7 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
             ), 0) AS product_asset_blocked,
             COALESCE(SUM(
                 pe.is_active = 1
+                AND ${visiblePoolEmailSql}
                 AND pe.product_success = 0
                 AND COALESCE(pe.no_promo, 0) = 0
                 AND EXISTS (
@@ -4794,6 +5014,8 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
             ), 0) AS candidate_blocked,
             COALESCE(SUM(
                 pe.is_active = 1
+                AND ${visiblePoolEmailSql}
+                AND ${freshRegistrationSql}
                 AND pe.product_success = 0
                 AND COALESCE(pe.no_promo, 0) = 0
                 AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
@@ -4818,6 +5040,8 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
             ), 0) AS eligible,
             COALESCE(SUM(
                 pe.is_active = 1
+                AND ${visiblePoolEmailSql}
+                AND ${freshRegistrationSql}
                 AND pe.registered = 0
                 AND pe.product_success = 0
                 AND COALESCE(pe.no_promo, 0) = 0
@@ -4843,6 +5067,8 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
             ), 0) AS eligible_unregistered,
             COALESCE(SUM(
                 pe.is_active = 1
+                AND ${visiblePoolEmailSql}
+                AND ${freshRegistrationSql}
                 AND pe.product_success = 0
                 AND COALESCE(pe.no_promo, 0) = 0
                 AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
@@ -4866,17 +5092,26 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
                 AND COALESCE(pe.password, '') REGEXP '^https?://'
                 ${excludedSql}
             ), 0) AS eligible_api_url
-         FROM pool_emails pe`,
+         FROM pool_emails pe
+         LEFT JOIN sub_account_pool sap_diag
+           ON sap_diag.is_active = 1
+          AND (sap_diag.source_pool_email_id = pe.id OR LOWER(sap_diag.email) = LOWER(pe.email))
+         LEFT JOIN mother_account_pool mapool_diag
+           ON mapool_diag.is_active = 1
+          AND (mapool_diag.source_pool_email_id = pe.id OR LOWER(mapool_diag.email) = LOWER(pe.email))`,
         params
     );
     const row = rows[0] || {};
     return {
         total: Number(row.total || 0),
         active: Number(row.active || 0),
+        visible: Number(row.visible || 0),
+        downstreamHidden: Number(row.downstream_hidden || 0),
         unregistered: Number(row.unregistered || 0),
         registered: Number(row.registered || 0),
         productSuccess: Number(row.product_success || 0),
         noPromo: Number(row.no_promo || 0),
+        registrationFailed: Number(row.registration_failed || 0),
         locked: Number(row.locked || 0),
         productAssetBlocked: Number(row.product_asset_blocked || 0),
         candidateBlocked: Number(row.candidate_blocked || 0),
@@ -4895,6 +5130,7 @@ async function reservePoolEmail(ownerKey = '', excludedIds = []) {
         const excludedSql = excludedPoolEmailIds.length > 0
             ? ` AND pe.id NOT IN (${excludedPoolEmailIds.map(() => '?').join(', ')})`
             : '';
+        const freshRegistrationSql = poolEmailFreshRegistrationSql('pe');
         const [masterImapRows] = await connection.query(
             `SELECT config_key, config_value
              FROM app_config
@@ -4917,6 +5153,7 @@ async function reservePoolEmail(ownerKey = '', excludedIds = []) {
                   )
               AND pac.status IN ('prepared', 'reserved')
              WHERE pe.is_active = 1
+               AND ${freshRegistrationSql}
                AND pe.product_success = 0
                AND COALESCE(pe.no_promo, 0) = 0
                AND p.id IS NULL
@@ -4924,7 +5161,6 @@ async function reservePoolEmail(ownerKey = '', excludedIds = []) {
                AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
                ${excludedSql}
              ORDER BY
-               pe.registered DESC,
                CASE
                  WHEN ? <> '' AND LOWER(SUBSTRING_INDEX(pe.email, '@', -1)) = ? THEN 0
                  ELSE 1
@@ -4968,6 +5204,7 @@ async function listMotherBatchRegisterAvailablePoolEmailIds(limit = 10000) {
     const usedResourceExpr = "COALESCE(NULLIF(used.code_resource_key, ''), SHA2(TRIM(used.password), 256))";
     const aliasRankExpr = motherBatchRegisterAliasRankSql('pe');
     const rootEmailExpr = motherBatchRegisterRootEmailSql('pe');
+    const freshRegistrationSql = poolEmailFreshRegistrationSql('pe');
     const queryLimit = Math.min(
         100000,
         Math.max(maxRows, maxRows * (MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE + 2))
@@ -4993,20 +5230,11 @@ async function listMotherBatchRegisterAvailablePoolEmailIds(limit = 10000) {
              ON crl.resource_key = ${resourceExpr}
             AND crl.locked_at >= ?
           WHERE pe.is_active = 1
-            AND COALESCE(pe.mother_registered, 0) = 0
-            AND COALESCE(pe.no_promo, 0) = 0
+            AND ${freshRegistrationSql}
             AND (LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%')
-            AND NOT (
-                COALESCE(pe.registered, 0) = 1
-                AND LENGTH(TRIM(COALESCE(pe.mother_password, ''))) = 0
-                AND LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) = 0
-                AND COALESCE(pe.mother_login_verified, 0) = 0
-            )
             AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
-            AND (pe.mother_register_cooldown_until IS NULL OR pe.mother_register_cooldown_until < CURRENT_TIMESTAMP)
             AND crl.resource_key IS NULL
           ORDER BY alias_rank ASC,
-                   COALESCE(pe.mother_register_fail_count, 0) ASC,
                    root_email ASC,
                    pe.id ASC
           LIMIT ${queryLimit}`,
@@ -5062,6 +5290,7 @@ async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], opti
     const usedResourceExpr = "COALESCE(NULLIF(used.code_resource_key, ''), SHA2(TRIM(used.password), 256))";
     const aliasRankExpr = motherBatchRegisterAliasRankSql('pe');
     const rootEmailExpr = motherBatchRegisterRootEmailSql('pe');
+    const freshRegistrationSql = poolEmailFreshRegistrationSql('pe');
 
     await releaseStalePoolEmailCodeResourceLocks().catch(() => 0);
 
@@ -5079,17 +5308,9 @@ async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], opti
                  ON crl.resource_key = ${resourceExpr}
                 AND crl.locked_at >= ?
               WHERE pe.is_active = 1
-                AND COALESCE(pe.mother_registered, 0) = 0
-                AND COALESCE(pe.no_promo, 0) = 0
+                AND ${freshRegistrationSql}
                 AND (LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%')
-                AND NOT (
-                    COALESCE(pe.registered, 0) = 1
-                    AND LENGTH(TRIM(COALESCE(pe.mother_password, ''))) = 0
-                    AND LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) = 0
-                    AND COALESCE(pe.mother_login_verified, 0) = 0
-                )
                 AND (pe.in_use = 0 OR pe.locked_at IS NULL OR pe.locked_at < ?)
-                AND (pe.mother_register_cooldown_until IS NULL OR pe.mother_register_cooldown_until < CURRENT_TIMESTAMP)
                 AND crl.resource_key IS NULL
                 AND (
                     SELECT COUNT(*)
@@ -5105,7 +5326,6 @@ async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], opti
                 ${allowedSql}
                 ${excludedSql}
               ORDER BY alias_rank ASC,
-                       COALESCE(pe.mother_register_fail_count, 0) ASC,
                        root_email ASC,
                        pe.id ASC
               LIMIT 1`,
@@ -5139,10 +5359,11 @@ async function reserveMotherBatchPoolEmail(ownerKey = '', excludedIds = [], opti
                     code_resource_key = ?
               WHERE id = ?
                 AND is_active = 1
+                AND ${freshRegistrationSql.replaceAll('pe.', '')}
                 AND COALESCE(mother_registered, 0) = 0
                 AND COALESCE(no_promo, 0) = 0
                 AND (in_use = 0 OR locked_at IS NULL OR locked_at < ?)
-                AND (mother_register_cooldown_until IS NULL OR mother_register_cooldown_until < CURRENT_TIMESTAMP)`,
+                AND mother_register_cooldown_until IS NULL`,
             [reservationOwner, codeResourceKey, candidate.id, staleThreshold]
         );
 
@@ -5233,6 +5454,10 @@ async function markPoolEmailMotherBatchFailure(input = {}) {
         cooldownMinutes,
         expiredDeleted: Number(expiredCleanup?.deleted || 0) > 0
     };
+}
+
+async function markPoolEmailRegistrationFailure(input = {}) {
+    return markPoolEmailMotherBatchFailure(input);
 }
 
 async function releasePoolEmailReservation(id) {
@@ -6680,6 +6905,8 @@ module.exports = {
     cleanupExpiredSmsbowerPoolEmails,
     listPoolEmails,
     getPoolEmailCredentials,
+    listFailedPoolEmailCodeLinkExportRows,
+    listPasswordlessRegisteredCandidateExportRows,
     listMotherBatchCredentialExportRows,
     markMotherBatchCredentialsExported,
     syncWeeklyMotherAccountsToMotherPool,
@@ -6694,6 +6921,7 @@ module.exports = {
     deleteSubAccounts,
     splitPoolEmails,
     deletePoolEmail,
+    deactivatePoolEmails,
     clearPoolEmails,
     clearPoolEmailMotherCooldown,
     getPoolEmailReservationDiagnostics,
@@ -6701,6 +6929,7 @@ module.exports = {
     listMotherBatchRegisterAvailablePoolEmailIds,
     reserveMotherBatchPoolEmail,
     markPoolEmailMotherBatchFailure,
+    markPoolEmailRegistrationFailure,
     releasePoolEmailReservation,
     touchPoolEmailReservation,
     markPoolEmailRegistered,

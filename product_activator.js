@@ -126,12 +126,16 @@ function formatPoolEmailReservationDiagnostics(stats = {}) {
     const entries = [
         ['total', stats.total],
         ['active', stats.active],
+        ['visible', stats.visible],
+        ['downstreamHidden', stats.downstreamHidden],
         ['eligible', stats.eligible],
         ['eligibleUnregistered', stats.eligibleUnregistered],
         ['eligibleApiUrl', stats.eligibleApiUrl],
         ['locked', stats.locked],
         ['candidateBlocked', stats.candidateBlocked],
         ['productAssetBlocked', stats.productAssetBlocked],
+        ['registered', stats.registered],
+        ['registrationFailed', stats.registrationFailed],
         ['noPromo', stats.noPromo],
         ['productSuccess', stats.productSuccess],
         ['excluded', stats.excluded]
@@ -2510,8 +2514,15 @@ async function runRegistrationProcess(onProgress, runtimeJobKey = '', excludedPo
                 await store.releasePoolEmailReservation(poolSlot.id).catch(() => { });
             } else {
                 excludedPoolEmailIds.add(Number(poolSlot.id));
-                console.warn(`[Registration] 本轮跳过邮箱池 id=${poolSlot.id} email=${poolSlot.email}，下次注册尝试改用下一个邮箱`);
-                await store.releasePoolEmailReservation(poolSlot.id).catch(() => { });
+                const failureText = String(error?.message || error || '').slice(0, 255);
+                console.warn(`[Registration] 本轮邮箱池注册失败，已记录失败并跳过 id=${poolSlot.id} email=${poolSlot.email}: ${failureText}`);
+                await store.markPoolEmailRegistrationFailure({
+                    id: poolSlot.id,
+                    error: failureText
+                }).catch(async (markError) => {
+                    console.warn(`[Registration] 记录邮箱池注册失败失败 id=${poolSlot.id}: ${markError.message}`);
+                    await store.releasePoolEmailReservation(poolSlot.id).catch(() => { });
+                });
             }
         }
 
