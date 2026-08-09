@@ -54,6 +54,40 @@ CREATE TABLE IF NOT EXISTS sub_account_pool (
     KEY idx_sub_account_pool_sub2api (is_active, sub2api_submitted, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS unverified_account_pool (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    source_pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
+    email VARCHAR(255) NOT NULL,
+    password VARCHAR(255) NOT NULL DEFAULT '',
+    mfa_link TEXT NULL,
+    usage_limit_type VARCHAR(16) NOT NULL DEFAULT 'unverified',
+    usage_limit_marked TINYINT(1) NOT NULL DEFAULT 0,
+    login_verified TINYINT(1) NOT NULL DEFAULT 0,
+    source_registered_at TIMESTAMP NULL DEFAULT NULL,
+    exported TINYINT(1) NOT NULL DEFAULT 0,
+    exported_at TIMESTAMP NULL DEFAULT NULL,
+    sub2api_submitted TINYINT(1) NOT NULL DEFAULT 0,
+    sub2api_submitted_at TIMESTAMP NULL DEFAULT NULL,
+    sub2api_account_id VARCHAR(128) NULL,
+    sub2api_last_error TEXT NULL,
+    sub2api_last_attempt_at TIMESTAMP NULL DEFAULT NULL,
+    verify_status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    verify_last_error TEXT NULL,
+    verify_attempt_count INT NOT NULL DEFAULT 0,
+    verify_last_attempt_at TIMESTAMP NULL DEFAULT NULL,
+    verify_locked_by VARCHAR(128) NOT NULL DEFAULT '',
+    verify_locked_at TIMESTAMP NULL DEFAULT NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uniq_unverified_account_pool_email (email),
+    KEY idx_unverified_account_pool_source (source_pool_email_id),
+    KEY idx_unverified_account_pool_source_active (source_pool_email_id, is_active),
+    KEY idx_unverified_account_pool_export (is_active, exported, id),
+    KEY idx_unverified_account_pool_sub2api (is_active, sub2api_submitted, id),
+    KEY idx_unverified_account_pool_verify (is_active, verify_status, verify_locked_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS mother_account_pool (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     source_pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
@@ -73,6 +107,35 @@ CREATE TABLE IF NOT EXISTS mother_account_pool (
     KEY idx_mother_account_pool_source (source_pool_email_id),
     KEY idx_mother_account_pool_source_active (source_pool_email_id, is_active),
     KEY idx_mother_account_pool_export (is_active, exported, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS mfa_pending_account_pool (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    source_pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
+    email VARCHAR(255) NOT NULL,
+    code_url TEXT NULL,
+    source_type VARCHAR(32) NOT NULL DEFAULT 'registered',
+    password VARCHAR(255) NOT NULL DEFAULT '',
+    mfa_link TEXT NULL,
+    usage_limit_type VARCHAR(16) NOT NULL DEFAULT '',
+    usage_limit_marked TINYINT(1) NOT NULL DEFAULT 0,
+    login_verified TINYINT(1) NOT NULL DEFAULT 0,
+    flow_stage VARCHAR(32) NOT NULL DEFAULT 'mfa_required',
+    status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    last_error TEXT NULL,
+    attempt_count INT NOT NULL DEFAULT 0,
+    last_attempt_at TIMESTAMP NULL DEFAULT NULL,
+    locked_by VARCHAR(128) NOT NULL DEFAULT '',
+    locked_at TIMESTAMP NULL DEFAULT NULL,
+    exported TINYINT(1) NOT NULL DEFAULT 0,
+    exported_at TIMESTAMP NULL DEFAULT NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uniq_mfa_pending_account_pool_email (email),
+    KEY idx_mfa_pending_account_pool_source (source_pool_email_id),
+    KEY idx_mfa_pending_account_pool_pick (is_active, status, locked_at, id),
+    KEY idx_mfa_pending_account_pool_stage (is_active, flow_stage, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS card_assets (

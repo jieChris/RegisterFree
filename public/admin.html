@@ -2148,7 +2148,11 @@
             </div>
             <div class="nav-item" onclick="switchPage('mother_account_pool', this)">
                 <i data-lucide="user-check"></i>
-                <span>母号号池</span>
+                <span>周限号池</span>
+            </div>
+            <div class="nav-item" onclick="switchPage('mfa_pending_account_pool', this)">
+                <i data-lucide="shield-plus"></i>
+                <span>待补 MFA 号池</span>
             </div>
             <div class="nav-item" onclick="switchPage('unverified_account_pool', this)">
                 <i data-lucide="user-x"></i>
@@ -2160,7 +2164,7 @@
             </div>
             <div class="nav-item" onclick="switchPage('sub_account_pool', this)">
                 <i data-lucide="users"></i>
-                <span>子号号池</span>
+                <span>月限号池</span>
             </div>
             <div class="nav-item" onclick="switchPage('sub2_account_pool', this)">
                 <i data-lucide="send"></i>
@@ -3588,15 +3592,15 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             </div>
         </div>
 
-        <!-- 母号号池 -->
+        <!-- 周限号池 -->
         <div id="mother_account_pool" class="page-view">
             <div class="page-header">
-                <h1>母号号池</h1>
-                <p>这里独立存放母号批量注册链路里判定为「周额度」并已标记的账号；已下放到这里的账号不会继续显示在邮箱管理列表。</p>
+                <h1>周限号池</h1>
+                <p>这里独立存放注册链路里判定为「周限（weekly）」并已标记的账号；已下放到这里的账号不会继续显示在邮箱管理列表。</p>
             </div>
             <div class="panel">
                 <div class="panel-header">
-                    <h2 class="panel-title">母号列表</h2>
+                    <h2 class="panel-title">周限账号列表</h2>
                     <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                         <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
                             每页
@@ -3642,7 +3646,108 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </table>
                 </div>
                 <div id="mother_accounts_pagination" class="table-footer"></div>
-                <p id="mother_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无母号；母号批量注册成功且 Codex analytics 判定为周额度后会自动下放。</p>
+                <p id="mother_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无周限账号；注册成功且 Codex analytics 判定为周限后会自动下放。</p>
+            </div>
+        </div>
+
+        <!-- 待补 MFA 号池 -->
+        <div id="mfa_pending_account_pool" class="page-view">
+            <div class="page-header">
+                <h1>待补 MFA 号池</h1>
+                <p>这里存放已注册但尚未完成 MFA，或已有密码/MFA 材料但还没有完成最终验登的账号。流程从已注册账号开始，不会重复执行注册。</p>
+            </div>
+            <div class="panel" style="margin-bottom: 24px;">
+                <div class="panel-header">
+                    <h2 class="panel-title">补全流程</h2>
+                </div>
+                <div class="batch-actions" style="gap:12px; align-items:center; margin-top:14px;">
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color:var(--text-dim); margin:0;">
+                        并发
+                        <input type="number" id="mfa_pending_concurrency" class="asset-input" min="1" max="10" value="1" style="width:82px;">
+                    </label>
+                    <button type="button" class="btn btn-primary" onclick="startMfaPendingCompletion(this)">
+                        <i data-lucide="shield-plus"></i>
+                        补全选中账号
+                    </button>
+                    <button type="button" class="btn btn-delete" id="mfa_pending_stop_btn" style="display:none;" onclick="stopMfaPendingCompletion()">
+                        <i data-lucide="square"></i>
+                        停止补 MFA
+                    </button>
+                    <button type="button" class="btn btn-success" onclick="loadMfaPendingAccounts(true)">
+                        <i data-lucide="refresh-cw"></i>
+                        刷新列表
+                    </button>
+                    <button type="button" class="btn btn-success" onclick="togglePageSelection('mfa_pending_accounts')">
+                        <i data-lucide="check-square"></i>
+                        全选本页
+                    </button>
+                    <button type="button" class="btn btn-delete" onclick="deleteSelectedMfaPendingAccounts(this)">
+                        <i data-lucide="trash-2"></i>
+                        移除选中
+                    </button>
+                </div>
+                <p style="font-size:13px;color:var(--text-dim);margin-top:10px;">
+                    有密码但缺 MFA 的账号会直接进入 MFA 开启；已有 MFA 的账号会跳过开启步骤，只执行全新登录验登。每个账号沿用现有独立代理和浏览器会话。
+                </p>
+                <div id="mfa_pending_progress" class="panel" style="display:none;margin-top:16px;background:rgba(255,255,255,.02);border:1px dashed rgba(255,255,255,.1);">
+                    <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;">
+                        <span id="mfa_pending_status" style="font-size:14px;font-weight:600;">待补 MFA 准备中...</span>
+                        <span id="mfa_pending_percent" style="font-size:14px;color:var(--accent);font-weight:700;">0%</span>
+                    </div>
+                    <div style="height:8px;background:rgba(255,255,255,.08);border-radius:999px;margin-top:12px;overflow:hidden;">
+                        <div id="mfa_pending_bar" style="width:0%;height:100%;background:linear-gradient(90deg,var(--accent),#14b8a6);transition:width .3s ease;"></div>
+                    </div>
+                    <div id="mfa_pending_detail" style="margin-top:10px;font-size:12px;color:var(--text-dim);"></div>
+                </div>
+            </div>
+            <div class="panel">
+                <div class="panel-header">
+                    <h2 class="panel-title">待补列表</h2>
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--text-dim);margin:0;">
+                            每页
+                            <select id="mfa_pending_accounts_page_size" class="asset-input" style="width:76px;padding:8px 10px;" onchange="changeMfaPendingPageSize(this.value)">
+                                <option value="10" selected>10</option>
+                                <option value="20">20</option>
+                                <option value="50">50</option>
+                                <option value="100">100</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--text-dim);margin:0;">
+                            状态
+                            <select id="mfa_pending_accounts_status_filter" class="asset-input" style="width:132px;padding:8px 10px;" onchange="applyMfaPendingStatusFilter()">
+                                <option value="all" selected>全部</option>
+                                <option value="pending">待处理</option>
+                                <option value="running">运行中</option>
+                                <option value="failed">失败待重试</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--text-dim);margin:0;">
+                            搜索
+                            <input type="search" id="mfa_pending_accounts_search" class="asset-input" placeholder="邮箱 / ID" style="width:190px;padding:8px 10px;" oninput="scheduleAccountPoolSearch('mfa_pending_accounts')">
+                        </label>
+                    </div>
+                </div>
+                <div class="table-wrapper" style="margin-top:20px;">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th width="54" style="text-align:center">选择</th>
+                                <th style="min-width:220px;">账号</th>
+                                <th width="120px" style="text-align:center">来源</th>
+                                <th width="150px" style="text-align:center">凭证</th>
+                                <th width="150px" style="text-align:center">流程阶段</th>
+                                <th width="120px" style="text-align:center">状态</th>
+                                <th width="90px" style="text-align:center">尝试次数</th>
+                                <th width="220px">最近错误</th>
+                                <th width="220px">来源邮箱</th>
+                            </tr>
+                        </thead>
+                        <tbody id="mfa_pending_accounts_body"></tbody>
+                    </table>
+                </div>
+                <div id="mfa_pending_accounts_pagination" class="table-footer"></div>
+                <p id="mfa_pending_accounts_empty_hint" style="display:none;margin-top:16px;color:var(--text-dim);">暂无待补 MFA 账号。</p>
             </div>
         </div>
 
@@ -3650,7 +3755,43 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         <div id="unverified_account_pool" class="page-view">
             <div class="page-header">
                 <h1>未验登号池</h1>
-                <p>这里独立存放注册和 MFA 绑定已完成、但全新登录验登未通过的账号；不会自动进入母号/子号号池，可在这里单独导出、删除或提交到 Sub2API。</p>
+                <p>这里独立存放注册和 MFA 绑定已完成、但全新登录验登未通过的账号；可在这里补验登、单独导出、删除或提交到 Sub2API。补验登通过后会自动转入月限号池。</p>
+            </div>
+            <div class="panel" style="margin-bottom: 24px;">
+                <div class="panel-header">
+                    <h2 class="panel-title">补验登</h2>
+                </div>
+                <div class="batch-actions" style="gap:12px; align-items:center; margin-top: 14px;">
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        并发
+                        <input type="number" id="unverified_reverify_concurrency" class="asset-input" min="1" max="10" value="1" style="width:82px;">
+                    </label>
+                    <button type="button" class="btn btn-primary" onclick="startUnverifiedReverify(this)">
+                        <i data-lucide="log-in"></i>
+                        补验登选中账号
+                    </button>
+                    <button type="button" class="btn btn-delete" id="unverified_reverify_stop_btn" style="display:none;" onclick="stopUnverifiedReverify()">
+                        <i data-lucide="square"></i>
+                        停止补验登
+                    </button>
+                    <button type="button" class="btn btn-success" onclick="loadUnverifiedAccounts(true)">
+                        <i data-lucide="refresh-cw"></i>
+                        刷新列表
+                    </button>
+                </div>
+                <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
+                    不重复注册、不重复绑定 MFA；仅使用已保存的账号密码、MFA 链接和原邮箱取码 URL 做一次全新登录验登。验登通过后会从未验登号池移出并转入月限号池，失败则留在未验登号池供筛选、导出或重试。
+                </p>
+                <div id="unverified_reverify_progress" class="panel" style="display:none; margin-top:16px; background:rgba(255,255,255,.02); border:1px dashed rgba(255,255,255,.1);">
+                    <div style="display:flex; justify-content:space-between; gap:12px; align-items:center;">
+                        <span id="unverified_reverify_status" style="font-size:14px; color:var(--text-main); font-weight:600;">未验登补验登准备中...</span>
+                        <span id="unverified_reverify_percent" style="font-size:14px; color:var(--accent); font-weight:700;">0%</span>
+                    </div>
+                    <div style="height:8px; background:rgba(255,255,255,.08); border-radius:999px; margin-top:12px; overflow:hidden;">
+                        <div id="unverified_reverify_bar" style="width:0%; height:100%; background:linear-gradient(90deg,var(--accent),#14b8a6); transition:width .3s ease;"></div>
+                    </div>
+                    <div id="unverified_reverify_detail" style="margin-top:10px; font-size:12px; color:var(--text-dim);"></div>
+                </div>
             </div>
             <div class="panel" style="margin-bottom: 24px;">
                 <div class="panel-header">
@@ -3676,7 +3817,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </button>
                 </div>
                 <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
-                    流程和子号号池一致：Sub2API 生成 OpenAI OAuth 授权链接 → 用账号邮箱/密码/MFA 登录 → 如要求手机号验证则自动调用 Tiger SMS → 授权回调后写入 Sub2API 账号。
+                    流程和月限号池一致：Sub2API 生成 OpenAI OAuth 授权链接 → 用账号邮箱/密码/MFA 登录 → 如要求手机号验证则自动调用 Tiger SMS → 授权回调后写入 Sub2API 账号。
                 </p>
             </div>
             <div class="panel">
@@ -3697,6 +3838,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                             <select id="unverified_accounts_status_filter" class="asset-input" style="width:132px; padding:8px 10px;" onchange="applyUnverifiedAccountStatusFilter()">
                                 <option value="all" selected>全部</option>
                                 <option value="ready">可提交</option>
+                                <option value="verify_pending">待补验登</option>
+                                <option value="verify_running">补验登运行中</option>
+                                <option value="verify_failed">补验登失败</option>
                                 <option value="submit_failed">提交失败</option>
                                 <option value="exported">已导出</option>
                                 <option value="unexported">未导出</option>
@@ -3733,6 +3877,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <th width="130px" style="text-align:center">凭证</th>
                                 <th width="140px" style="text-align:center">状态</th>
                                 <th width="130px" style="text-align:center">登录验证</th>
+                                <th width="180px" style="text-align:center">补验登</th>
                                 <th width="130px" style="text-align:center">导出状态</th>
                                 <th width="180px" style="text-align:center">Sub2API</th>
                                 <th width="220px">来源</th>
@@ -3747,11 +3892,11 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             </div>
         </div>
 
-        <!-- 子号号池 -->
+        <!-- 月限号池 -->
         <div id="sub_account_pool" class="page-view">
             <div class="page-header">
-                <h1>子号号池</h1>
-                <p>这里独立存放母号批量注册链路里判定为「月额度」的账号；提交 Sub2API 成功后会移入独立 Sub2号池，本页不再保留。</p>
+                <h1>月限号池</h1>
+                <p>这里独立存放注册链路里判定为「月限（monthly）」的账号；提交 Sub2API 成功后会移入独立 Sub2号池，本页不再保留。</p>
             </div>
             <div class="panel" style="margin-bottom: 24px;">
                 <div class="panel-header">
@@ -3777,12 +3922,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </button>
                 </div>
                 <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
-                    流程：Sub2API 生成 OpenAI OAuth 授权链接 → 用子号邮箱/密码/MFA 登录 → 如要求手机号验证则自动调用 Tiger SMS 取号、发短信、取码 → 授权回调后写入 Sub2API 账号。每个账号提交都会独立指纹和代理会话。
+                    流程：Sub2API 生成 OpenAI OAuth 授权链接 → 用月限账号邮箱/密码/MFA 登录 → 如要求手机号验证则自动调用 Tiger SMS 取号、发短信、取码 → 授权回调后写入 Sub2API 账号。每个账号提交都会独立指纹和代理会话。
                 </p>
             </div>
             <div class="panel">
                 <div class="panel-header">
-                    <h2 class="panel-title">子号列表</h2>
+                    <h2 class="panel-title">月限账号列表</h2>
                     <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                         <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
                             每页
@@ -3844,7 +3989,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </table>
                 </div>
                 <div id="sub_accounts_pagination" class="table-footer"></div>
-                <p id="sub_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无子号；母号批量注册成功且 Codex analytics 判定为月额度后会自动下放。</p>
+                <p id="sub_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无月限账号；注册成功且 Codex analytics 判定为月限后会自动下放。</p>
             </div>
         </div>
 
@@ -3953,7 +4098,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         <div id="sub2_account_pool" class="page-view">
             <div class="page-header">
                 <h1>Sub2号池</h1>
-                <p>这里集中管理已成功提交到 Sub2API 的账号；账号进入本池后会从子号/未验登号池移出，便于按 Sub2 状态统一导出和删除。</p>
+                <p>这里集中管理已成功提交到 Sub2API 的账号；账号进入本池后会从月限/未验登号池移出，便于按 Sub2 状态统一导出和删除。</p>
             </div>
             <div class="panel" style="margin-bottom: 24px;">
                 <div class="panel-header">
@@ -4013,7 +4158,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </button>
                 </div>
                 <p style="font-size:13px; color:var(--text-dim); margin-top:10px;">
-                    子号号池、未验登号池和未知号池提交 Sub2API 时都会读取这里的 Sub2API 配置，并共用手机号池中的 Tiger SMS 配置；每个账号提交都会单独生成指纹并单独获取代理会话。
+                    月限号池、未验登号池和未知号池提交 Sub2API 时都会读取这里的 Sub2API 配置，并共用手机号池中的 Tiger SMS 配置；每个账号提交都会单独生成指纹并单独获取代理会话。
                 </p>
             </div>
             <div id="sub2api_submit_progress" class="panel" style="display:none; margin-bottom: 24px; background: rgba(255, 255, 255, 0.02); border: 1px dashed rgba(255, 255, 255, 0.1);">
@@ -4077,6 +4222,14 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                             <i data-lucide="check-square"></i>
                             全选本页
                         </button>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="HTTP OAuth 失败时可勾选浏览器模式排查；补登会默认强制重提，不会因为已有 Sub2 Account 而跳过">
+                            <input type="checkbox" id="sub2_accounts_reauth_headful" style="width:16px;height:16px;">
+                            浏览器补登
+                        </label>
+                        <button type="button" class="btn btn-primary" onclick="reauthorizeSelectedSub2Accounts(this)" title="对选中的 Sub2号池账号重新走 OpenAI OAuth + Tiger SMS 验证，并更新当前 Sub2号池记录">
+                            <i data-lucide="rotate-cw"></i>
+                            补登选中
+                        </button>
                         <button type="button" class="btn btn-success" onclick="exportSelectedSub2Accounts(this)">
                             <i data-lucide="file-down"></i>
                             导出选中
@@ -4115,7 +4268,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </table>
                 </div>
                 <div id="sub2_accounts_pagination" class="table-footer"></div>
-                <p id="sub2_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无 Sub2 账号；从子号号池或未验登号池成功提交后会自动进入这里。</p>
+                <p id="sub2_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无 Sub2 账号；从月限号池或未验登号池成功提交后会自动进入这里。</p>
             </div>
         </div>
 
@@ -4540,11 +4693,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             status: 'all'
         };
         let motherAccountsList = [];
+        let mfaPendingAccountsList = [];
         let unverifiedAccountsList = [];
         let subAccountsList = [];
         let unknownAccountsList = [];
         let sub2AccountsList = [];
         const accountPoolPageMeta = {
+            mfa_pending_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
             unverified_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
             sub_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
             unknown_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
@@ -4570,6 +4725,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             card_pool: new Set(),
             pool_emails: new Set(),
             mother_accounts: new Set(),
+            mfa_pending_accounts: new Set(),
             unverified_accounts: new Set(),
             sub_accounts: new Set(),
             unknown_accounts: new Set(),
@@ -4601,6 +4757,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             card_pool: { page: 1, pageSize: 10 },
             pool_emails: { page: 1, pageSize: 10 },
             mother_accounts: { page: 1, pageSize: 10 },
+            mfa_pending_accounts: { page: 1, pageSize: 10 },
             unverified_accounts: { page: 1, pageSize: 10 },
             sub_accounts: { page: 1, pageSize: 10 },
             unknown_accounts: { page: 1, pageSize: 10 },
@@ -5136,8 +5293,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         ? poolEmailsList
                         : type === 'mother_accounts'
                             ? motherAccountsList
-                            : type === 'unverified_accounts'
-                                ? unverifiedAccountsList
+                            : type === 'mfa_pending_accounts'
+                                ? mfaPendingAccountsList
+                                : type === 'unverified_accounts'
+                                    ? unverifiedAccountsList
                                 : type === 'sub_accounts'
                                     ? subAccountsList
                                     : type === 'unknown_accounts'
@@ -5148,7 +5307,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                             ? cdkPool
                                             : productPool;
             let result = source;
-            if (type === 'pool_emails' || type === 'mother_accounts' || type === 'unverified_accounts' || type === 'sub_accounts' || type === 'unknown_accounts' || type === 'sub2_accounts') {
+            if (type === 'pool_emails' || type === 'mother_accounts' || type === 'mfa_pending_accounts' || type === 'unverified_accounts' || type === 'sub_accounts' || type === 'unknown_accounts' || type === 'sub2_accounts') {
                 return result;
             }
             if (type === 'phone_pool' || type === 'card_pool') {
@@ -5270,6 +5429,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 loadPoolEmails(false).catch(() => { });
                 return;
             }
+            if (stateKey === 'mfa_pending_accounts') {
+                loadMfaPendingAccounts(false).catch(() => { });
+                return;
+            }
             if (stateKey === 'unverified_accounts') {
                 loadUnverifiedAccounts(false).catch(() => { });
                 return;
@@ -5308,6 +5471,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             paginationState.mother_accounts.pageSize = [10, 20, 50].includes(nextSize) ? nextSize : 10;
             paginationState.mother_accounts.page = 1;
             renderMotherAccountsTable();
+        }
+
+        function changeMfaPendingPageSize(value) {
+            const nextSize = Number(value);
+            paginationState.mfa_pending_accounts.pageSize = [10, 20, 50, 100].includes(nextSize) ? nextSize : 10;
+            paginationState.mfa_pending_accounts.page = 1;
+            loadMfaPendingAccounts(false).catch(() => { });
         }
 
         function changeUnverifiedAccountPageSize(value) {
@@ -5398,11 +5568,17 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             accountPoolSearchTimer = setTimeout(() => {
                 accountPoolSearchTimer = null;
                 if (paginationState[type]) paginationState[type].page = 1;
+                if (type === 'mfa_pending_accounts') loadMfaPendingAccounts(false).catch(() => { });
                 if (type === 'unverified_accounts') loadUnverifiedAccounts(false).catch(() => { });
                 if (type === 'sub_accounts') loadSubAccounts(false).catch(() => { });
                 if (type === 'unknown_accounts') loadUnknownAccounts(false).catch(() => { });
                 if (type === 'sub2_accounts') loadSub2Accounts(false).catch(() => { });
             }, 300);
+        }
+
+        function applyMfaPendingStatusFilter() {
+            paginationState.mfa_pending_accounts.page = 1;
+            loadMfaPendingAccounts(false).catch(() => { });
         }
 
         function applyUnverifiedAccountStatusFilter() {
@@ -5435,6 +5611,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (type === 'card_pool') return item.number || '';
             if (type === 'pool_emails') return String(item.id || '');
             if (type === 'mother_accounts') return String(item.id || '');
+            if (type === 'mfa_pending_accounts') return String(item.id || '');
             if (type === 'unverified_accounts') return String(item.id || '');
             if (type === 'sub_accounts') return String(item.id || '');
             if (type === 'unknown_accounts') return String(item.id || '');
@@ -5454,7 +5631,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         }
 
         function togglePageSelection(type) {
-            const backendPageTypes = ['pool_emails', 'unverified_accounts', 'sub_accounts', 'unknown_accounts', 'sub2_accounts'];
+            const backendPageTypes = ['pool_emails', 'mfa_pending_accounts', 'unverified_accounts', 'sub_accounts', 'unknown_accounts', 'sub2_accounts'];
             if (backendPageTypes.includes(type)) {
                 const keys = getFilteredItems(type).map((item) => getItemKey(type, item)).filter(Boolean);
                 const shouldSelect = keys.some((key) => !selectedItems[type].has(key));
@@ -5466,6 +5643,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     }
                 });
                 if (type === 'pool_emails') renderPoolEmailsTable();
+                if (type === 'mfa_pending_accounts') renderMfaPendingAccountsTable();
                 if (type === 'unverified_accounts') renderUnverifiedAccountsTable();
                 if (type === 'sub_accounts') renderSubAccountsTable();
                 if (type === 'unknown_accounts') renderUnknownAccountsTable();
@@ -5627,8 +5805,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (pId === 'mother_account_pool') {
                 loadMotherAccounts(false).catch(() => { });
             }
+            if (pId === 'mfa_pending_account_pool') {
+                loadMfaPendingAccounts(false).catch(() => { });
+                restoreMfaPendingCompletionMonitor().catch(() => { });
+            }
             if (pId === 'unverified_account_pool') {
                 loadUnverifiedAccounts(false).catch(() => { });
+                restoreUnverifiedReverifyMonitor().catch(() => { });
                 restoreSub2ApiSubmitMonitor().catch(() => { });
             }
             if (pId === 'unknown_account_pool') {
@@ -6754,9 +6937,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 }
                 const codexLimitType = String(row.codex_usage_limit_type || '').toLowerCase();
                 if (row.codex_usage_limit_marked || codexLimitType === 'weekly') {
-                    badges.push('<span class="status-badge status-warning" title="Codex analytics 显示 weekly 使用上限，已按规则标记">周额度</span>');
+                    badges.push('<span class="status-badge status-warning" title="Codex analytics 显示 weekly 使用上限，已按规则标记">周限</span>');
                 } else if (codexLimitType === 'monthly') {
-                    badges.push('<span class="status-badge" style="opacity:.78;" title="Codex analytics 显示 monthly 使用上限，按规则无视">月额度</span>');
+                    badges.push('<span class="status-badge" style="opacity:.78;" title="Codex analytics 显示 monthly 使用上限，按规则无视">月限</span>');
                 }
                 if (row.has_plus) {
                     badges.push('<span class="status-badge" style="background:rgba(16,185,129,0.18);color:#34d399;">已开通Plus</span>');
@@ -8322,7 +8505,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             const sourceLabel = summary.accountLabel
                 || (summary.sourceType === 'unverified' || message.sourceType === 'unverified'
                     ? '未验登账号'
-                    : (summary.sourceType === 'unknown' || message.sourceType === 'unknown' ? '未知号池账号' : '子号账号'));
+                    : (summary.sourceType === 'unknown' || message.sourceType === 'unknown' ? '未知号池账号' : '月限账号'));
             const parts = [
                 `来源 ${sourceLabel}`,
                 target ? `进度 ${formatMotherBatchStatInteger(completed)}/${formatMotherBatchStatInteger(target)}` : `已完成 ${formatMotherBatchStatInteger(completed)}`,
@@ -8492,7 +8675,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     body: JSON.stringify({ ids: selectedIds })
                 });
                 if (!res.ok) {
-                    let message = '导出母号失败';
+                    let message = '导出周限账号失败';
                     try {
                         const data = await res.json();
                         message = data.message || message;
@@ -8502,7 +8685,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const blob = await res.blob();
                 const disposition = res.headers.get('Content-Disposition') || '';
                 const match = disposition.match(/filename=([^;]+)/i);
-                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `母号邮箱-密码-MFA可空_${Date.now()}.txt`;
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `周限账号邮箱-密码-MFA可空_${Date.now()}.txt`;
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
@@ -8515,9 +8698,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
                 selectedIds.forEach((id) => selectedItems.pool_emails.delete(String(id)));
                 await loadPoolEmails(false);
-                showMessage(`已导出 ${exportedCount || 0} 个母号账号（邮箱--密码--MFA，MFA 可空）${skippedCount ? `，跳过 ${skippedCount} 个未完成基础注册的选中账号` : ''}`, 'success');
+                showMessage(`已导出 ${exportedCount || 0} 个周限账号（邮箱--密码--MFA，MFA 可空）${skippedCount ? `，跳过 ${skippedCount} 个未完成基础注册的选中账号` : ''}`, 'success');
             } catch (error) {
-                showMessage(error.message || '导出母号失败', 'error');
+                showMessage(error.message || '导出周限账号失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -8558,7 +8741,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     : `<span class="status-badge" style="background:rgba(239,68,68,0.12);color:#f87171;">${hasPassword ? '缺 MFA' : hasMfa ? '缺密码' : '缺失'}</span>`;
                 const limitType = String(row.usage_limit_type || '').toLowerCase();
                 const limitBadge = limitType === 'weekly' || row.usage_limit_marked
-                    ? '<span class="status-badge status-warning" title="周额度账号，已下放母号号池">周额度</span>'
+                    ? '<span class="status-badge status-warning" title="周限账号，已下放周限号池">周限</span>'
                     : `<span class="status-badge" style="opacity:.78;">${escapeHtml(limitType || '未知')}</span>`;
                 const verifyBadge = row.login_verified
                     ? '<span class="status-badge status-success">已验登</span>'
@@ -8593,7 +8776,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const res = await authFetch('/api/admin/mother-accounts');
                 const data = await res.json();
                 if (!res.ok || data.success === false) {
-                    throw new Error(data.message || '加载母号号池失败');
+                    throw new Error(data.message || '加载周限号池失败');
                 }
                 motherAccountsList = Array.isArray(data.items) ? data.items : [];
                 pruneSelection('mother_accounts', motherAccountsList);
@@ -8602,17 +8785,17 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 }
                 renderMotherAccountsTable();
                 if (showToast) {
-                    showMessage('母号号池已刷新', 'success');
+                    showMessage('周限号池已刷新', 'success');
                 }
             } catch (error) {
-                showMessage(error.message || '加载母号号池失败', 'error');
+                showMessage(error.message || '加载周限号池失败', 'error');
             }
         }
 
         async function exportMotherAccountCredentials(btn = null) {
             const selectedIds = Array.from(selectedItems.mother_accounts || []);
             if (!selectedIds.length) {
-                showMessage('请先勾选要导出的母号账号', 'warning');
+                showMessage('请先勾选要导出的周限账号', 'warning');
                 return;
             }
             const originalHTML = btn ? btn.innerHTML : '';
@@ -8628,7 +8811,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     body: JSON.stringify({ ids: selectedIds })
                 });
                 if (!res.ok) {
-                    let message = '导出母号失败';
+                    let message = '导出周限账号失败';
                     try {
                         const data = await res.json();
                         message = data.message || message;
@@ -8638,7 +8821,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const blob = await res.blob();
                 const disposition = res.headers.get('Content-Disposition') || '';
                 const match = disposition.match(/filename=([^;]+)/i);
-                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `母号邮箱-密码-MFA_${Date.now()}.txt`;
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `周限账号邮箱-密码-MFA_${Date.now()}.txt`;
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
@@ -8651,9 +8834,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
                 selectedIds.forEach((id) => selectedItems.mother_accounts.delete(String(id)));
                 await loadMotherAccounts(false);
-                showMessage(`已导出 ${exportedCount || 0} 个母号账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
+                showMessage(`已导出 ${exportedCount || 0} 个周限账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
             } catch (error) {
-                showMessage(error.message || '导出母号失败', 'error');
+                showMessage(error.message || '导出周限账号失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -8666,12 +8849,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         async function deleteSelectedMotherAccounts(btn = null) {
             const selectedIds = Array.from(selectedItems.mother_accounts || []);
             if (!selectedIds.length) {
-                showMessage('请先勾选要删除的母号账号', 'warning');
+                showMessage('请先勾选要删除的周限账号', 'warning');
                 return;
             }
             const ok = await showAdminConfirm(
-                `确定删除选中的 ${selectedIds.length} 个母号账号吗？删除后会从母号号池移除，并停用对应来源邮箱，避免刷新后自动回到号池。`,
-                '删除母号账号'
+                `确定删除选中的 ${selectedIds.length} 个周限账号吗？删除后会从周限号池移除，并停用对应来源邮箱，避免刷新后自动回到号池。`,
+                '删除周限账号'
             );
             if (!ok) {
                 return;
@@ -8690,14 +8873,14 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 });
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok || data.success === false) {
-                    throw new Error(data.message || '删除母号账号失败');
+                    throw new Error(data.message || '删除周限账号失败');
                 }
                 selectedIds.forEach((id) => selectedItems.mother_accounts.delete(String(id)));
                 paginationState.mother_accounts.page = 1;
                 await loadMotherAccounts(false);
-                showMessage(data.message || `已删除 ${data.deleted || 0} 个母号账号`, 'success');
+                showMessage(data.message || `已删除 ${data.deleted || 0} 个周限账号`, 'success');
             } catch (error) {
-                showMessage(error.message || '删除母号账号失败', 'error');
+                showMessage(error.message || '删除周限账号失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -8848,6 +9031,484 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
         }
 
+        function updateMfaPendingCompletionMonitor(payload = {}) {
+            const progressBox = document.getElementById('mfa_pending_progress');
+            const statusText = document.getElementById('mfa_pending_status');
+            const percentText = document.getElementById('mfa_pending_percent');
+            const bar = document.getElementById('mfa_pending_bar');
+            const detail = document.getElementById('mfa_pending_detail');
+            if (!progressBox) return;
+            progressBox.style.display = 'block';
+            const summary = payload.summary && typeof payload.summary === 'object' ? payload.summary : {};
+            const stats = summary.stats && typeof summary.stats === 'object' ? summary.stats : {};
+            const total = stats.total && typeof stats.total === 'object' ? stats.total : {};
+            const progress = Math.max(0, Math.min(100, Math.round(Number(payload.progress || 0) || 0)));
+            if (statusText) statusText.textContent = payload.message || '待补 MFA 任务运行中...';
+            if (percentText) percentText.textContent = payload.status === 'success' ? '已完成' : (payload.status === 'failed' ? '已停止' : `${progress}%`);
+            if (bar) {
+                bar.style.width = `${progress}%`;
+                bar.style.background = payload.status === 'success' ? 'var(--success)' : (payload.status === 'failed' ? 'var(--danger)' : 'linear-gradient(90deg,var(--accent),#14b8a6)');
+            }
+            if (detail) {
+                detail.textContent = `进度 ${Number(total.completed || 0)}/${Number(total.target || summary.targetCount || 0)} · 成功 ${Number(total.success || summary.successCount || 0)} · 转未验登 ${Number(total.unverified || summary.unverifiedCount || 0)} · 失败 ${Number(total.failed || summary.failedCount || 0)} · 运行中 ${Number(total.active || summary.activeCount || 0)}`;
+            }
+        }
+
+        function setMfaPendingStopVisible(visible) {
+            const button = document.getElementById('mfa_pending_stop_btn');
+            if (button) button.style.display = visible ? 'inline-flex' : 'none';
+        }
+
+        function cleanupMfaPendingCompletionMonitor() {
+            const monitor = window.__mfaPendingCompletionMonitor || {};
+            if (monitor.reconnectTimer) clearTimeout(monitor.reconnectTimer);
+            if (monitor.socket) {
+                try { monitor.socket.close(); } catch (_) { }
+            }
+            window.__mfaPendingCompletionMonitor = null;
+        }
+
+        async function finishMfaPendingCompletionMonitor(message, success) {
+            cleanupMfaPendingCompletionMonitor();
+            window.__mfaPendingCompletionJobKey = '';
+            setMfaPendingStopVisible(false);
+            updateMfaPendingCompletionMonitor({ message, status: success ? 'success' : 'failed', progress: 100 });
+            await Promise.all([
+                loadMfaPendingAccounts(false).catch(() => { }),
+                loadPoolEmails(false).catch(() => { }),
+                loadUnverifiedAccounts(false).catch(() => { }),
+                loadMotherAccounts(false).catch(() => { }),
+                loadUnknownAccounts(false).catch(() => { }),
+                loadSubAccounts(false).catch(() => { })
+            ]);
+        }
+
+        function connectMfaPendingCompletionMonitor(jobKey, initial = {}) {
+            const activeJobKey = String(jobKey || '').trim();
+            if (!activeJobKey) return;
+            cleanupMfaPendingCompletionMonitor();
+            window.__mfaPendingCompletionJobKey = activeJobKey;
+            setMfaPendingStopVisible(true);
+            updateMfaPendingCompletionMonitor(initial);
+            const monitor = { jobKey: activeJobKey, socket: null, reconnectTimer: null, settled: false };
+            window.__mfaPendingCompletionMonitor = monitor;
+            const connect = () => {
+                if (monitor.settled) return;
+                const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                const socket = new WebSocket(`${protocol}//${window.location.host}`);
+                monitor.socket = socket;
+                socket.onopen = () => {
+                    if (monitor.reconnectTimer) clearTimeout(monitor.reconnectTimer);
+                    monitor.reconnectTimer = null;
+                    socket.send(JSON.stringify({ type: 'subscribe', jobKey: activeJobKey }));
+                };
+                socket.onmessage = async (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg.jobKey !== activeJobKey) return;
+                        updateMfaPendingCompletionMonitor(msg);
+                        if (msg.status === 'success' || msg.status === 'failed' || msg.status === 'maintenance') {
+                            monitor.settled = true;
+                            await finishMfaPendingCompletionMonitor(msg.message || '待补 MFA 任务结束', msg.status === 'success');
+                        }
+                    } catch (error) {
+                        console.error('MFA pending monitor parse failed', error);
+                    }
+                };
+                socket.onclose = () => {
+                    monitor.socket = null;
+                    if (!monitor.settled) monitor.reconnectTimer = setTimeout(connect, 3000);
+                };
+            };
+            connect();
+        }
+
+        async function restoreMfaPendingCompletionMonitor() {
+            try {
+                const res = await authFetch('/api/admin/mfa-pending-accounts/active');
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.active && data.jobKey) {
+                    connectMfaPendingCompletionMonitor(data.jobKey, data);
+                }
+            } catch (_) { }
+        }
+
+        async function stopMfaPendingCompletion() {
+            const jobKey = String(window.__mfaPendingCompletionJobKey || '').trim();
+            const res = await authFetch('/api/admin/mfa-pending-accounts/stop', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(jobKey ? { jobKey } : {})
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.success === false) {
+                showMessage(data.message || '停止待补 MFA 任务失败', 'error');
+                return;
+            }
+            showMessage(data.message || '已发送停止指令', 'success');
+        }
+
+        async function startMfaPendingCompletion(btn = null) {
+            const ids = Array.from(selectedItems.mfa_pending_accounts || []);
+            if (!ids.length) {
+                showMessage('请先勾选要补全的待补 MFA 账号', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 启动中';
+                lucide.createIcons();
+            }
+            try {
+                const concurrency = Math.max(1, Math.min(10, Number(document.getElementById('mfa_pending_concurrency')?.value || 1) || 1));
+                const res = await authFetch('/api/admin/mfa-pending-accounts/start', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids, concurrency })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false || !data.jobKey) {
+                    throw new Error(data.message || '启动待补 MFA 任务失败');
+                }
+                ids.forEach((id) => selectedItems.mfa_pending_accounts.delete(String(id)));
+                connectMfaPendingCompletionMonitor(data.jobKey, data);
+                showMessage(data.message || '待补 MFA 任务已启动', 'success');
+            } catch (error) {
+                showMessage(error.message || '启动待补 MFA 任务失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        function renderMfaPendingAccountsTable() {
+            const tbody = document.getElementById('mfa_pending_accounts_body');
+            const hint = document.getElementById('mfa_pending_accounts_empty_hint');
+            if (!tbody) return;
+            syncAccountPoolControls('mfa_pending_accounts');
+            const meta = accountPoolPageMeta.mfa_pending_accounts;
+            if (!mfaPendingAccountsList.length) {
+                tbody.innerHTML = '';
+                if (hint) hint.style.display = 'block';
+                renderPagination('mfa_pending_accounts_pagination', 'mfa_pending_accounts', Number(meta.total || 0));
+                lucide.createIcons();
+                return;
+            }
+            if (hint) hint.style.display = 'none';
+            tbody.innerHTML = mfaPendingAccountsList.map((row) => {
+                const id = Number(row.id || 0);
+                const key = String(id);
+                const checked = selectedItems.mfa_pending_accounts.has(key) ? 'checked' : '';
+                const stageLabel = row.flow_stage === 'mfa_required'
+                    ? '待添加 MFA'
+                    : row.flow_stage === 'verify_required'
+                        ? '待验登'
+                        : row.flow_stage === 'password_required'
+                            ? '缺密码'
+                            : row.flow_stage || '-';
+                const stageClass = row.flow_stage === 'password_required' ? 'status-failed' : (row.flow_stage === 'verify_required' ? 'status-warning' : 'status-running');
+                const statusLabel = row.status === 'running' ? '运行中' : (row.status === 'failed' ? '失败待重试' : '待处理');
+                const statusClass = row.status === 'running' ? 'status-running' : (row.status === 'failed' ? 'status-failed' : 'status-warning');
+                const sourceLabel = row.source_type === 'mother' ? '母号记录' : '已注册记录';
+                const errorText = String(row.last_error || '').trim();
+                return `
+                <tr>
+                    <td class="select-cell" style="text-align:center"><input type="checkbox" ${checked} onchange="toggleSelection('mfa_pending_accounts', '${key}', this.checked)"></td>
+                    <td><code>${escapeHtml(row.email || '')}</code></td>
+                    <td style="text-align:center"><span class="status-badge">${sourceLabel}</span></td>
+                    <td style="text-align:center">${renderAccountPoolCredentialBadge(row)}</td>
+                    <td style="text-align:center"><span class="status-badge ${stageClass}">${stageLabel}</span></td>
+                    <td style="text-align:center"><span class="status-badge ${statusClass}">${statusLabel}</span></td>
+                    <td style="text-align:center">${Number(row.attempt_count || 0)}</td>
+                    <td style="max-width:220px;color:${errorText ? '#fca5a5' : 'var(--text-dim)'};" title="${escapeHtml(errorText)}">${escapeHtml(errorText ? errorText.slice(0, 90) : '-')}</td>
+                    <td>${escapeHtml(row.source_email || (row.source_pool_email_id ? `#${row.source_pool_email_id}` : '-'))}</td>
+                </tr>`;
+            }).join('');
+            renderPagination('mfa_pending_accounts_pagination', 'mfa_pending_accounts', Number(meta.total || mfaPendingAccountsList.length));
+            lucide.createIcons();
+        }
+
+        async function loadMfaPendingAccounts(showToast = false) {
+            return loadAccountPoolPage({
+                type: 'mfa_pending_accounts',
+                endpoint: '/api/admin/mfa-pending-accounts',
+                label: '待补 MFA 号池',
+                assignItems: (items) => { mfaPendingAccountsList = items; },
+                renderTable: renderMfaPendingAccountsTable,
+                showToast
+            });
+        }
+
+        async function deleteSelectedMfaPendingAccounts(btn = null) {
+            const ids = Array.from(selectedItems.mfa_pending_accounts || []);
+            if (!ids.length) {
+                showMessage('请先勾选要移除的待补 MFA 账号', 'warning');
+                return;
+            }
+            const ok = await showAdminConfirm(`确定移除选中的 ${ids.length} 个待补 MFA 账号吗？对应来源邮箱也会从邮箱管理中停用。`, '移除待补 MFA 账号');
+            if (!ok) return;
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 移除中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/mfa-pending-accounts', {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) throw new Error(data.message || '移除待补 MFA 账号失败');
+                ids.forEach((id) => selectedItems.mfa_pending_accounts.delete(String(id)));
+                await loadMfaPendingAccounts(false);
+                await loadPoolEmails(false);
+                showMessage(data.message || '待补 MFA 账号已移除', 'success');
+            } catch (error) {
+                showMessage(error.message || '移除待补 MFA 账号失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        function updateUnverifiedReverifyMonitor(payload = {}) {
+            const progressBox = document.getElementById('unverified_reverify_progress');
+            const statusText = document.getElementById('unverified_reverify_status');
+            const percentText = document.getElementById('unverified_reverify_percent');
+            const bar = document.getElementById('unverified_reverify_bar');
+            const detail = document.getElementById('unverified_reverify_detail');
+            if (!progressBox) return;
+            progressBox.style.display = 'block';
+            const summary = payload.summary && typeof payload.summary === 'object' ? payload.summary : {};
+            const stats = payload.stats && typeof payload.stats === 'object'
+                ? payload.stats
+                : (summary.stats && typeof summary.stats === 'object' ? summary.stats : {});
+            const total = stats.total && typeof stats.total === 'object' ? stats.total : {};
+            const progress = Math.max(0, Math.min(100, Math.round(Number(payload.progress || 0) || 0)));
+            const status = String(payload.status || '').toLowerCase();
+            if (statusText) statusText.textContent = payload.message || '未验登补验登任务运行中...';
+            if (percentText) percentText.textContent = status === 'success' ? '已完成' : ((status === 'failed' || status === 'maintenance') ? '已停止' : `${progress}%`);
+            if (bar) {
+                bar.style.width = `${progress}%`;
+                bar.style.background = status === 'success'
+                    ? 'var(--success)'
+                    : ((status === 'failed' || status === 'maintenance') ? 'var(--danger)' : 'linear-gradient(90deg,var(--accent),#14b8a6)');
+            }
+            if (detail) {
+                const target = Number(total.target || summary.targetCount || payload.targetCount || 0) || 0;
+                const completed = Number(total.completed || 0) || (Number(total.success || summary.successCount || 0) + Number(total.failed || summary.failedCount || 0));
+                const attempted = Number(total.attempted || summary.attemptCount || 0) || 0;
+                const success = Number(total.success || summary.successCount || 0) || 0;
+                const failed = Number(total.failed || summary.failedCount || 0) || 0;
+                const skipped = Number(total.skipped || summary.skipped || payload.skipped || 0) || 0;
+                const active = Number(total.active || summary.activeCount || 0) || 0;
+                const consecutive = Number(summary.consecutiveFailureCount || 0) || 0;
+                const maxConsecutive = Number(summary.maxConsecutiveFailures || 0) || 0;
+                const elapsedSeconds = Number(stats.elapsedSeconds || 0) || 0;
+                const parts = [
+                    target ? `进度 ${formatMotherBatchStatInteger(completed)}/${formatMotherBatchStatInteger(target)}` : `已完成 ${formatMotherBatchStatInteger(completed)}`,
+                    `已尝试 ${formatMotherBatchStatInteger(attempted)}`,
+                    `成功 ${formatMotherBatchStatInteger(success)}`,
+                    `失败 ${formatMotherBatchStatInteger(failed)}`,
+                    skipped ? `跳过 ${formatMotherBatchStatInteger(skipped)}` : '',
+                    `运行中 ${formatMotherBatchStatInteger(active)}`,
+                    maxConsecutive ? `连续失败 ${formatMotherBatchStatInteger(consecutive)}/${formatMotherBatchStatInteger(maxConsecutive)}` : '',
+                    elapsedSeconds ? `运行 ${formatMotherBatchElapsed(elapsedSeconds)}` : '',
+                    summary.lastError ? `最近错误：${summary.lastError}` : ''
+                ].filter(Boolean);
+                detail.innerHTML = parts.map((item) => `<span class="status-badge" style="margin:2px 4px 2px 0;">${escapeHtml(item)}</span>`).join('');
+            }
+        }
+
+        function setUnverifiedReverifyStopVisible(visible) {
+            const button = document.getElementById('unverified_reverify_stop_btn');
+            if (button) button.style.display = visible ? 'inline-flex' : 'none';
+        }
+
+        function cleanupUnverifiedReverifyMonitor() {
+            const monitor = window.__unverifiedReverifyMonitor || {};
+            if (monitor.reconnectTimer) clearTimeout(monitor.reconnectTimer);
+            if (monitor.socket) {
+                try { monitor.socket.close(); } catch (_) { }
+            }
+            window.__unverifiedReverifyMonitor = null;
+        }
+
+        async function finishUnverifiedReverifyMonitor(message, success) {
+            cleanupUnverifiedReverifyMonitor();
+            window.__unverifiedReverifyJobKey = '';
+            setUnverifiedReverifyStopVisible(false);
+            updateUnverifiedReverifyMonitor({ message, status: success ? 'success' : 'failed', progress: 100 });
+            await Promise.all([
+                loadUnverifiedAccounts(false).catch(() => { }),
+                loadSubAccounts(false).catch(() => { }),
+                loadPoolEmails(false).catch(() => { }),
+                loadMotherAccounts(false).catch(() => { }),
+                loadUnknownAccounts(false).catch(() => { })
+            ]);
+        }
+
+        function connectUnverifiedReverifyMonitor(jobKey, initial = {}) {
+            const activeJobKey = String(jobKey || '').trim();
+            if (!activeJobKey) return;
+            const existing = window.__unverifiedReverifyMonitor;
+            if (existing?.jobKey === activeJobKey && existing?.socket && existing.socket.readyState <= 1) {
+                updateUnverifiedReverifyMonitor(initial);
+                return;
+            }
+            cleanupUnverifiedReverifyMonitor();
+            window.__unverifiedReverifyJobKey = activeJobKey;
+            setUnverifiedReverifyStopVisible(initial.canStop !== false);
+            updateUnverifiedReverifyMonitor(initial);
+            const monitor = { jobKey: activeJobKey, socket: null, reconnectTimer: null, settled: false };
+            window.__unverifiedReverifyMonitor = monitor;
+            const connect = () => {
+                if (monitor.settled) return;
+                const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                const socket = new WebSocket(`${protocol}//${window.location.host}`);
+                monitor.socket = socket;
+                socket.onopen = () => {
+                    if (monitor.reconnectTimer) clearTimeout(monitor.reconnectTimer);
+                    monitor.reconnectTimer = null;
+                    socket.send(JSON.stringify({ type: 'subscribe', jobKey: activeJobKey }));
+                };
+                socket.onmessage = async (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg.jobKey !== activeJobKey) return;
+                        updateUnverifiedReverifyMonitor(msg);
+                        if (msg.status === 'success' || msg.status === 'failed' || msg.status === 'maintenance') {
+                            monitor.settled = true;
+                            await finishUnverifiedReverifyMonitor(msg.message || '未验登补验登任务结束', msg.status === 'success');
+                        }
+                    } catch (error) {
+                        console.error('Unverified reverify monitor parse failed', error);
+                    }
+                };
+                socket.onclose = () => {
+                    if (monitor.socket === socket) monitor.socket = null;
+                    if (!monitor.settled) {
+                        const statusText = document.getElementById('unverified_reverify_status');
+                        if (statusText) statusText.textContent = '未验登补验登仍在运行，监控连接中断，正在重连...';
+                        monitor.reconnectTimer = setTimeout(connect, 3000);
+                    }
+                };
+            };
+            connect();
+        }
+
+        async function restoreUnverifiedReverifyMonitor() {
+            if (String(window.__unverifiedReverifyJobKey || '').trim()) {
+                return;
+            }
+            try {
+                const res = await authFetch('/api/admin/unverified-accounts/reverify-active');
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.active && data.jobKey) {
+                    connectUnverifiedReverifyMonitor(data.jobKey, data);
+                }
+            } catch (error) {
+                console.warn('恢复未验登补验登监控失败', error);
+            }
+        }
+
+        async function stopUnverifiedReverify() {
+            const jobKey = String(window.__unverifiedReverifyJobKey || '').trim();
+            try {
+                const res = await authFetch('/api/admin/unverified-accounts/reverify-stop', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(jobKey ? { jobKey } : {})
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || '停止未验登补验登任务失败');
+                }
+                showMessage(data.message || '已发送停止指令', Number(data.stopped || 0) > 0 ? 'success' : 'warning');
+            } catch (error) {
+                showMessage(error.message || '停止未验登补验登任务失败', 'error');
+            }
+        }
+
+        async function startUnverifiedReverify(btn = null) {
+            const ids = Array.from(selectedItems.unverified_accounts || []);
+            if (!ids.length) {
+                showMessage('请先勾选要补验登的未验登账号', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 启动中';
+                lucide.createIcons();
+            }
+            try {
+                const concurrency = Math.max(1, Math.min(10, Number(document.getElementById('unverified_reverify_concurrency')?.value || 1) || 1));
+                const res = await authFetch('/api/admin/unverified-accounts/reverify-start', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids, concurrency })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false || !data.jobKey) {
+                    throw new Error(data.message || '启动未验登补验登任务失败');
+                }
+                ids.forEach((id) => selectedItems.unverified_accounts.delete(String(id)));
+                connectUnverifiedReverifyMonitor(data.jobKey, data);
+                await loadUnverifiedAccounts(false).catch(() => { });
+                showMessage(data.message || '未验登补验登任务已启动', 'success');
+            } catch (error) {
+                showMessage(error.message || '启动未验登补验登任务失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        function renderUnverifiedReverifyBadge(row = {}) {
+            const status = String(row.verify_status || 'pending').toLowerCase();
+            const lastError = String(row.verify_last_error || '').trim();
+            const attemptCount = Number(row.verify_attempt_count || 0) || 0;
+            const lastAttemptAt = row.verify_last_attempt_at ? String(row.verify_last_attempt_at).replace('T', ' ').slice(0, 19) : '';
+            const lockedAt = row.verify_locked_at ? String(row.verify_locked_at).replace('T', ' ').slice(0, 19) : '';
+            let label = '待补验登';
+            let cls = 'status-warning';
+            if (status === 'running') {
+                label = '补验登中';
+                cls = 'status-running';
+            } else if (status === 'failed') {
+                label = '补验登失败';
+                cls = 'status-failed';
+            } else if (status === 'success') {
+                label = '补验登通过';
+                cls = 'status-success';
+            }
+            const title = [
+                `状态：${label}`,
+                attemptCount ? `尝试次数：${attemptCount}` : '',
+                lastAttemptAt ? `最近尝试：${lastAttemptAt}` : '',
+                lockedAt && status === 'running' ? `锁定时间：${lockedAt}` : '',
+                lastError ? `最近错误：${lastError}` : ''
+            ].filter(Boolean).join('；');
+            const errorHtml = lastError
+                ? `<div style="margin-top:4px;font-size:12px;color:#fca5a5;line-height:1.35;" title="${escapeHtml(lastError)}">${escapeHtml(lastError.slice(0, 72))}${lastError.length > 72 ? '…' : ''}</div>`
+                : '';
+            const attemptHtml = `<div style="margin-top:4px;font-size:12px;color:var(--text-dim);">尝试 ${formatMotherBatchStatInteger(attemptCount)}${lastAttemptAt ? ` · ${escapeHtml(lastAttemptAt)}` : ''}</div>`;
+            return `<div title="${escapeHtml(title)}"><span class="status-badge ${cls}">${escapeHtml(label)}</span>${attemptHtml}${errorHtml}</div>`;
+        }
+
         function renderUnverifiedAccountsTable() {
             const tbody = document.getElementById('unverified_accounts_body');
             const hint = document.getElementById('unverified_accounts_empty_hint');
@@ -8881,6 +9542,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <td style="text-align:center">${renderAccountPoolCredentialBadge(row)}</td>
                     <td style="text-align:center">${limitBadge}</td>
                     <td style="text-align:center">${verifyBadge}</td>
+                    <td style="text-align:center">${renderUnverifiedReverifyBadge(row)}</td>
                     <td style="text-align:center">${renderAccountPoolExportBadge(row)}</td>
                     <td style="text-align:center">${renderAccountPoolSub2Badge(row)}</td>
                     <td>${escapeHtml(renderAccountPoolSourceText(row))}</td>
@@ -9059,7 +9721,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const safeEmail = escapeHtml(row.email || '');
                 const limitType = String(row.usage_limit_type || '').toLowerCase();
                 const limitBadge = limitType === 'monthly'
-                    ? '<span class="status-badge status-success" title="月额度账号，已下放子号号池">月额度</span>'
+                    ? '<span class="status-badge status-success" title="月限账号，已下放月限号池">月限</span>'
                     : `<span class="status-badge" style="opacity:.78;">${escapeHtml(limitType || '未知')}</span>`;
                 const verifyBadge = row.login_verified
                     ? '<span class="status-badge status-success">已验登</span>'
@@ -9087,7 +9749,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             return loadAccountPoolPage({
                 type: 'sub_accounts',
                 endpoint: '/api/admin/sub-accounts',
-                label: '子号号池',
+                label: '月限号池',
                 assignItems: (items) => { subAccountsList = items; },
                 renderTable: renderSubAccountsTable,
                 showToast
@@ -9097,7 +9759,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         async function exportSubAccountCredentials(btn = null) {
             const selectedIds = Array.from(selectedItems.sub_accounts || []);
             if (!selectedIds.length) {
-                showMessage('请先勾选要导出的子号账号', 'warning');
+                showMessage('请先勾选要导出的月限账号', 'warning');
                 return;
             }
             const originalHTML = btn ? btn.innerHTML : '';
@@ -9113,14 +9775,14 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     body: JSON.stringify({ ids: selectedIds })
                 });
                 if (!res.ok) {
-                    let message = '导出子号失败';
+                    let message = '导出月限账号失败';
                     try { const data = await res.json(); message = data.message || message; } catch (_) { }
                     throw new Error(message);
                 }
                 const blob = await res.blob();
                 const disposition = res.headers.get('Content-Disposition') || '';
                 const match = disposition.match(/filename=([^;]+)/i);
-                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `子号邮箱-密码-MFA_${Date.now()}.txt`;
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `月限账号邮箱-密码-MFA_${Date.now()}.txt`;
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
@@ -9133,9 +9795,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
                 selectedIds.forEach((id) => selectedItems.sub_accounts.delete(String(id)));
                 await loadSubAccounts(false);
-                showMessage(`已导出 ${exportedCount || 0} 个子号账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
+                showMessage(`已导出 ${exportedCount || 0} 个月限账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
             } catch (error) {
-                showMessage(error.message || '导出子号失败', 'error');
+                showMessage(error.message || '导出月限账号失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -9148,12 +9810,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         async function deleteSelectedSubAccounts(btn = null) {
             const selectedIds = Array.from(selectedItems.sub_accounts || []);
             if (!selectedIds.length) {
-                showMessage('请先勾选要删除的子号账号', 'warning');
+                showMessage('请先勾选要删除的月限账号', 'warning');
                 return;
             }
             const ok = await showAdminConfirm(
-                `确定删除选中的 ${selectedIds.length} 个子号账号吗？删除后会从子号号池移除，并停用对应来源邮箱，避免刷新后自动回到号池。`,
-                '删除子号账号'
+                `确定删除选中的 ${selectedIds.length} 个月限账号吗？删除后会从月限号池移除，并停用对应来源邮箱，避免刷新后自动回到号池。`,
+                '删除月限账号'
             );
             if (!ok) return;
             const originalHTML = btn ? btn.innerHTML : '';
@@ -9170,14 +9832,14 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 });
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok || data.success === false) {
-                    throw new Error(data.message || '删除子号账号失败');
+                    throw new Error(data.message || '删除月限账号失败');
                 }
                 selectedIds.forEach((id) => selectedItems.sub_accounts.delete(String(id)));
                 paginationState.sub_accounts.page = 1;
                 await loadSubAccounts(false);
-                showMessage(data.message || `已删除 ${data.deleted || 0} 个子号账号`, 'success');
+                showMessage(data.message || `已删除 ${data.deleted || 0} 个月限账号`, 'success');
             } catch (error) {
-                showMessage(error.message || '删除子号账号失败', 'error');
+                showMessage(error.message || '删除月限账号失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -9190,7 +9852,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         async function submitSelectedSubAccountsToSub2api(btn = null) {
             const selectedIds = Array.from(selectedItems.sub_accounts || []);
             if (!selectedIds.length) {
-                showMessage('请先勾选要提交到 Sub2API 的子号账号', 'warning');
+                showMessage('请先勾选要提交到 Sub2API 的月限账号', 'warning');
                 return;
             }
             const originalHTML = btn ? btn.innerHTML : '';
@@ -9525,6 +10187,52 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 showMessage(`已导出 ${exportedCount || 0} 个${label}${markedCount ? `，标记已导出 ${markedCount} 个` : ''}${skippedCount ? `，跳过 ${skippedCount} 个不可导出账号` : ''}`, 'success');
             } catch (error) {
                 showMessage(error.message || `导出${label}失败`, 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function reauthorizeSelectedSub2Accounts(btn = null) {
+            const selectedIds = Array.from(selectedItems.sub2_accounts || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要补登/重新授权的 Sub2 账号', 'warning');
+                return;
+            }
+            const ok = await showAdminConfirm(
+                `确定对选中的 ${selectedIds.length} 个 Sub2 账号执行补登/重新授权吗？系统会重新生成 Sub2 OAuth 链接，走 OpenAI 登录、Tiger SMS 手机验证并更新当前 Sub2号池记录。`,
+                'Sub2号池补登'
+            );
+            if (!ok) return;
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 启动中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/sub2-accounts/sub2api-submit', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ids: selectedIds,
+                        headful: Boolean(document.getElementById('sub2_accounts_reauth_headful')?.checked),
+                        resubmit: true
+                    })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false || !data.jobKey) {
+                    throw new Error(data.message || 'Sub2号池补登任务启动失败');
+                }
+                selectedIds.forEach((id) => selectedItems.sub2_accounts.delete(String(id)));
+                await loadSub2Accounts(false).catch(() => { });
+                connectSub2ApiSubmitMonitor(data.jobKey, data);
+                showMessage(data.message || 'Sub2号池补登后台任务已启动', 'success');
+            } catch (error) {
+                showMessage(error.message || 'Sub2号池补登任务启动失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -12787,6 +13495,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 await ensureAdminSession();
                 await loadData(true);
                 await restoreMotherBatchRegisterMonitor();
+                await restoreMfaPendingCompletionMonitor();
+                await restoreUnverifiedReverifyMonitor();
                 await restoreSub2ApiSubmitMonitor();
                 if (adminDataRefreshTimer) {
                     clearInterval(adminDataRefreshTimer);

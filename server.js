@@ -348,6 +348,8 @@ const adminGenerationStopHandlers = new Map();
 let activeProductProtocolRepairJob = null;
 let activeProductStockControllerJob = null;
 let activeMotherBatchRegisterJob = null;
+let activeMfaPendingCompletionJob = null;
+let activeUnverifiedReverifyJob = null;
 let activeSub2ApiSubmitJob = null;
 const autoProductProtocolRepairQueue = new Map();
 let autoProductProtocolRepairTimer = null;
@@ -2820,7 +2822,7 @@ async function sendTaskSnapshot(ws, jobKey) {
     if (task.raw_output) {
         try {
             const parsed = JSON.parse(task.raw_output);
-            if (parsed && typeof parsed === 'object' && ['mother_batch_register', 'sub2api_submit'].includes(parsed.kind)) {
+            if (parsed && typeof parsed === 'object' && ['mother_batch_register', 'mfa_pending_complete', 'unverified_reverify', 'sub2api_submit'].includes(parsed.kind)) {
                 summary = parsed;
             }
         } catch (_) {
@@ -7569,6 +7571,124 @@ function hasMotherBatchMfaLink(value) {
     );
 }
 
+function isUnverifiedReverifyPasswordRejected(value) {
+    const text = String(value || '').toLowerCase();
+    return /invalid_username_or_password|密码提交失败|login failed/.test(text);
+}
+
+function readJsonFileSafe(filePath) {
+    try {
+        return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch (_) {
+        return null;
+    }
+}
+
+function getRegisterTracePasswordConfirmation(tracePath) {
+    const result = {
+        confirmed: false,
+        fakePasswordlessLogin: false,
+        invalidAuthStep: false,
+        detail: 'trace_missing'
+    };
+    const filePath = String(tracePath || '').trim();
+    if (!filePath || !fs.existsSync(filePath)) {
+        return result;
+    }
+    result.detail = 'password_submit_not_observed';
+    let completedSeen = false;
+    try {
+        const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+        for (const line of lines) {
+            if (!line.trim()) continue;
+            let item = null;
+            try { item = JSON.parse(line); } catch (_) { continue; }
+            const stage = String(item?.stage || '');
+            if (stage.startsWith('http_register_password') && Number(item.status || 0) === 400) {
+                const errorText = `${item.errorCode || ''} ${item.errorMessage || ''} ${JSON.stringify(item.hints || {})}`;
+                if (/invalid_auth_step/i.test(errorText)) {
+                    result.invalidAuthStep = true;
+                }
+            }
+            if (stage.startsWith('http_register_password') && Number(item.status || 0) >= 200 && Number(item.status || 0) < 300) {
+                const continueUrl = String(item.continueUrl || '').toLowerCase();
+                const pageType = String(item.pageType || '').toLowerCase();
+                const mode = String(item.emailVerificationMode || '').toLowerCase();
+                if ((continueUrl.includes('/api/accounts/email-otp/send') || pageType === 'email_otp_send') && mode !== 'passwordless_login') {
+                    result.confirmed = true;
+                    result.detail = 'password_submit_to_email_otp_send_observed';
+                }
+            }
+            if (stage === 'http_register_password_before_otp_completed') {
+                completedSeen = true;
+                const continueUrl = String(item.continueUrl || '').toLowerCase();
+                const pageType = String(item.pageType || '').toLowerCase();
+                const mode = String(item.emailVerificationMode || '').toLowerCase();
+                if ((continueUrl.includes('/api/accounts/email-otp/send') || pageType === 'email_otp_send') && mode !== 'passwordless_login') {
+                    result.confirmed = true;
+                    result.detail = 'password_before_otp_completed';
+                } else if (mode === 'passwordless_login') {
+                    result.fakePasswordlessLogin = true;
+                    result.detail = 'passwordless_login_existing_account_password_not_set';
+                }
+            }
+            if (stage === 'http_register_password_before_otp_not_applied') {
+                result.fakePasswordlessLogin = /passwordless_login|not_set/i.test(String(item.reason || ''));
+                result.detail = String(item.reason || 'password_before_otp_not_applied');
+            }
+        }
+    } catch (error) {
+        result.detail = `trace_read_failed:${error.message}`;
+    }
+    if (!result.confirmed && result.invalidAuthStep && completedSeen) {
+        result.fakePasswordlessLogin = true;
+        result.detail = result.detail || 'invalid_auth_step_password_not_applied';
+    }
+    return result;
+}
+
+function listUnverifiedReverifyHistoricalPasswordCandidates(email, currentPassword, options = {}) {
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    const current = String(currentPassword || '').trim();
+    const limit = Math.max(1, Math.min(10, Number(options.limit || 3) || 3));
+    if (!normalizedEmail || !normalizedEmail.includes('@')) {
+        return [];
+    }
+    const resultDir = path.join(__dirname, 'logs', 'mother_batch_register');
+    let names = [];
+    try {
+        names = fs.readdirSync(resultDir);
+    } catch (_) {
+        return [];
+    }
+    const candidates = [];
+    const seen = new Set([current].filter(Boolean));
+    for (const name of names) {
+        if (!name.startsWith(`${normalizedEmail}_`) || !name.endsWith('.json')) continue;
+        const filePath = path.join(resultDir, name);
+        const payload = readJsonFileSafe(filePath);
+        if (!payload || typeof payload !== 'object') continue;
+        const password = String(payload.password || '').trim();
+        if (!isMotherBatchRandomPassword(password) || seen.has(password)) continue;
+        const tracePath = String(payload.tracePath || '').trim();
+        const traceStatus = getRegisterTracePasswordConfirmation(tracePath);
+        if (!traceStatus.confirmed) continue;
+        seen.add(password);
+        let mtimeMs = 0;
+        try { mtimeMs = fs.statSync(filePath).mtimeMs; } catch (_) { }
+        candidates.push({
+            password,
+            filePath,
+            tracePath,
+            mtimeMs,
+            detail: traceStatus.detail
+        });
+    }
+    return candidates
+        .sort((a, b) => Number(b.mtimeMs || 0) - Number(a.mtimeMs || 0))
+        .slice(0, limit);
+}
+
 function extractMotherBatchPartialCheckpoint(partialResult = null, fallbackPassword = '') {
     const result = partialResult && typeof partialResult === 'object' ? partialResult : {};
     const registerPasswordStep = result.registerPasswordStep && typeof result.registerPasswordStep === 'object'
@@ -7681,7 +7801,18 @@ async function checkpointMotherBatchPartialResult({ task, slot, partialResult, f
     return { ...checkpoint, affectedRows: affected };
 }
 
-async function runMotherBatchRegisterSingle({ task, slot, password, enableMfa = false, onStop, childSet = null, logPrefix = '', registerProxyPick = null }) {
+async function runMotherBatchRegisterSingle({
+    task,
+    slot,
+    password,
+    enableMfa = false,
+    onStop,
+    childSet = null,
+    logPrefix = '',
+    registerProxyPick = null,
+    resumeExisting = false,
+    flowLabel = '母号注册'
+}) {
     const resultDir = path.join(__dirname, 'logs', 'mother_batch_register');
     fs.mkdirSync(resultDir, { recursive: true });
     const resultPath = path.join(resultDir, `${slot.email}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.json`);
@@ -7711,10 +7842,10 @@ async function runMotherBatchRegisterSingle({ task, slot, password, enableMfa = 
     }
     logTask(
         task.jobKey,
-        `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}母号注册流程：提邮箱 -> 注册账号 -> 使用密码继续 -> 输入验证码注册 -> 注册完毕${enableMfa ? ' -> 添加 MFA -> 验证可登录 -> 注册完毕' : '（跳过 MFA）'}。`
+        `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}${flowLabel}流程：${resumeExisting ? '复用已注册账号' : '提邮箱 -> 注册账号'} -> ${resumeExisting ? '使用现有密码登录' : '使用密码继续 -> 输入验证码注册'} -> ${enableMfa ? '添加/复用 MFA -> 全新登录验登' : '完成'}。`
     );
     const resumePasswordKnown = isMotherBatchRandomPassword(slot.motherPassword || '') && String(slot.motherPassword || '').trim() === String(password || '').trim();
-    const resumeRegistered = Boolean(resumePasswordKnown);
+    const resumeRegistered = Boolean(resumeExisting || resumePasswordKnown);
     if (resumeRegistered) {
         args.push('--resume-registered');
         if (resumePasswordKnown) {
@@ -7723,7 +7854,7 @@ async function runMotherBatchRegisterSingle({ task, slot, password, enableMfa = 
         if (hasMotherBatchMfaLink(slot.motherMfaLink || '')) {
             args.push('--mfa-link', String(slot.motherMfaLink || '').trim());
         }
-        logTask(task.jobKey, `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}检测到母号 checkpoint，跳过重复注册（registered=${slot.registered ? 1 : 0}, password=${resumePasswordKnown ? 1 : 0}, mfa=${hasMotherBatchMfaLink(slot.motherMfaLink || '') ? 1 : 0}）。`);
+        logTask(task.jobKey, `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}检测到已注册账号，跳过重复注册（registered=${slot.registered ? 1 : 0}, password=${resumePasswordKnown ? 1 : 0}, mfa=${hasMotherBatchMfaLink(slot.motherMfaLink || '') ? 1 : 0}）。`);
     } else if (slot.registered && !slot.motherPassword && !slot.motherMfaLink && !slot.motherLoginVerified) {
         logTask(task.jobKey, `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}检测到旧版坏 checkpoint（registered=1 但无母号密码/MFA），不再跳过 HTTP 注册。`, 'warn');
     }
@@ -8499,7 +8630,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                 }
                 const marked = enableMfa && Boolean(result.usageLimitMarked);
                 // 未开启 Codex analytics 用量判断时 usageLimitType 为空；成功 MFA 验登账号
-                // 默认按 monthly 下放到子号号池，只有明确 weekly/marked 才进母号号池。
+                // 默认按 monthly 下放到月限号池，只有明确 weekly/marked 才进周限号池。
                 const rawLimitType = enableMfa ? String(result.usageLimitType || '').trim().toLowerCase() : '';
                 const limitType = enableMfa ? (rawLimitType || (finalLoginVerified && !marked ? 'monthly' : '')) : '';
                 await runMotherBatchDbOperationWithRetry(`标记母号成功 ${slot.email}`, () => store.markPoolEmailMotherBatchResult({
@@ -8816,6 +8947,836 @@ async function startMotherBatchRegisterTask(options = {}) {
     };
 }
 
+async function startMfaPendingCompletionTask(options = {}) {
+    const requestedIds = Array.isArray(options.ids)
+        ? Array.from(new Set(options.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    const rows = await store.getMfaPendingAccountCredentials(requestedIds);
+    const usableRows = rows.filter((row) => row && row.email);
+    const targetCount = usableRows.length;
+    if (!targetCount) {
+        throw createAdminRouteError(400, '没有可处理的待补 MFA 账号；请确认选中的账号仍在待补 MFA 号池，且已保存账号密码');
+    }
+    const concurrency = Math.max(
+        1,
+        Math.min(
+            10,
+            Math.floor(Number(options.concurrency || 1) || 1),
+            targetCount
+        )
+    );
+    const task = await store.createTaskLog({
+        tokenPreview: 'MFA_PENDING_COMPLETE',
+        cdkCode: `MFA_PENDING_COMPLETE:${targetCount}:W${concurrency}`,
+        status: 'running',
+        message: `待补 MFA 任务准备启动（${targetCount} 个，并发 ${concurrency}）`,
+        progress: 1
+    });
+
+    let aborted = false;
+    let attemptCount = 0;
+    let successCount = 0;
+    let unverifiedCount = 0;
+    let failedCount = 0;
+    let activeCount = 0;
+    let consecutiveFailureCount = 0;
+    let maxConsecutiveFailures = Math.max(
+        1,
+        Math.min(100, Number(process.env.MFA_PENDING_MAX_CONSECUTIVE_FAILURES || 30) || 30)
+    );
+    let consecutiveFailureStop = false;
+    let lastError = '';
+    const results = [];
+    const activeChildren = new Set();
+    const activeSlots = new Map();
+    const proxyState = {
+        usedExitIps: new Map(),
+        activeExitIps: new Map(),
+        coolingExitIps: new Map()
+    };
+    const taskStartedAtMs = Date.now();
+
+    const buildSummary = () => ({
+        kind: 'mfa_pending_complete',
+        targetCount,
+        concurrency,
+        attemptCount,
+        successCount,
+        unverifiedCount,
+        failedCount,
+        activeCount,
+        consecutiveFailureCount,
+        maxConsecutiveFailures,
+        consecutiveFailureStop,
+        aborted,
+        lastError,
+        stats: {
+            elapsedSeconds: Math.max(0, Math.floor((Date.now() - taskStartedAtMs) / 1000)),
+            total: {
+                target: targetCount,
+                attempted: attemptCount,
+                completed: successCount + unverifiedCount + failedCount,
+                success: successCount,
+                unverified: unverifiedCount,
+                failed: failedCount,
+                active: activeCount
+            },
+            activeSlots: Array.from(activeSlots.values())
+        },
+        activeSlots: Array.from(activeSlots.values()),
+        results
+    });
+    const updateProgress = async (message, progress = null, status = 'running') => {
+        const completed = successCount + unverifiedCount + failedCount;
+        const computed = progress == null
+            ? (targetCount > 0 ? Math.max(1, Math.min(99, Math.round((completed / targetCount) * 100))) : 100)
+            : progress;
+        const summary = buildSummary();
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
+        await store.updateTaskLog(task.jobKey, {
+            status,
+            message: String(message || '').slice(0, 255),
+            progress: computed,
+            rawOutput: JSON.stringify(summary)
+        }).catch(() => { });
+        broadcastToTask(task.jobKey, {
+            jobKey: task.jobKey,
+            status,
+            message,
+            progress: computed,
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
+        });
+    };
+    const releaseProxyState = (proxyPick) => {
+        const exitIpKey = normalizeMotherBatchProxyExitIp(proxyPick?.proxyExitIpKey || proxyPick?.proxyExitIp || '');
+        if (exitIpKey) {
+            proxyState.activeExitIps.delete(exitIpKey);
+        }
+    };
+    const runOne = async (candidate, workerIndex) => {
+        if (aborted) return;
+        const pending = await store.reserveMfaPendingAccount(
+            candidate.id,
+            `${task.jobKey}:W${workerIndex}:${candidate.id}`
+        );
+        if (!pending) {
+            return;
+        }
+        attemptCount += 1;
+        activeCount += 1;
+        const activeSlotKey = Number(pending.id || 0) || `${workerIndex}:${attemptCount}`;
+        activeSlots.set(activeSlotKey, {
+            id: pending.id,
+            sourcePoolEmailId: pending.sourcePoolEmailId,
+            email: pending.email,
+            workerIndex,
+            attemptNo: attemptCount,
+            startedAt: new Date().toISOString(),
+            flowStage: pending.flowStage || ''
+        });
+        await updateProgress(`worker ${workerIndex} 正在补全 ${pending.email}：${pending.flowStage === 'mfa_required' ? '添加 MFA 后验登' : '复用已有 MFA 验登'}`);
+        let proxyPick = null;
+        try {
+            const accountPassword = String(pending.password || '').trim();
+            if (!isMotherBatchRandomPassword(accountPassword)) {
+                throw new Error('MFA_PENDING_PASSWORD_UNKNOWN 当前账号没有可验证的 12 位账号密码，暂不自动处理');
+            }
+            proxyPick = await reserveMotherBatchRegisterProxyForSlot({
+                task,
+                ownerKey: `${task.jobKey}:W${workerIndex}:${pending.id}`,
+                logPrefix: `MFA W${workerIndex} ${pending.email}`,
+                proxyExitIpState: {
+                    usedExitIps: proxyState.usedExitIps,
+                    activeExitIps: proxyState.activeExitIps,
+                    cooldownExitIps: proxyState.coolingExitIps
+                }
+            });
+            if (!proxyPick.proxy && proxyPick.proxyPoolSize > 0) {
+                throw new Error(`NO_AVAILABLE_REGISTER_PROXY ${proxyPick.unavailableReason || '注册代理池暂无可用代理'}`);
+            }
+            const result = await runMotherBatchRegisterSingle({
+                task,
+                slot: {
+                    id: pending.sourcePoolEmailId || pending.id,
+                    email: pending.email,
+                    password: pending.codeUrl,
+                    registered: true,
+                    motherPassword: accountPassword,
+                    motherMfaLink: pending.mfaLink,
+                    motherLoginVerified: pending.loginVerified
+                },
+                password: accountPassword,
+                enableMfa: true,
+                resumeExisting: true,
+                flowLabel: '待补 MFA',
+                childSet: activeChildren,
+                logPrefix: `MFA W${workerIndex} ${pending.email}`,
+                registerProxyPick: proxyPick,
+                onStop: () => { aborted = true; }
+            });
+            const finalPassword = String(result.password || accountPassword).trim();
+            const finalMfaLink = String(result.mfaLink || pending.mfaLink || '').trim();
+            if (!isMotherBatchRandomPassword(finalPassword)) {
+                throw new Error('MFA_PENDING_PASSWORD_INVALID 补全结果中的密码格式不符合 12 位字母数字密码');
+            }
+            if (!finalMfaLink) {
+                throw new Error('MFA_PENDING_LINK_MISSING 补全完成但没有保存 MFA 链接');
+            }
+            if (!result.freshLoginVerified) {
+                throw new Error('MFA_PENDING_LOGIN_NOT_VERIFIED 补全完成但全新登录验登未通过');
+            }
+            const marked = Boolean(result.usageLimitMarked);
+            const rawLimitType = String(result.usageLimitType || pending.usageLimitType || '').trim().toLowerCase();
+            const limitType = rawLimitType || (!marked ? 'monthly' : 'weekly');
+            await store.markMfaPendingAccountResult({
+                id: pending.id,
+                sourcePoolEmailId: pending.sourcePoolEmailId,
+                password: finalPassword,
+                mfaLink: finalMfaLink,
+                loginVerified: true,
+                usageLimitType: limitType,
+                usageLimitMarked: marked
+            });
+            successCount += 1;
+            consecutiveFailureCount = 0;
+            results.push({
+                id: pending.id,
+                email: pending.email,
+                success: true,
+                loginVerified: true,
+                usageLimitType: limitType,
+                resultPath: result.resultPath || ''
+            });
+            await updateProgress(`待补 MFA 成功 ${pending.email}：已完成 MFA 和全新登录验登`);
+        } catch (error) {
+            lastError = error.message || String(error || '');
+            const partial = error.result || null;
+            if (isMotherBatchRegisteredButUnverifiedResult(partial, pending.password, { enableMfa: true })) {
+                const finalPassword = String(partial.password || pending.password || '').trim();
+                const finalMfaLink = String(partial.mfaLink || partial.mfa_link || pending.mfaLink || '').trim();
+                if (finalMfaLink && isMotherBatchRandomPassword(finalPassword)) {
+                    await store.markMfaPendingAccountResult({
+                        id: pending.id,
+                        sourcePoolEmailId: pending.sourcePoolEmailId,
+                        password: finalPassword,
+                        mfaLink: finalMfaLink,
+                        loginVerified: false,
+                        usageLimitType: pending.usageLimitType || '',
+                        usageLimitMarked: false
+                    });
+                    unverifiedCount += 1;
+                    consecutiveFailureCount = 0;
+                    results.push({
+                        id: pending.id,
+                        email: pending.email,
+                        success: false,
+                        unverified: true,
+                        error: lastError
+                    });
+                    await updateProgress(`补 MFA 完成但验登失败 ${pending.email}：已转入未验登号池`);
+                } else {
+                    failedCount += 1;
+                    consecutiveFailureCount += 1;
+                    await store.markMfaPendingAccountFailure({ id: pending.id, error: lastError });
+                }
+            } else {
+                failedCount += 1;
+                consecutiveFailureCount += 1;
+                await store.markMfaPendingAccountFailure({ id: pending.id, error: lastError });
+                results.push({
+                    id: pending.id,
+                    email: pending.email,
+                    success: false,
+                    error: lastError
+                });
+                await updateProgress(`补 MFA 失败 ${pending.email}：${lastError}`, null, 'running');
+            }
+            if (consecutiveFailureCount >= maxConsecutiveFailures && !aborted) {
+                consecutiveFailureStop = true;
+                aborted = true;
+                const stopMessage = `待补 MFA 连续失败 ${consecutiveFailureCount}/${maxConsecutiveFailures} 次，已自动停止；最后错误：${lastError.slice(0, 160)}`;
+                await updateProgress(stopMessage, null, 'running');
+                for (const child of Array.from(activeChildren)) {
+                    try { child.kill('SIGTERM'); } catch (_) { }
+                }
+            }
+        } finally {
+            releaseProxyState(proxyPick);
+            if (proxyPick) {
+                await releaseMotherBatchRegisterProxy(proxyPick);
+            }
+            activeSlots.delete(activeSlotKey);
+            activeCount = Math.max(0, activeCount - 1);
+        }
+    };
+
+    registerAdminGenerationStop(task.jobKey, () => {
+        aborted = true;
+        for (const child of Array.from(activeChildren)) {
+            try { child.kill('SIGTERM'); } catch (_) { }
+        }
+    });
+    activeMfaPendingCompletionJob = {
+        jobKey: task.jobKey,
+        stop: () => {
+            aborted = true;
+            requestAdminGenerationStop(task.jobKey);
+        }
+    };
+
+    (async () => {
+        try {
+            await updateProgress(`待补 MFA 任务已启动：${targetCount} 个账号，并发 ${concurrency}`);
+            let cursor = 0;
+            const worker = async (workerIndex) => {
+                while (!aborted) {
+                    const index = cursor++;
+                    if (index >= usableRows.length) return;
+                    await runOne(usableRows[index], workerIndex);
+                }
+            };
+            await Promise.all(Array.from({ length: concurrency }, (_, index) => worker(index + 1)));
+            const completed = successCount + unverifiedCount + failedCount;
+            const finalStatus = aborted && completed === 0 ? 'failed' : (completed > 0 ? 'success' : 'failed');
+            const finalMessage = aborted
+                ? (consecutiveFailureStop
+                    ? `待补 MFA 已因连续 ${consecutiveFailureCount}/${maxConsecutiveFailures} 次失败停止：成功 ${successCount}，转未验登 ${unverifiedCount}，失败 ${failedCount}`
+                    : `待补 MFA 已停止：成功 ${successCount}，转未验登 ${unverifiedCount}，失败 ${failedCount}`)
+                : `待补 MFA 完成：成功 ${successCount}，转未验登 ${unverifiedCount}，失败 ${failedCount}`;
+            await updateProgress(finalMessage, 100, finalStatus);
+        } catch (error) {
+            lastError = error.message || String(error || '');
+            await updateProgress(`待补 MFA 任务异常：${lastError}`, 100, 'failed');
+        } finally {
+            unregisterAdminGenerationStop(task.jobKey);
+            if (activeMfaPendingCompletionJob?.jobKey === task.jobKey) {
+                activeMfaPendingCompletionJob = null;
+            }
+        }
+    })().catch((error) => {
+        console.error(`[MFA Pending ${task.jobKey}] background loop crashed:`, error);
+    });
+
+    return {
+        task,
+        targetCount,
+        concurrency,
+        skipped: Math.max(0, requestedIds.length - usableRows.length)
+    };
+}
+
+
+async function startUnverifiedReverifyTask(options = {}) {
+    const requestedIds = normalizeAdminNumericIds(options.ids);
+    if (!requestedIds.length) {
+        throw createAdminRouteError(400, '请先勾选要补验登的未验登账号');
+    }
+    if (activeUnverifiedReverifyJob?.jobKey) {
+        throw createAdminRouteError(409, `已有未验登补验登任务正在运行：${activeUnverifiedReverifyJob.jobKey}`);
+    }
+    const rows = await store.getUnverifiedAccountVerifyCredentials(requestedIds);
+    const usableRows = rows.filter((row) => row && row.email && row.password && row.mfaLink && row.codeUrl);
+    const targetCount = usableRows.length;
+    const initialSkipped = Math.max(0, requestedIds.length - targetCount);
+    if (!targetCount) {
+        throw createAdminRouteError(400, '没有可补验登的未验登账号；需要账号仍在未验登号池，且已保存 12 位账号密码、MFA 链接和原邮箱取码 URL');
+    }
+    const concurrency = Math.max(
+        1,
+        Math.min(
+            10,
+            Math.floor(Number(options.concurrency || 1) || 1),
+            targetCount
+        )
+    );
+    const task = await store.createTaskLog({
+        tokenPreview: 'UNVERIFIED_REVERIFY',
+        cdkCode: `UNVERIFIED_REVERIFY:${targetCount}:W${concurrency}`,
+        status: 'running',
+        message: `未验登补验登任务准备启动（${targetCount} 个，并发 ${concurrency}）`,
+        progress: 1
+    });
+
+    let aborted = false;
+    let attemptCount = 0;
+    let successCount = 0;
+    let failedCount = 0;
+    let skipped = initialSkipped;
+    let activeCount = 0;
+    let consecutiveFailureCount = 0;
+    const maxConsecutiveFailures = Math.max(
+        1,
+        Math.min(100, Number(process.env.UNVERIFIED_REVERIFY_MAX_CONSECUTIVE_FAILURES || 30) || 30)
+    );
+    let consecutiveFailureStop = false;
+    let lastError = '';
+    const results = [];
+    const activeChildren = new Set();
+    const activeSlots = new Map();
+    const proxyState = {
+        usedExitIps: new Map(),
+        activeExitIps: new Map(),
+        coolingExitIps: new Map()
+    };
+    const taskStartedAtMs = Date.now();
+
+    const buildSummary = () => ({
+        kind: 'unverified_reverify',
+        targetCount,
+        requestedCount: requestedIds.length,
+        concurrency,
+        attemptCount,
+        successCount,
+        failedCount,
+        skipped,
+        activeCount,
+        consecutiveFailureCount,
+        maxConsecutiveFailures,
+        consecutiveFailureStop,
+        aborted,
+        lastError,
+        stats: {
+            elapsedSeconds: Math.max(0, Math.floor((Date.now() - taskStartedAtMs) / 1000)),
+            total: {
+                target: targetCount,
+                requested: requestedIds.length,
+                attempted: attemptCount,
+                completed: successCount + failedCount + Math.max(0, skipped - initialSkipped),
+                success: successCount,
+                failed: failedCount,
+                skipped,
+                active: activeCount
+            },
+            activeSlots: Array.from(activeSlots.values())
+        },
+        activeSlots: Array.from(activeSlots.values()),
+        results
+    });
+    const updateProgress = async (message, progress = null, status = 'running') => {
+        const completed = successCount + failedCount + Math.max(0, skipped - initialSkipped);
+        const computed = progress == null
+            ? (targetCount > 0 ? Math.max(1, Math.min(99, Math.round((completed / targetCount) * 100))) : 100)
+            : Math.max(0, Math.min(100, Number(progress) || 0));
+        const summary = buildSummary();
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
+        await store.updateTaskLog(task.jobKey, {
+            status,
+            message: String(message || '').slice(0, 255),
+            progress: computed,
+            rawOutput: JSON.stringify(summary)
+        }).catch(() => { });
+        broadcastToTask(task.jobKey, {
+            jobKey: task.jobKey,
+            status,
+            message,
+            progress: computed,
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
+        });
+    };
+    const releaseProxyState = (proxyPick) => {
+        const exitIpKey = normalizeMotherBatchProxyExitIp(proxyPick?.proxyExitIpKey || proxyPick?.proxyExitIp || '');
+        if (exitIpKey) {
+            proxyState.activeExitIps.delete(exitIpKey);
+        }
+    };
+    const runOne = async (candidate, workerIndex) => {
+        if (aborted) return;
+        const pending = await store.reserveUnverifiedAccountForVerify(
+            candidate.id,
+            `${task.jobKey}:W${workerIndex}:${candidate.id}`
+        );
+        if (!pending) {
+            skipped += 1;
+            await updateProgress(`worker ${workerIndex} 跳过未验登账号 #${candidate.id}：已被其他任务占用或不再满足补验登条件`);
+            return;
+        }
+        attemptCount += 1;
+        activeCount += 1;
+        const activeSlotKey = Number(pending.id || 0) || `${workerIndex}:${attemptCount}`;
+        activeSlots.set(activeSlotKey, {
+            id: pending.id,
+            sourcePoolEmailId: pending.sourcePoolEmailId,
+            email: pending.email,
+            workerIndex,
+            attemptNo: attemptCount,
+            startedAt: new Date().toISOString(),
+            flowStage: 'fresh_login_verify'
+        });
+        await updateProgress(`worker ${workerIndex} 正在补验登 ${pending.email}：使用已保存密码/MFA 直接全新登录验登`);
+        let proxyPick = null;
+        let accountPassword = String(pending.password || '').trim();
+        let mfaLink = String(pending.mfaLink || '').trim();
+        let codeUrl = String(pending.codeUrl || '').trim();
+        try {
+            if (!isMotherBatchRandomPassword(accountPassword)) {
+                throw new Error('UNVERIFIED_REVERIFY_PASSWORD_UNKNOWN 当前账号没有可验证的 12 位账号密码，暂不自动处理');
+            }
+            if (!hasMotherBatchMfaLink(mfaLink)) {
+                throw new Error('UNVERIFIED_REVERIFY_MFA_LINK_MISSING 当前账号没有可用 MFA 链接，暂不自动处理');
+            }
+            if (!codeUrl) {
+                throw new Error('UNVERIFIED_REVERIFY_CODE_URL_MISSING 当前账号缺少原邮箱取码 URL，无法处理登录邮箱验证码');
+            }
+            proxyPick = await reserveMotherBatchRegisterProxyForSlot({
+                task,
+                ownerKey: `${task.jobKey}:W${workerIndex}:${pending.id}`,
+                logPrefix: `未验登 W${workerIndex} ${pending.email}`,
+                proxyExitIpState: {
+                    usedExitIps: proxyState.usedExitIps,
+                    activeExitIps: proxyState.activeExitIps,
+                    cooldownExitIps: proxyState.coolingExitIps
+                }
+            });
+            if (!proxyPick.proxy && proxyPick.proxyPoolSize > 0) {
+                throw new Error(`NO_AVAILABLE_REGISTER_PROXY ${proxyPick.unavailableReason || '注册代理池暂无可用代理'}`);
+            }
+            const result = await runMotherBatchRegisterSingle({
+                task,
+                slot: {
+                    id: pending.sourcePoolEmailId || pending.id,
+                    email: pending.email,
+                    password: codeUrl,
+                    registered: true,
+                    motherPassword: accountPassword,
+                    motherMfaLink: mfaLink,
+                    motherLoginVerified: false
+                },
+                password: accountPassword,
+                enableMfa: true,
+                resumeExisting: true,
+                flowLabel: '未验登补验登',
+                childSet: activeChildren,
+                logPrefix: `未验登 W${workerIndex} ${pending.email}`,
+                registerProxyPick: proxyPick,
+                onStop: () => { aborted = true; }
+            });
+            const finalPassword = String(result.password || accountPassword).trim();
+            const finalMfaLink = String(result.mfaLink || mfaLink || '').trim();
+            if (!isMotherBatchRandomPassword(finalPassword)) {
+                throw new Error('UNVERIFIED_REVERIFY_PASSWORD_INVALID 补验登结果中的密码格式不符合 12 位字母数字密码');
+            }
+            if (!hasMotherBatchMfaLink(finalMfaLink)) {
+                throw new Error('UNVERIFIED_REVERIFY_MFA_LINK_INVALID 补验登结果中没有可用 MFA 链接');
+            }
+            if (!result.freshLoginVerified) {
+                throw new Error('UNVERIFIED_REVERIFY_LOGIN_NOT_VERIFIED 全新登录验登未通过');
+            }
+            const moved = await store.moveUnverifiedAccountToSubPoolAfterVerify({
+                id: pending.id,
+                sourcePoolEmailId: pending.sourcePoolEmailId,
+                email: pending.email,
+                password: finalPassword,
+                mfaLink: finalMfaLink
+            });
+            if (!moved) {
+                throw new Error('UNVERIFIED_REVERIFY_MOVE_TO_SUB_FAILED 验登通过，但写入月限号池失败');
+            }
+            successCount += 1;
+            consecutiveFailureCount = 0;
+            results.push({
+                id: pending.id,
+                sourcePoolEmailId: pending.sourcePoolEmailId,
+                email: pending.email,
+                success: true,
+                loginVerified: true,
+                movedTo: 'sub_account_pool',
+                resultPath: result.resultPath || ''
+            });
+            await updateProgress(`未验登补验登成功 ${pending.email}：已转入月限号池`);
+        } catch (error) {
+            const initialError = redactMotherBatchLog(error.message || String(error || ''));
+            lastError = initialError;
+            if (isUnverifiedReverifyPasswordRejected(initialError)) {
+                const historicalCandidates = listUnverifiedReverifyHistoricalPasswordCandidates(pending.email, accountPassword, { limit: 3 });
+                if (historicalCandidates.length) {
+                    logTask(
+                        task.jobKey,
+                        `[未验登 W${workerIndex} ${redactMotherBatchLog(pending.email)}] 当前保存密码被登录接口拒绝，发现 ${historicalCandidates.length} 个历史有效密码候选，开始回退补验登。`,
+                        'warn'
+                    );
+                }
+                for (const candidate of historicalCandidates) {
+                    if (aborted) break;
+                    try {
+                        activeSlots.set(activeSlotKey, {
+                            id: pending.id,
+                            sourcePoolEmailId: pending.sourcePoolEmailId,
+                            email: pending.email,
+                            workerIndex,
+                            attemptNo: attemptCount,
+                            startedAt: new Date().toISOString(),
+                            flowStage: 'fresh_login_verify_historical_password'
+                        });
+                        logTask(
+                            task.jobKey,
+                            `[未验登 W${workerIndex} ${redactMotherBatchLog(pending.email)}] 尝试历史密码候选（${redactMotherBatchLog(path.basename(candidate.filePath || 'unknown'))}，${candidate.detail || 'confirmed'}）。`,
+                            'warn'
+                        );
+                        const fallbackResult = await runMotherBatchRegisterSingle({
+                            task,
+                            slot: {
+                                id: pending.sourcePoolEmailId || pending.id,
+                                email: pending.email,
+                                password: codeUrl,
+                                registered: true,
+                                motherPassword: candidate.password,
+                                motherMfaLink: mfaLink,
+                                motherLoginVerified: false
+                            },
+                            password: candidate.password,
+                            enableMfa: true,
+                            resumeExisting: true,
+                            flowLabel: '未验登补验登（历史密码候选）',
+                            childSet: activeChildren,
+                            logPrefix: `未验登 W${workerIndex} ${pending.email}`,
+                            registerProxyPick: proxyPick,
+                            onStop: () => { aborted = true; }
+                        });
+                        const recoveredPassword = String(fallbackResult.password || candidate.password || '').trim();
+                        const recoveredMfaLink = String(fallbackResult.mfaLink || mfaLink || '').trim();
+                        if (!fallbackResult.freshLoginVerified) {
+                            throw new Error('UNVERIFIED_REVERIFY_HISTORICAL_LOGIN_NOT_VERIFIED 历史密码候选未通过全新登录验登');
+                        }
+                        const moved = await store.moveUnverifiedAccountToSubPoolAfterVerify({
+                            id: pending.id,
+                            sourcePoolEmailId: pending.sourcePoolEmailId,
+                            email: pending.email,
+                            password: recoveredPassword,
+                            mfaLink: recoveredMfaLink
+                        });
+                        if (!moved) {
+                            throw new Error('UNVERIFIED_REVERIFY_MOVE_TO_SUB_FAILED 历史密码候选验登通过，但写入月限号池失败');
+                        }
+                        successCount += 1;
+                        consecutiveFailureCount = 0;
+                        results.push({
+                            id: pending.id,
+                            sourcePoolEmailId: pending.sourcePoolEmailId,
+                            email: pending.email,
+                            success: true,
+                            loginVerified: true,
+                            movedTo: 'sub_account_pool',
+                            recoveredWithHistoricalPassword: true,
+                            resultPath: fallbackResult.resultPath || ''
+                        });
+                        await updateProgress(`未验登补验登成功 ${pending.email}：当前保存密码失效，已用历史有效密码候选验登并转入月限号池`);
+                        return;
+                    } catch (fallbackError) {
+                        const fallbackMessage = redactMotherBatchLog(fallbackError.message || String(fallbackError || ''));
+                        lastError = `${initialError}; 历史密码候选失败：${fallbackMessage}`.slice(0, 4000);
+                        logTask(
+                            task.jobKey,
+                            `[未验登 W${workerIndex} ${redactMotherBatchLog(pending.email)}] 历史密码候选补验登失败：${fallbackMessage}`,
+                            'warn'
+                        );
+                    }
+                }
+            }
+            failedCount += 1;
+            consecutiveFailureCount += 1;
+            await store.markUnverifiedAccountVerifyFailure({ id: pending.id, error: lastError }).catch(() => { });
+            results.push({
+                id: pending.id,
+                sourcePoolEmailId: pending.sourcePoolEmailId,
+                email: pending.email,
+                success: false,
+                error: lastError,
+                resultPath: error.resultPath || ''
+            });
+            await updateProgress(`未验登补验登失败 ${pending.email}：${lastError}`, null, 'running');
+            if (consecutiveFailureCount >= maxConsecutiveFailures && !aborted) {
+                consecutiveFailureStop = true;
+                aborted = true;
+                const stopMessage = `未验登补验登连续失败 ${consecutiveFailureCount}/${maxConsecutiveFailures} 次，已自动停止；最后错误：${lastError.slice(0, 160)}`;
+                await updateProgress(stopMessage, null, 'running');
+                for (const child of Array.from(activeChildren)) {
+                    try { child.kill('SIGTERM'); } catch (_) { }
+                }
+            }
+        } finally {
+            releaseProxyState(proxyPick);
+            if (proxyPick) {
+                await releaseMotherBatchRegisterProxy(proxyPick);
+            }
+            activeSlots.delete(activeSlotKey);
+            activeCount = Math.max(0, activeCount - 1);
+        }
+    };
+
+    registerAdminGenerationStop(task.jobKey, () => {
+        aborted = true;
+        for (const child of Array.from(activeChildren)) {
+            try { child.kill('SIGTERM'); } catch (_) { }
+        }
+    });
+    activeUnverifiedReverifyJob = {
+        jobKey: task.jobKey,
+        stop: () => {
+            aborted = true;
+            requestAdminGenerationStop(task.jobKey);
+        }
+    };
+
+    (async () => {
+        try {
+            await updateProgress(`未验登补验登任务已启动：${targetCount} 个账号，并发 ${concurrency}${initialSkipped ? `，跳过 ${initialSkipped} 个不可补验登账号` : ''}`);
+            let cursor = 0;
+            const worker = async (workerIndex) => {
+                while (!aborted) {
+                    const index = cursor++;
+                    if (index >= usableRows.length) return;
+                    await runOne(usableRows[index], workerIndex);
+                }
+            };
+            await Promise.all(Array.from({ length: concurrency }, (_, index) => worker(index + 1)));
+            const finalStatus = aborted ? 'maintenance' : (successCount > 0 ? 'success' : 'failed');
+            const finalMessage = aborted
+                ? (consecutiveFailureStop
+                    ? `未验登补验登已因连续 ${consecutiveFailureCount}/${maxConsecutiveFailures} 次失败停止：成功 ${successCount}，失败 ${failedCount}，跳过 ${skipped}`
+                    : `未验登补验登已停止：成功 ${successCount}，失败 ${failedCount}，跳过 ${skipped}`)
+                : `未验登补验登完成：成功 ${successCount}，失败 ${failedCount}${skipped ? `，跳过 ${skipped}` : ''}`;
+            await updateProgress(finalMessage, 100, finalStatus);
+        } catch (error) {
+            lastError = redactMotherBatchLog(error.message || String(error || ''));
+            await updateProgress(`未验登补验登任务异常：${lastError}`, 100, 'failed');
+        } finally {
+            unregisterAdminGenerationStop(task.jobKey);
+            if (activeUnverifiedReverifyJob?.jobKey === task.jobKey) {
+                activeUnverifiedReverifyJob = null;
+            }
+        }
+    })().catch((error) => {
+        console.error(`[Unverified Reverify ${task.jobKey}] background loop crashed:`, error);
+    });
+
+    return {
+        task,
+        targetCount,
+        concurrency,
+        skipped: initialSkipped
+    };
+}
+
+app.get('/api/admin/mfa-pending-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const base = normalizeAdminAccountListOptions(req.query || {});
+        const result = await store.listMfaPendingAccounts({
+            ...base,
+            flowStage: String(req.query?.flowStage || req.query?.flow_stage || '').trim()
+        });
+        return sendAccountPoolListResponse(res, result, base);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/mfa-pending-accounts/start', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        if (activeMfaPendingCompletionJob?.jobKey) {
+            return res.status(409).json({
+                success: false,
+                jobKey: activeMfaPendingCompletionJob.jobKey,
+                message: '已有待补 MFA 任务正在运行'
+            });
+        }
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要补全的账号' });
+        }
+        const concurrency = Math.max(1, Math.min(10, Math.floor(Number(req.body?.concurrency || 1) || 1)));
+        const launched = await startMfaPendingCompletionTask({ ids, concurrency });
+        res.json({
+            success: true,
+            jobKey: launched.task.jobKey,
+            targetCount: launched.targetCount,
+            concurrency: launched.concurrency,
+            skipped: launched.skipped,
+            message: `待补 MFA 后台任务已启动：${launched.targetCount} 个账号，并发 ${launched.concurrency}${launched.skipped ? `，跳过 ${launched.skipped} 个已不在待处理池的账号` : ''}`
+        });
+    } catch (error) {
+        const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
+        res.status(statusCode).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/api/admin/mfa-pending-accounts/active', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        let jobKey = String(activeMfaPendingCompletionJob?.jobKey || '').trim();
+        let task = jobKey ? await store.getTaskStatus(jobKey).catch(() => null) : null;
+        if (!task || TERMINAL_TASK_STATUSES.has(String(task.status || ''))) {
+            const latest = await store.getLatestMfaPendingCompletionTask({ runningOnly: true }).catch(() => null);
+            if (latest?.job_key || latest?.jobKey) {
+                jobKey = String(latest.job_key || latest.jobKey || '').trim();
+                task = latest;
+            }
+        }
+        if (!jobKey || !task || String(task.status || '') !== 'running') {
+            return res.json({ success: true, active: false, message: '当前没有运行中的待补 MFA 任务' });
+        }
+        const summary = parseTaskSummaryByKind(task, 'mfa_pending_complete');
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
+        return res.json({
+            success: true,
+            active: true,
+            jobKey,
+            canStop: activeMfaPendingCompletionJob?.jobKey === jobKey,
+            status: task.status || 'running',
+            message: task.message || '待补 MFA 任务运行中',
+            progress: Number(task.progress || 0),
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/mfa-pending-accounts/stop', authenticateAdmin, async (req, res) => {
+    try {
+        const jobKey = String(req.body?.jobKey || activeMfaPendingCompletionJob?.jobKey || '').trim();
+        if (!jobKey) {
+            return res.json({ success: true, stopped: 0, message: '当前没有运行中的待补 MFA 任务' });
+        }
+        const ok = requestAdminGenerationStop(jobKey);
+        if (activeMfaPendingCompletionJob?.jobKey === jobKey && typeof activeMfaPendingCompletionJob.stop === 'function') {
+            activeMfaPendingCompletionJob.stop();
+        }
+        res.json({
+            success: true,
+            stopped: ok ? 1 : 0,
+            jobKey,
+            message: ok ? '已发送停止待补 MFA 任务指令' : '未找到运行中的待补 MFA 任务'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.delete('/api/admin/mfa-pending-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要移除的待补 MFA 账号' });
+        }
+        const result = await store.deleteMfaPendingAccounts(ids);
+        res.json({
+            success: true,
+            ...result,
+            message: result.deleted > 0
+                ? `已移除 ${result.deleted} 个待补 MFA 账号`
+                : '没有匹配到可移除的待补 MFA 账号'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
 app.post('/api/admin/pool-emails/mother-batch-register', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
@@ -8933,7 +9894,7 @@ app.post('/api/admin/pool-emails/mother-batch-export', authenticateAdmin, async 
         if (!ids.length) {
             return res.status(400).json({
                 success: false,
-                message: '请先勾选要导出的母号账号'
+                message: '请先勾选要导出的周限账号'
             });
         }
         const rows = await store.listMotherBatchCredentialExportRows(ids);
@@ -8945,7 +9906,7 @@ app.post('/api/admin/pool-emails/mother-batch-export', authenticateAdmin, async 
         }
         const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
         const markedCount = await store.markMotherBatchCredentialsExported(rows.map((row) => row.id));
-        const fileName = `母号邮箱-密码-MFA可空_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
+        const fileName = `周限账号邮箱-密码-MFA可空_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
         const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
         res.setHeader('X-PPlus-Exported-Count', String(rows.length));
         res.setHeader('X-PPlus-Requested-Count', String(ids.length));
@@ -8978,19 +9939,19 @@ app.post('/api/admin/mother-accounts/export', authenticateAdmin, async (req, res
         if (!ids.length) {
             return res.status(400).json({
                 success: false,
-                message: '请先勾选要导出的母号账号'
+                message: '请先勾选要导出的周限账号'
             });
         }
         const rows = await store.listMotherAccountCredentialExportRows(ids);
         if (!rows.length) {
             return res.status(400).json({
                 success: false,
-                message: '选中的账号里没有可导出的母号；需要周额度账号已完成随机密码、MFA，并通过全新登录验证'
+                message: '选中的账号里没有可导出的母号；需要周限账号已完成随机密码、MFA，并通过全新登录验证'
             });
         }
         const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
         const markedCount = await store.markMotherAccountCredentialsExported(rows.map((row) => row.id));
-        const fileName = `母号邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
+        const fileName = `周限账号邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
         const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
         res.setHeader('X-PPlus-Exported-Count', String(rows.length));
         res.setHeader('X-PPlus-Requested-Count', String(ids.length));
@@ -9011,15 +9972,15 @@ app.delete('/api/admin/mother-accounts', authenticateAdmin, async (req, res) => 
             ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
             : [];
         if (!ids.length) {
-            return res.status(400).json({ success: false, message: '请先勾选要删除的母号账号' });
+            return res.status(400).json({ success: false, message: '请先勾选要删除的周限账号' });
         }
         const result = await store.deleteMotherAccounts(ids);
         res.json({
             success: true,
             ...result,
             message: result.deleted > 0
-                ? `已删除 ${result.deleted} 个母号账号`
-                : '没有匹配到可删除的母号账号'
+                ? `已删除 ${result.deleted} 个周限账号`
+                : '没有匹配到可删除的周限账号'
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -9046,19 +10007,19 @@ app.post('/api/admin/sub-accounts/export', authenticateAdmin, async (req, res) =
         if (!ids.length) {
             return res.status(400).json({
                 success: false,
-                message: '请先勾选要导出的子号账号'
+                message: '请先勾选要导出的月限账号'
             });
         }
         const rows = await store.listSubAccountCredentialExportRows(ids);
         if (!rows.length) {
             return res.status(400).json({
                 success: false,
-                message: '选中的账号里没有可导出的子号；需要月额度账号已完成随机密码、MFA，并通过全新登录验证'
+                message: '选中的账号里没有可导出的月限账号；需要月限账号已完成随机密码、MFA，并通过全新登录验证'
             });
         }
         const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
         const markedCount = await store.markSubAccountCredentialsExported(rows.map((row) => row.id));
-        const fileName = `子号邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
+        const fileName = `月限账号邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
         const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
         res.setHeader('X-PPlus-Exported-Count', String(rows.length));
         res.setHeader('X-PPlus-Requested-Count', String(ids.length));
@@ -9112,19 +10073,19 @@ app.post('/api/admin/sub-accounts/sub2api-export', authenticateAdmin, async (req
         if (!ids.length && !exportAll) {
             return res.status(400).json({
                 success: false,
-                message: '请先勾选要导出的已提交 Sub2 子号，或选择导出全部已提交'
+                message: '请先勾选要导出的已提交 Sub2 月限账号，或选择导出全部已提交'
             });
         }
         const rows = await store.listSubAccountSub2apiSubmittedExportRows(ids, { all: exportAll });
         if (!rows.length) {
             return res.status(400).json({
                 success: false,
-                message: '没有可导出的已提交 Sub2 子号'
+                message: '没有可导出的已提交 Sub2 月限账号'
             });
         }
         sendSub2SubmittedAccountExport(res, rows, {
             requestedCount: exportAll ? rows.length : ids.length,
-            label: '子号'
+            label: '月限账号'
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -9136,7 +10097,7 @@ app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req
         await ensureStoreReady();
         const ids = normalizeAdminNumericIds(req.body?.ids);
         if (!ids.length) {
-            return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的子号账号' });
+            return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的月限账号' });
         }
         const rows = await store.listSubAccountCredentialExportRows(ids);
         const launched = await startSub2ApiSubmitTask({
@@ -9154,7 +10115,7 @@ app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req
             skipped: launched.skipped,
             targetCount: launched.targetCount,
             oauthMode: launched.oauthMode,
-            message: `Sub2API 后台提交任务已启动：子号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
+            message: `Sub2API 后台提交任务已启动：月限账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
         });
     } catch (error) {
         const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
@@ -9169,15 +10130,15 @@ app.delete('/api/admin/sub-accounts', authenticateAdmin, async (req, res) => {
             ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
             : [];
         if (!ids.length) {
-            return res.status(400).json({ success: false, message: '请先勾选要删除的子号账号' });
+            return res.status(400).json({ success: false, message: '请先勾选要删除的月限账号' });
         }
         const result = await store.deleteSubAccounts(ids);
         res.json({
             success: true,
             ...result,
             message: result.deleted > 0
-                ? `已删除 ${result.deleted} 个子号账号`
-                : '没有匹配到可删除的子号账号'
+                ? `已删除 ${result.deleted} 个月限账号`
+                : '没有匹配到可删除的月限账号'
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -9239,6 +10200,7 @@ function normalizeSub2ApiSubmitSourceType(value) {
     const raw = String(value || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
     if (['unverified', 'unverified_account', 'unverified_accounts'].includes(raw)) return 'unverified';
     if (['unknown', 'unknown_account', 'unknown_accounts'].includes(raw)) return 'unknown';
+    if (['sub2', 'sub2_account', 'sub2_accounts', 'sub2_pool', 'sub2_account_pool'].includes(raw)) return 'sub2';
     return 'sub';
 }
 
@@ -9246,7 +10208,8 @@ function getSub2ApiSubmitSourceLabel(sourceType) {
     const normalized = normalizeSub2ApiSubmitSourceType(sourceType);
     if (normalized === 'unverified') return '未验登账号';
     if (normalized === 'unknown') return '未知号池账号';
-    return '子号账号';
+    if (normalized === 'sub2') return 'Sub2号池账号';
+    return '月限账号';
 }
 
 function getSub2ApiSubmitEmptyMessage(sourceType) {
@@ -9257,7 +10220,10 @@ function getSub2ApiSubmitEmptyMessage(sourceType) {
     if (normalized === 'unknown') {
         return '选中的账号里没有可提交的未知号池账号；需要账号已完成密码、MFA，并通过全新登录验证';
     }
-    return '选中的账号里没有可提交的子号；需要账号已完成密码、MFA，并通过全新登录验证';
+    if (normalized === 'sub2') {
+        return '选中的账号里没有可补登的 Sub2 号池账号；需要账号保存了密码和 MFA';
+    }
+    return '选中的账号里没有可提交的月限账号；需要账号已完成密码、MFA，并通过全新登录验证';
 }
 
 function parseTaskSummaryByKind(task = {}, kind = '') {
@@ -9573,6 +10539,8 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
                             await store.markUnverifiedAccountSub2apiResult(row.id, metadata);
                         } else if (normalizedSourceType === 'unknown') {
                             await store.markUnknownAccountSub2apiResult(row.id, metadata);
+                        } else if (normalizedSourceType === 'sub2') {
+                            await store.markSub2AccountSub2apiResult(row.id, metadata);
                         } else {
                             await store.markSubAccountSub2apiResult(row.id, metadata);
                         }
@@ -9587,6 +10555,8 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
                         await store.markUnverifiedAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
                     } else if (normalizedSourceType === 'unknown') {
                         await store.markUnknownAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
+                    } else if (normalizedSourceType === 'sub2') {
+                        await store.markSub2AccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
                     } else {
                         await store.markSubAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
                     }
@@ -9635,6 +10605,91 @@ app.get('/api/admin/unverified-accounts', authenticateAdmin, async (req, res) =>
         const options = normalizeAdminAccountListOptions(req.query || {});
         const result = await store.listUnverifiedAccounts(options);
         return sendAccountPoolListResponse(res, result, options);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+
+app.post('/api/admin/unverified-accounts/reverify-start', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        if (activeUnverifiedReverifyJob?.jobKey) {
+            return res.status(409).json({
+                success: false,
+                jobKey: activeUnverifiedReverifyJob.jobKey,
+                message: '已有未验登补验登任务正在运行'
+            });
+        }
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要补验登的未验登账号' });
+        }
+        const concurrency = Math.max(1, Math.min(10, Math.floor(Number(req.body?.concurrency || 1) || 1)));
+        const launched = await startUnverifiedReverifyTask({ ids, concurrency });
+        res.json({
+            success: true,
+            jobKey: launched.task.jobKey,
+            targetCount: launched.targetCount,
+            concurrency: launched.concurrency,
+            skipped: launched.skipped,
+            message: `未验登补验登后台任务已启动：${launched.targetCount} 个账号，并发 ${launched.concurrency}${launched.skipped ? `，跳过 ${launched.skipped} 个不可补验登账号` : ''}`
+        });
+    } catch (error) {
+        const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
+        res.status(statusCode).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/api/admin/unverified-accounts/reverify-active', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        let jobKey = String(activeUnverifiedReverifyJob?.jobKey || '').trim();
+        let task = jobKey ? await store.getTaskStatus(jobKey).catch(() => null) : null;
+        if (!task || TERMINAL_TASK_STATUSES.has(String(task.status || ''))) {
+            const latest = await store.getLatestUnverifiedReverifyTask({ runningOnly: true }).catch(() => null);
+            if (latest?.job_key || latest?.jobKey) {
+                jobKey = String(latest.job_key || latest.jobKey || '').trim();
+                task = latest;
+            }
+        }
+        if (!jobKey || !task || String(task.status || '') !== 'running') {
+            return res.json({ success: true, active: false, message: '当前没有运行中的未验登补验登任务' });
+        }
+        const summary = parseTaskSummaryByKind(task, 'unverified_reverify');
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
+        return res.json({
+            success: true,
+            active: true,
+            jobKey,
+            canStop: activeUnverifiedReverifyJob?.jobKey === jobKey,
+            status: task.status || 'running',
+            message: task.message || '未验登补验登任务运行中',
+            progress: Number(task.progress || 0),
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/unverified-accounts/reverify-stop', authenticateAdmin, async (req, res) => {
+    try {
+        const jobKey = String(req.body?.jobKey || activeUnverifiedReverifyJob?.jobKey || '').trim();
+        if (!jobKey) {
+            return res.json({ success: true, stopped: 0, message: '当前没有运行中的未验登补验登任务' });
+        }
+        const ok = requestAdminGenerationStop(jobKey);
+        if (activeUnverifiedReverifyJob?.jobKey === jobKey && typeof activeUnverifiedReverifyJob.stop === 'function') {
+            activeUnverifiedReverifyJob.stop();
+        }
+        res.json({
+            success: true,
+            stopped: ok ? 1 : 0,
+            jobKey,
+            message: ok ? '已发送停止未验登补验登任务指令' : '未找到运行中的未验登补验登任务'
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -9802,6 +10857,37 @@ app.get('/api/admin/sub2-accounts', authenticateAdmin, async (req, res) => {
         return sendAccountPoolListResponse(res, result, options);
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/sub2-accounts/sub2api-submit', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要补登/重新授权的 Sub2 账号' });
+        }
+        const rows = await store.listSub2AccountCredentialExportRows(ids, { allowEmptyAll: false });
+        const launched = await startSub2ApiSubmitTask({
+            sourceType: 'sub2',
+            ids,
+            rows,
+            reqBody: { ...(req.body || {}), resubmit: true }
+        });
+        res.json({
+            success: true,
+            jobKey: launched.task.jobKey,
+            sourceType: launched.sourceType,
+            requested: ids.length,
+            matched: rows.length,
+            skipped: launched.skipped,
+            targetCount: launched.targetCount,
+            oauthMode: launched.oauthMode,
+            message: `Sub2号池补登/重新授权后台任务已启动：${launched.targetCount} 个账号${launched.skipped ? `，跳过 ${launched.skipped} 个不可补登账号` : ''}`
+        });
+    } catch (error) {
+        const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
+        res.status(statusCode).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
     }
 });
 

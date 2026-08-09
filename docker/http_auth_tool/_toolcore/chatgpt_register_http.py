@@ -1493,27 +1493,63 @@ async def run_chatgpt_http_register(
                                 }
                             )
                         else:
-                            email_payload = candidate_next_payload
-                            email_continue_url = candidate_email_continue_url
-                            last_known_url = email_continue_url or loaded_password_page_url or last_known_url
-                            password_before_email_otp_completed = True
-                            trace.write(
-                                {
-                                    "ts": _iso_now(),
-                                    "stage": "http_register_password_before_otp_completed",
-                                    "continueUrl": _sanitize_url_for_log(email_continue_url),
-                                    "pageType": password_after_page_type,
-                                    "emailVerificationMode": password_after_mode,
-                                    "hints": _collect_auth_step_hints(email_payload),
-                                }
+                            # 只有「创建密码」提交后明确进入 email-otp/send 才能证明
+                            # 这个随机密码已经写到账号上。passwordless_login 场景下
+                            # /log-in/password + /authorize/continue 可能只是回到邮箱 OTP
+                            # 登录页；这不是注册设置密码，不能再把后续 OTP/MFA 账号
+                            # 归类为“有可验登密码”。
+                            password_next_url = candidate_email_continue_url.lower()
+                            password_reached_email_otp_send = (
+                                "/api/accounts/email-otp/send" in password_next_url
+                                or password_after_page_type == "email_otp_send"
                             )
-                            await _report_http_stage(
-                                stageReporter,
-                                stage="password_submitted",
-                                step_name="密码设置完成，等待邮箱 OTP",
-                                current_url=email_continue_url or last_known_url,
-                                detail="before_email_otp",
+                            password_after_is_login_fallback = (
+                                password_after_mode == "passwordless_login"
+                                or "/log-in/password" in loaded_password_page_url.lower()
                             )
+                            if (not password_reached_email_otp_send) or password_after_is_login_fallback:
+                                password_before_email_otp_fallback_reason = (
+                                    "passwordless_login_existing_account_password_not_set"
+                                    if password_after_is_login_fallback
+                                    else "password_before_otp_not_confirmed_by_email_otp_send"
+                                )
+                                trace.write(
+                                    {
+                                        "ts": _iso_now(),
+                                        "stage": "http_register_password_before_otp_not_applied",
+                                        "reason": password_before_email_otp_fallback_reason,
+                                        "continueUrl": _sanitize_url_for_log(candidate_email_continue_url),
+                                        "passwordPageUrl": _sanitize_url_for_log(loaded_password_page_url),
+                                        "pageType": password_after_page_type,
+                                        "emailVerificationMode": password_after_mode,
+                                        "hints": _collect_auth_step_hints(candidate_next_payload),
+                                    }
+                                )
+                                if candidate_next_payload:
+                                    email_payload = candidate_next_payload
+                                    email_continue_url = candidate_email_continue_url or email_continue_url
+                            else:
+                                email_payload = candidate_next_payload
+                                email_continue_url = candidate_email_continue_url
+                                last_known_url = email_continue_url or loaded_password_page_url or last_known_url
+                                password_before_email_otp_completed = True
+                                trace.write(
+                                    {
+                                        "ts": _iso_now(),
+                                        "stage": "http_register_password_before_otp_completed",
+                                        "continueUrl": _sanitize_url_for_log(email_continue_url),
+                                        "pageType": password_after_page_type,
+                                        "emailVerificationMode": password_after_mode,
+                                        "hints": _collect_auth_step_hints(email_payload),
+                                    }
+                                )
+                                await _report_http_stage(
+                                    stageReporter,
+                                    stage="password_submitted",
+                                    step_name="密码设置完成，等待邮箱 OTP",
+                                    current_url=email_continue_url or last_known_url,
+                                    detail="before_email_otp",
+                                )
 
         if password_before_email_otp_enabled and (not password_before_email_otp_completed):
             if not password_before_email_otp_fallback_reason:

@@ -331,10 +331,16 @@ def get_register_password_step_status(trace_path):
                 elif status and not (200 <= status < 300):
                     last_password_error = f'{stage}:HTTP {status}'
             if stage == 'http_register_password_before_otp_completed':
-                password_ok = True
+                continue_url = str(item.get('continueUrl') or '').strip().lower()
+                page_type = str(item.get('pageType') or '').strip().lower()
+                mode = str(item.get('emailVerificationMode') or '').strip().lower()
+                if ('/api/accounts/email-otp/send' in continue_url or page_type == 'email_otp_send') and mode != 'passwordless_login':
+                    password_ok = True
+                else:
+                    last_password_error = 'password_before_otp_completed_without_email_otp_send'
             if stage == 'http_register_password_before_otp_not_applied':
                 last_password_error = str(item.get('reason') or 'password_before_otp_not_applied')
-        if stage == 'password_submitted' and item.get('detail') == 'before_email_otp' and not skipped_reason:
+        if stage == 'password_submitted' and item.get('detail') == 'before_email_otp' and not skipped_reason and password_ok:
             password_ok = True
     if skipped_reason and not password_request_seen:
         return {'completed': False, 'detail': skipped_reason}
@@ -1761,14 +1767,23 @@ async def main():
             print('__MOTHER_BATCH_RESULT__' + json.dumps(public_result, ensure_ascii=False), flush=True)
             return
 
-        if args.resume_registered and args.resume_password_known and not checkpoint_mfa_secret and not dig_token(state):
+        if args.resume_registered and args.resume_password_known and not checkpoint_mfa_secret:
             try:
-                log('checkpoint storage_state 未直接命中 accessToken，先用已保存密码刷新登录态再开启 MFA。')
+                if dig_token(state):
+                    log('待补 MFA checkpoint 已有登录态，但 OpenAI enroll 要求 recent_auth；先用已保存密码重新登录刷新 recent-auth 后再开启 MFA。')
+                else:
+                    log('checkpoint storage_state 未直接命中 accessToken，先用已保存密码刷新登录态再开启 MFA。')
                 state = await run_recent_login(args, paths)
                 paths['mfa_base_state'] = paths['recent_state']
                 result['recentLoginStatePath'] = str(paths['recent_state'])
+                result['recentAuthRefreshedBeforeMfa'] = True
+                result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                write_json(args.result_path, result)
             except Exception as login_error:
                 log('checkpoint 密码登录刷新失败，继续尝试使用现有 storage_state 开启 MFA: ' + redact(login_error))
+                result['recentAuthRefreshBeforeMfaFailed'] = redact(repr(login_error))
+                result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                write_json(args.result_path, result)
 
         if checkpoint_mfa_secret:
             mfa = {

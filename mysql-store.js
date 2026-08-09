@@ -1237,6 +1237,12 @@ async function ensureLegacyColumns() {
             source_registered_at TIMESTAMP NULL DEFAULT NULL,
             exported TINYINT(1) NOT NULL DEFAULT 0,
             exported_at TIMESTAMP NULL DEFAULT NULL,
+            verify_status VARCHAR(16) NOT NULL DEFAULT 'pending',
+            verify_last_error TEXT NULL,
+            verify_attempt_count INT NOT NULL DEFAULT 0,
+            verify_last_attempt_at TIMESTAMP NULL DEFAULT NULL,
+            verify_locked_by VARCHAR(128) NOT NULL DEFAULT '',
+            verify_locked_at TIMESTAMP NULL DEFAULT NULL,
             is_active TINYINT(1) NOT NULL DEFAULT 1,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -1288,7 +1294,8 @@ async function ensureLegacyColumns() {
             UNIQUE KEY uniq_unverified_account_pool_email (email),
             KEY idx_unverified_account_pool_source (source_pool_email_id),
             KEY idx_unverified_account_pool_source_active (source_pool_email_id, is_active),
-            KEY idx_unverified_account_pool_export (is_active, exported, id)
+            KEY idx_unverified_account_pool_export (is_active, exported, id),
+            KEY idx_unverified_account_pool_verify (is_active, verify_status, verify_locked_at, id)
          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
     );
     await ensureColumn('unverified_account_pool', 'source_pool_email_id', 'BIGINT UNSIGNED NULL DEFAULT NULL');
@@ -1306,6 +1313,12 @@ async function ensureLegacyColumns() {
     await ensureColumn('unverified_account_pool', 'sub2api_account_id', 'VARCHAR(128) NULL');
     await ensureColumn('unverified_account_pool', 'sub2api_last_error', 'TEXT NULL');
     await ensureColumn('unverified_account_pool', 'sub2api_last_attempt_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('unverified_account_pool', 'verify_status', "VARCHAR(16) NOT NULL DEFAULT 'pending'");
+    await ensureColumn('unverified_account_pool', 'verify_last_error', 'TEXT NULL');
+    await ensureColumn('unverified_account_pool', 'verify_attempt_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('unverified_account_pool', 'verify_last_attempt_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('unverified_account_pool', 'verify_locked_by', "VARCHAR(128) NOT NULL DEFAULT ''");
+    await ensureColumn('unverified_account_pool', 'verify_locked_at', 'TIMESTAMP NULL DEFAULT NULL');
     await ensureColumn('unverified_account_pool', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
     await ensureColumn('unverified_account_pool', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
     await ensureColumn('unverified_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
@@ -1313,6 +1326,7 @@ async function ensureLegacyColumns() {
     await ensureIndex('unverified_account_pool', 'idx_unverified_account_pool_source_active', ['source_pool_email_id', 'is_active']);
     await ensureIndex('unverified_account_pool', 'idx_unverified_account_pool_export', ['is_active', 'exported', 'id']);
     await ensureIndex('unverified_account_pool', 'idx_unverified_account_pool_sub2api', ['is_active', 'sub2api_submitted', 'id']);
+    await ensureIndex('unverified_account_pool', 'idx_unverified_account_pool_verify', ['is_active', 'verify_status', 'verify_locked_at', 'id']);
 
     await runExecute(
         `CREATE TABLE IF NOT EXISTS unknown_account_pool (
@@ -1358,6 +1372,61 @@ async function ensureLegacyColumns() {
     await ensureIndex('unknown_account_pool', 'idx_unknown_account_pool_source_active', ['source_pool_email_id', 'is_active']);
     await ensureIndex('unknown_account_pool', 'idx_unknown_account_pool_export', ['is_active', 'exported', 'id']);
     await ensureIndex('unknown_account_pool', 'idx_unknown_account_pool_sub2api', ['is_active', 'sub2api_submitted', 'id']);
+
+    await runExecute(
+        `CREATE TABLE IF NOT EXISTS mfa_pending_account_pool (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            source_pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
+            email VARCHAR(255) NOT NULL,
+            code_url TEXT NULL,
+            source_type VARCHAR(32) NOT NULL DEFAULT 'registered',
+            password VARCHAR(255) NOT NULL DEFAULT '',
+            mfa_link TEXT NULL,
+            usage_limit_type VARCHAR(16) NOT NULL DEFAULT '',
+            usage_limit_marked TINYINT(1) NOT NULL DEFAULT 0,
+            login_verified TINYINT(1) NOT NULL DEFAULT 0,
+            flow_stage VARCHAR(32) NOT NULL DEFAULT 'mfa_required',
+            status VARCHAR(16) NOT NULL DEFAULT 'pending',
+            last_error TEXT NULL,
+            attempt_count INT NOT NULL DEFAULT 0,
+            last_attempt_at TIMESTAMP NULL DEFAULT NULL,
+            locked_by VARCHAR(128) NOT NULL DEFAULT '',
+            locked_at TIMESTAMP NULL DEFAULT NULL,
+            exported TINYINT(1) NOT NULL DEFAULT 0,
+            exported_at TIMESTAMP NULL DEFAULT NULL,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uniq_mfa_pending_account_pool_email (email),
+            KEY idx_mfa_pending_account_pool_source (source_pool_email_id),
+            KEY idx_mfa_pending_account_pool_pick (is_active, status, locked_at, id),
+            KEY idx_mfa_pending_account_pool_stage (is_active, flow_stage, id)
+         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+    );
+    await ensureColumn('mfa_pending_account_pool', 'source_pool_email_id', 'BIGINT UNSIGNED NULL DEFAULT NULL');
+    await ensureColumn('mfa_pending_account_pool', 'email', 'VARCHAR(255) NOT NULL');
+    await ensureColumn('mfa_pending_account_pool', 'code_url', 'TEXT NULL');
+    await ensureColumn('mfa_pending_account_pool', 'source_type', "VARCHAR(32) NOT NULL DEFAULT 'registered'");
+    await ensureColumn('mfa_pending_account_pool', 'password', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('mfa_pending_account_pool', 'mfa_link', 'TEXT NULL');
+    await ensureColumn('mfa_pending_account_pool', 'usage_limit_type', "VARCHAR(16) NOT NULL DEFAULT ''");
+    await ensureColumn('mfa_pending_account_pool', 'usage_limit_marked', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('mfa_pending_account_pool', 'login_verified', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('mfa_pending_account_pool', 'flow_stage', "VARCHAR(32) NOT NULL DEFAULT 'mfa_required'");
+    await ensureColumn('mfa_pending_account_pool', 'status', "VARCHAR(16) NOT NULL DEFAULT 'pending'");
+    await ensureColumn('mfa_pending_account_pool', 'last_error', 'TEXT NULL');
+    await ensureColumn('mfa_pending_account_pool', 'attempt_count', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('mfa_pending_account_pool', 'last_attempt_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('mfa_pending_account_pool', 'locked_by', "VARCHAR(128) NOT NULL DEFAULT ''");
+    await ensureColumn('mfa_pending_account_pool', 'locked_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('mfa_pending_account_pool', 'exported', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('mfa_pending_account_pool', 'exported_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('mfa_pending_account_pool', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('mfa_pending_account_pool', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('mfa_pending_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+    await ensureIndex('mfa_pending_account_pool', 'idx_mfa_pending_account_pool_source', ['source_pool_email_id']);
+    await ensureIndex('mfa_pending_account_pool', 'idx_mfa_pending_account_pool_pick', ['is_active', 'status', 'locked_at', 'id']);
+    await ensureIndex('mfa_pending_account_pool', 'idx_mfa_pending_account_pool_stage', ['is_active', 'flow_stage', 'id']);
 
     await runExecute(
         `CREATE TABLE IF NOT EXISTS sub2_account_pool (
@@ -2002,6 +2071,7 @@ async function ensureReady() {
     await syncMonthlyMotherAccountsToSubPool();
     await syncUnverifiedMotherAccountsToUnverifiedPool();
     await syncUnknownMotherAccountsToUnknownPool();
+    await syncMfaPendingAccountsToPendingPool();
     await migrateExistingSub2apiSubmittedAccountsToSub2Pool();
     await syncProductPlusConfirmedFlags();
     await initializeBaseData();
@@ -4345,6 +4415,20 @@ function buildPoolEmailListWhere(options = {}) {
            )`,
         `NOT EXISTS (
                SELECT 1
+                 FROM unknown_account_pool ukp
+                WHERE ukp.is_active = 1
+                  AND (ukp.source_pool_email_id = pe.id OR ukp.email = pe.email)
+                LIMIT 1
+           )`,
+        `NOT EXISTS (
+               SELECT 1
+                 FROM mfa_pending_account_pool mpa
+                WHERE mpa.is_active = 1
+                  AND (mpa.source_pool_email_id = pe.id OR mpa.email = pe.email)
+                LIMIT 1
+           )`,
+        `NOT EXISTS (
+               SELECT 1
                  FROM sub2_account_pool sub2ap
                 WHERE sub2ap.is_active = 1
                   AND (sub2ap.source_pool_email_id = pe.id OR sub2ap.email = pe.email)
@@ -4833,7 +4917,7 @@ async function markMotherBatchCredentialsExported(ids = []) {
 async function deactivateDownflowPoolRecord(tableName, filter = {}) {
     const id = Number(filter.id || filter.poolEmailId || filter.sourcePoolEmailId || 0);
     const email = String(filter.email || '').trim();
-    if (!['mother_account_pool', 'sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'].includes(tableName) || (!id && !email)) {
+    if (!['mother_account_pool', 'sub_account_pool', 'unverified_account_pool', 'unknown_account_pool', 'mfa_pending_account_pool'].includes(tableName) || (!id && !email)) {
         return 0;
     }
     const where = [];
@@ -4858,7 +4942,7 @@ async function deactivateDownflowPoolRecord(tableName, filter = {}) {
 }
 
 async function deactivateConflictingDownflowPoolRecords(activeTableName, peerTableNames = []) {
-    const allowedTables = new Set(['mother_account_pool', 'sub_account_pool', 'unverified_account_pool', 'unknown_account_pool']);
+    const allowedTables = new Set(['mother_account_pool', 'sub_account_pool', 'unverified_account_pool', 'unknown_account_pool', 'mfa_pending_account_pool']);
     const activeTable = String(activeTableName || '').trim();
     if (!allowedTables.has(activeTable)) {
         return 0;
@@ -4896,6 +4980,510 @@ async function deactivatePeerPoolsForSync(activeTableName, peerTableNames = [], 
         return deactivated;
     }
     return deactivateConflictingDownflowPoolRecords(activeTableName, peerTableNames);
+}
+
+function normalizeMfaPendingAccountListOptions(options = {}) {
+    const page = Math.max(1, Math.floor(Number(options.page || 1) || 1));
+    const pageSize = Math.max(1, Math.min(500, Math.floor(Number(options.pageSize || options.limit || 50) || 50)));
+    const keyword = String(options.keyword || options.search || '').trim().slice(0, 255);
+    const status = String(options.status || options.filter || 'all').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'all';
+    const flowStage = String(options.flowStage || options.flow_stage || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
+    const ids = normalizeAccountPoolIds(options.ids);
+    return {
+        page,
+        pageSize,
+        keyword,
+        status,
+        flowStage,
+        ids,
+        offset: (page - 1) * pageSize,
+        paginated: Boolean(
+            options.paginated
+            || Object.prototype.hasOwnProperty.call(options, 'page')
+            || Object.prototype.hasOwnProperty.call(options, 'pageSize')
+            || Object.prototype.hasOwnProperty.call(options, 'limit')
+            || Object.prototype.hasOwnProperty.call(options, 'keyword')
+            || Object.prototype.hasOwnProperty.call(options, 'search')
+            || Object.prototype.hasOwnProperty.call(options, 'status')
+            || Object.prototype.hasOwnProperty.call(options, 'filter')
+            || Object.prototype.hasOwnProperty.call(options, 'flowStage')
+            || Object.prototype.hasOwnProperty.call(options, 'flow_stage')
+        )
+    };
+}
+
+function buildMfaPendingAccountWhere(options = {}) {
+    const query = normalizeMfaPendingAccountListOptions(options);
+    const where = ['mpa.is_active = 1'];
+    const params = [];
+    if (query.keyword) {
+        const like = `%${escapeSqlLike(query.keyword)}%`;
+        where.push('(mpa.email LIKE ? OR CAST(mpa.id AS CHAR) = ? OR CAST(mpa.source_pool_email_id AS CHAR) = ?)');
+        params.push(like, query.keyword, query.keyword);
+    }
+    if (query.ids.length) {
+        where.push(`mpa.id IN (${query.ids.map(() => '?').join(', ')})`);
+        params.push(...query.ids);
+    }
+    switch (query.status) {
+        case 'pending':
+        case 'ready':
+            where.push(`mpa.status IN ('pending', 'failed')`);
+            break;
+        case 'running':
+            where.push(`mpa.status = 'running'`);
+            break;
+        case 'failed':
+            where.push(`mpa.status = 'failed'`);
+            break;
+        case 'completed':
+        case 'success':
+            where.push(`mpa.status = 'success'`);
+            break;
+        default:
+            break;
+    }
+    if (query.flowStage && ['password_required', 'mfa_required', 'verify_required', 'ready', 'completed'].includes(query.flowStage)) {
+        where.push('mpa.flow_stage = ?');
+        params.push(query.flowStage);
+    }
+    return { ...query, whereSql: where.join('\n           AND '), params };
+}
+
+function isMfaPendingSyncTransientError(error) {
+    const code = String(error?.code || error?.cause?.code || '');
+    const errno = Number(error?.errno || error?.cause?.errno || 0);
+    const message = String(error?.message || error?.cause?.message || error || '');
+    return code === 'ER_LOCK_DEADLOCK'
+        || code === 'ER_LOCK_WAIT_TIMEOUT'
+        || errno === 1213
+        || errno === 1205
+        || /Deadlock found|Lock wait timeout|Query execution was interrupted/i.test(message);
+}
+
+async function syncMfaPendingAccountsToPendingPool(options = {}) {
+    const maxAttempts = Math.max(1, Math.min(5, Number(options.attempts || 3) || 3));
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+            const sourceRows = await runExecute(
+        `INSERT INTO mfa_pending_account_pool (
+             source_pool_email_id, email, code_url, source_type,
+             password, mfa_link, usage_limit_type, usage_limit_marked,
+             login_verified, flow_stage, status, is_active
+         )
+         SELECT pe.id,
+                pe.email,
+                pe.password,
+                CASE WHEN COALESCE(pe.mother_registered, 0) = 1 THEN 'mother' ELSE 'registered' END,
+                LEFT(COALESCE(NULLIF(TRIM(pe.mother_password), ''), NULLIF(TRIM(pa.password), ''), ''), 255),
+                COALESCE(pe.mother_mfa_link, ''),
+                COALESCE(pe.codex_usage_limit_type, ''),
+                COALESCE(pe.codex_usage_limit_marked, 0),
+                COALESCE(pe.mother_login_verified, 0),
+                CASE
+                    WHEN LENGTH(TRIM(COALESCE(NULLIF(TRIM(pe.mother_password), ''), NULLIF(TRIM(pa.password), ''), ''))) = 0
+                        THEN 'password_required'
+                    WHEN LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) = 0
+                        THEN 'mfa_required'
+                    WHEN COALESCE(pe.mother_login_verified, 0) = 0
+                        THEN 'verify_required'
+                    ELSE 'ready'
+                END,
+                'pending',
+                1
+           FROM pool_emails pe
+           LEFT JOIN (
+                SELECT LOWER(email) AS email_key, MAX(password) AS password
+                  FROM product_assets
+                 WHERE COALESCE(is_active, 1) = 1
+                 GROUP BY LOWER(email)
+           ) pa ON pa.email_key = LOWER(pe.email)
+          WHERE pe.is_active = 1
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sub_account_pool sap
+                 WHERE sap.is_active = 1
+                   AND (sap.source_pool_email_id = pe.id OR LOWER(sap.email) = LOWER(pe.email))
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM mother_account_pool map
+                 WHERE map.is_active = 1
+                   AND (map.source_pool_email_id = pe.id OR LOWER(map.email) = LOWER(pe.email))
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM unverified_account_pool uap
+                 WHERE uap.is_active = 1
+                   AND (uap.source_pool_email_id = pe.id OR LOWER(uap.email) = LOWER(pe.email))
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM unknown_account_pool ukp
+                 WHERE ukp.is_active = 1
+                   AND (ukp.source_pool_email_id = pe.id OR LOWER(ukp.email) = LOWER(pe.email))
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sub2_account_pool s2p
+                 WHERE s2p.is_active = 1
+                   AND (s2p.source_pool_email_id = pe.id OR LOWER(s2p.email) = LOWER(pe.email))
+            )
+            AND (
+                (
+                    COALESCE(pe.mother_registered, 0) = 1
+                    AND LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0
+                    AND LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) = 0
+                )
+                OR (
+                    COALESCE(pe.registered, 0) = 1
+                    AND COALESCE(pe.mother_registered, 0) = 0
+                    AND (
+                        LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0
+                        OR LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0
+                        OR LENGTH(TRIM(COALESCE(pa.password, ''))) > 0
+                    )
+                )
+            )
+         ON DUPLICATE KEY UPDATE
+             source_pool_email_id = VALUES(source_pool_email_id),
+             code_url = VALUES(code_url),
+             source_type = VALUES(source_type),
+             password = CASE
+                 WHEN mfa_pending_account_pool.status = 'running' THEN mfa_pending_account_pool.password
+                 ELSE VALUES(password)
+             END,
+             mfa_link = CASE
+                 WHEN mfa_pending_account_pool.status = 'running' THEN mfa_pending_account_pool.mfa_link
+                 ELSE VALUES(mfa_link)
+             END,
+             usage_limit_type = VALUES(usage_limit_type),
+             usage_limit_marked = VALUES(usage_limit_marked),
+             login_verified = VALUES(login_verified),
+             flow_stage = CASE
+                 WHEN mfa_pending_account_pool.status = 'running' THEN mfa_pending_account_pool.flow_stage
+                 ELSE VALUES(flow_stage)
+             END,
+             status = CASE
+                 WHEN mfa_pending_account_pool.status IN ('running', 'failed') THEN mfa_pending_account_pool.status
+                 ELSE 'pending'
+             END,
+             is_active = 1,
+             updated_at = CURRENT_TIMESTAMP`
+            );
+            return Number(sourceRows?.affectedRows || 0);
+        } catch (error) {
+            lastError = error;
+            if (!isMfaPendingSyncTransientError(error) || attempt >= maxAttempts) {
+                throw error;
+            }
+            const delayMs = 150 * attempt + Math.floor(Math.random() * 150);
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+    }
+    throw lastError;
+}
+
+function mapMfaPendingAccountRow(row = {}) {
+    return {
+        id: row.id,
+        source_pool_email_id: row.source_pool_email_id || null,
+        source_email: row.source_email || '',
+        email: row.email || '',
+        source_type: row.source_type || 'registered',
+        has_password: Number(row.has_password || 0) === 1,
+        has_mfa: Number(row.has_mfa || 0) === 1,
+        usage_limit_type: row.usage_limit_type || '',
+        usage_limit_marked: Number(row.usage_limit_marked || 0) === 1,
+        login_verified: Number(row.login_verified || 0) === 1,
+        flow_stage: row.flow_stage || '',
+        status: row.status || 'pending',
+        last_error: row.last_error || '',
+        attempt_count: Number(row.attempt_count || 0),
+        last_attempt_at: row.last_attempt_at,
+        locked_at: row.locked_at,
+        exported: Number(row.exported || 0) === 1,
+        exported_at: row.exported_at,
+        is_active: Number(row.is_active || 0) === 1,
+        created_at: row.created_at,
+        updated_at: row.updated_at
+    };
+}
+
+async function listMfaPendingAccounts(options = {}) {
+    await syncMfaPendingAccountsToPendingPool();
+    const query = buildMfaPendingAccountWhere(options);
+    const rows = await runQuery(
+        `SELECT mpa.id,
+                mpa.source_pool_email_id,
+                mpa.email,
+                mpa.source_type,
+                CASE WHEN LENGTH(TRIM(COALESCE(mpa.password, ''))) > 0 THEN 1 ELSE 0 END AS has_password,
+                CASE WHEN LENGTH(TRIM(COALESCE(mpa.mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mfa,
+                COALESCE(mpa.usage_limit_type, '') AS usage_limit_type,
+                COALESCE(mpa.usage_limit_marked, 0) AS usage_limit_marked,
+                COALESCE(mpa.login_verified, 0) AS login_verified,
+                COALESCE(mpa.flow_stage, '') AS flow_stage,
+                COALESCE(mpa.status, 'pending') AS status,
+                COALESCE(mpa.last_error, '') AS last_error,
+                COALESCE(mpa.attempt_count, 0) AS attempt_count,
+                mpa.last_attempt_at,
+                mpa.locked_at,
+                COALESCE(mpa.exported, 0) AS exported,
+                mpa.exported_at,
+                mpa.is_active,
+                mpa.created_at,
+                mpa.updated_at,
+                pe.email AS source_email
+           FROM mfa_pending_account_pool mpa
+           LEFT JOIN pool_emails pe ON pe.id = mpa.source_pool_email_id
+          WHERE ${query.whereSql}
+          ORDER BY mpa.id ASC
+          LIMIT ? OFFSET ?`,
+        [...query.params, query.pageSize, query.offset]
+    );
+    const countRows = await runQuery(
+        `SELECT COUNT(*) AS total
+           FROM mfa_pending_account_pool mpa
+          WHERE ${query.whereSql}`,
+        query.params
+    );
+    const total = Number(countRows[0]?.total || 0);
+    const items = rows.map(mapMfaPendingAccountRow);
+    if (query.paginated) {
+        return {
+            items,
+            page: query.page,
+            pageSize: query.pageSize,
+            total,
+            totalPages: Math.max(1, Math.ceil(total / query.pageSize)),
+            keyword: query.keyword,
+            status: query.status,
+            flowStage: query.flowStage
+        };
+    }
+    return items;
+}
+
+async function getMfaPendingAccountCredentials(ids = []) {
+    const normalizedIds = normalizeAccountPoolIds(ids);
+    if (!normalizedIds.length) {
+        return [];
+    }
+    await syncMfaPendingAccountsToPendingPool();
+    const rows = await runQuery(
+        `SELECT mpa.id,
+                mpa.source_pool_email_id,
+                mpa.email,
+                mpa.code_url,
+                mpa.source_type,
+                mpa.password,
+                COALESCE(mpa.mfa_link, '') AS mfa_link,
+                COALESCE(mpa.usage_limit_type, '') AS usage_limit_type,
+                COALESCE(mpa.usage_limit_marked, 0) AS usage_limit_marked,
+                COALESCE(mpa.login_verified, 0) AS login_verified,
+                COALESCE(mpa.flow_stage, '') AS flow_stage,
+                COALESCE(mpa.status, 'pending') AS status,
+                COALESCE(mpa.last_error, '') AS last_error,
+                COALESCE(mpa.attempt_count, 0) AS attempt_count
+           FROM mfa_pending_account_pool mpa
+          WHERE mpa.is_active = 1
+            AND mpa.id IN (${normalizedIds.map(() => '?').join(', ')})
+          ORDER BY mpa.id ASC`,
+        normalizedIds
+    );
+    return rows.map((row) => ({
+        id: row.id,
+        sourcePoolEmailId: row.source_pool_email_id || null,
+        email: row.email || '',
+        codeUrl: row.code_url || '',
+        sourceType: row.source_type || 'registered',
+        password: row.password || '',
+        mfaLink: row.mfa_link || '',
+        usageLimitType: row.usage_limit_type || '',
+        usageLimitMarked: Number(row.usage_limit_marked || 0) === 1,
+        loginVerified: Number(row.login_verified || 0) === 1,
+        flowStage: row.flow_stage || '',
+        status: row.status || 'pending',
+        lastError: row.last_error || '',
+        attemptCount: Number(row.attempt_count || 0)
+    }));
+}
+
+async function reserveMfaPendingAccount(id, ownerKey = '') {
+    const normalizedId = Number(id);
+    if (!Number.isInteger(normalizedId) || normalizedId <= 0) {
+        return null;
+    }
+    const owner = String(ownerKey || '').slice(0, 128);
+    return withTransaction(async (connection) => {
+        const rows = await runQuery(
+            `SELECT mpa.id,
+                    mpa.source_pool_email_id,
+                    mpa.email,
+                    mpa.code_url,
+                    mpa.source_type,
+                    mpa.password,
+                    COALESCE(mpa.mfa_link, '') AS mfa_link,
+                    COALESCE(mpa.usage_limit_type, '') AS usage_limit_type,
+                    COALESCE(mpa.usage_limit_marked, 0) AS usage_limit_marked,
+                    COALESCE(mpa.login_verified, 0) AS login_verified,
+                    COALESCE(mpa.flow_stage, '') AS flow_stage,
+                    COALESCE(mpa.status, 'pending') AS status,
+                    COALESCE(mpa.attempt_count, 0) AS attempt_count,
+                    mpa.last_error
+               FROM mfa_pending_account_pool mpa
+              WHERE mpa.id = ?
+                AND mpa.is_active = 1
+                AND (
+                    mpa.status IN ('pending', 'failed')
+                    OR (mpa.status = 'running' AND (mpa.locked_at IS NULL OR mpa.locked_at < TIMESTAMPADD(MINUTE, -45, CURRENT_TIMESTAMP)))
+                )
+              LIMIT 1
+              FOR UPDATE`,
+            [normalizedId],
+            { connection }
+        );
+        const row = rows[0] || null;
+        if (!row) {
+            return null;
+        }
+        await runExecute(
+            `UPDATE mfa_pending_account_pool
+                SET status = 'running',
+                    locked_by = ?,
+                    locked_at = CURRENT_TIMESTAMP,
+                    last_attempt_at = CURRENT_TIMESTAMP,
+                    attempt_count = COALESCE(attempt_count, 0) + 1,
+                    last_error = ''
+              WHERE id = ?`,
+            [owner, normalizedId],
+            { connection }
+        );
+        return {
+            id: row.id,
+            sourcePoolEmailId: row.source_pool_email_id || null,
+            email: row.email || '',
+            codeUrl: row.code_url || '',
+            sourceType: row.source_type || 'registered',
+            password: row.password || '',
+            mfaLink: row.mfa_link || '',
+            usageLimitType: row.usage_limit_type || '',
+            usageLimitMarked: Number(row.usage_limit_marked || 0) === 1,
+            loginVerified: Number(row.login_verified || 0) === 1,
+            flowStage: row.flow_stage || '',
+            status: row.status || 'pending',
+            attemptCount: Number(row.attempt_count || 0)
+        };
+    });
+}
+
+async function markMfaPendingAccountFailure(input = {}) {
+    const id = Number(input.id || input.pendingId || 0);
+    if (!Number.isInteger(id) || id <= 0) {
+        return 0;
+    }
+    const message = String(input.error || input.message || '').replace(/\s+/g, ' ').trim().slice(0, 4000);
+    const result = await runExecute(
+        `UPDATE mfa_pending_account_pool
+            SET status = 'failed',
+                flow_stage = CASE
+                    WHEN LENGTH(TRIM(COALESCE(password, ''))) = 0 THEN 'password_required'
+                    WHEN LENGTH(TRIM(COALESCE(mfa_link, ''))) = 0 THEN 'mfa_required'
+                    ELSE 'verify_required'
+                END,
+                last_error = ?,
+                locked_by = '',
+                locked_at = NULL,
+                last_attempt_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND is_active = 1`,
+        [message, id]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function markMfaPendingAccountResult(input = {}) {
+    const id = Number(input.id || input.pendingId || 0);
+    if (!Number.isInteger(id) || id <= 0) {
+        return 0;
+    }
+    const password = String(input.password || '').trim();
+    const mfaLink = String(input.mfaLink || input.mfa_link || '').trim();
+    const loginVerified = Boolean(input.loginVerified);
+    const usageLimitType = String(input.usageLimitType || '').trim().toLowerCase();
+    const usageLimitMarked = Boolean(input.usageLimitMarked);
+    const sourcePoolEmailId = Number(input.sourcePoolEmailId || 0);
+    if (sourcePoolEmailId > 0) {
+        await markPoolEmailMotherBatchResult({
+            id: sourcePoolEmailId,
+            password,
+            mfaLink,
+            loginVerified,
+            usageLimitType,
+            usageLimitMarked
+        });
+    }
+    const result = await runExecute(
+        `UPDATE mfa_pending_account_pool
+            SET password = CASE WHEN ? <> '' THEN LEFT(?, 255) ELSE password END,
+                mfa_link = CASE WHEN ? <> '' THEN ? ELSE mfa_link END,
+                login_verified = ?,
+                usage_limit_type = ?,
+                usage_limit_marked = ?,
+                flow_stage = 'completed',
+                status = 'success',
+                last_error = '',
+                locked_by = '',
+                locked_at = NULL,
+                is_active = 0,
+                updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?`,
+        [password, password, mfaLink, mfaLink, loginVerified ? 1 : 0, usageLimitType, usageLimitMarked ? 1 : 0, id]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function deleteMfaPendingAccounts(ids = []) {
+    const normalizedIds = normalizeAccountPoolIds(ids);
+    if (!normalizedIds.length) {
+        return { deleted: 0, sourceDeactivated: 0 };
+    }
+    const rows = await runQuery(
+        `SELECT id, source_pool_email_id
+           FROM mfa_pending_account_pool
+          WHERE is_active = 1
+            AND id IN (${normalizedIds.map(() => '?').join(', ')})`,
+        normalizedIds
+    );
+    const update = await runExecute(
+        `UPDATE mfa_pending_account_pool
+            SET is_active = 0,
+                status = 'deleted',
+                locked_by = '',
+                locked_at = NULL,
+                updated_at = CURRENT_TIMESTAMP
+          WHERE is_active = 1
+            AND id IN (${normalizedIds.map(() => '?').join(', ')})`,
+        normalizedIds
+    );
+    const sourceIds = Array.from(new Set(rows.map((row) => Number(row.source_pool_email_id || 0)).filter((id) => id > 0)));
+    let sourceDeactivated = 0;
+    if (sourceIds.length) {
+        const sourceResult = await runExecute(
+            `UPDATE pool_emails
+                SET is_active = 0,
+                    in_use = 0,
+                    locked_at = NULL,
+                    locked_by = NULL
+              WHERE is_active = 1
+                AND id IN (${sourceIds.map(() => '?').join(', ')})`,
+            sourceIds
+        );
+        sourceDeactivated = Number(sourceResult?.affectedRows || 0);
+    }
+    return { deleted: Number(update?.affectedRows || 0), sourceDeactivated };
 }
 
 async function syncWeeklyMotherAccountsToMotherPool(filter = {}) {
@@ -4956,7 +5544,7 @@ async function syncWeeklyMotherAccountsToMotherPool(filter = {}) {
     );
     const affected = Number(result?.affectedRows || 0);
     if (affected > 0) {
-        await deactivatePeerPoolsForSync('mother_account_pool', ['sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'], { id, email });
+        await deactivatePeerPoolsForSync('mother_account_pool', ['sub_account_pool', 'unverified_account_pool', 'unknown_account_pool', 'mfa_pending_account_pool'], { id, email });
     }
     return affected;
 }
@@ -5019,7 +5607,7 @@ async function syncMonthlyMotherAccountsToSubPool(filter = {}) {
     );
     const affected = Number(result?.affectedRows || 0);
     if (affected > 0) {
-        await deactivatePeerPoolsForSync('sub_account_pool', ['mother_account_pool', 'unverified_account_pool', 'unknown_account_pool'], { id, email });
+        await deactivatePeerPoolsForSync('sub_account_pool', ['mother_account_pool', 'unverified_account_pool', 'unknown_account_pool', 'mfa_pending_account_pool'], { id, email });
     }
     return affected;
 }
@@ -5081,7 +5669,7 @@ async function syncUnverifiedMotherAccountsToUnverifiedPool(filter = {}) {
     );
     const affected = Number(result?.affectedRows || 0);
     if (affected > 0) {
-        await deactivatePeerPoolsForSync('unverified_account_pool', ['mother_account_pool', 'sub_account_pool', 'unknown_account_pool'], { id, email });
+        await deactivatePeerPoolsForSync('unverified_account_pool', ['mother_account_pool', 'sub_account_pool', 'unknown_account_pool', 'mfa_pending_account_pool'], { id, email });
     }
     return affected;
 }
@@ -5145,7 +5733,7 @@ async function syncUnknownMotherAccountsToUnknownPool(filter = {}) {
     );
     const affected = Number(result?.affectedRows || 0);
     if (affected > 0) {
-        await deactivatePeerPoolsForSync('unknown_account_pool', ['mother_account_pool', 'sub_account_pool', 'unverified_account_pool'], { id, email });
+        await deactivatePeerPoolsForSync('unknown_account_pool', ['mother_account_pool', 'sub_account_pool', 'unverified_account_pool', 'mfa_pending_account_pool'], { id, email });
     }
     return affected;
 }
@@ -5214,7 +5802,9 @@ async function listMotherAccountCredentialExportRows(ids = []) {
     );
     return rows.map((row) => ({
         id: row.id,
+        sourcePoolEmailId: row.source_pool_email_id || null,
         email: row.email || '',
+        codeUrl: row.code_url || '',
         password: row.password || '',
         mfaLink: row.mfa_link || '',
         usageLimitType: row.usage_limit_type || '',
@@ -5393,6 +5983,7 @@ function buildAccountPoolListWhere(alias, options = {}) {
     const hasSourceAccountId = options.hasSourceAccountId === true;
     const hasSourcePoolType = options.hasSourcePoolType === true;
     const hasSubmitColumns = options.hasSubmitColumns !== false;
+    const hasVerifyColumns = options.hasVerifyColumns === true;
     const where = [`${a}.is_active = 1`];
     const params = [];
     if (normalized.keyword) {
@@ -5428,6 +6019,18 @@ function buildAccountPoolListWhere(alias, options = {}) {
             } else if (hasSubmitColumns) {
                 where.push(`COALESCE(${a}.sub2api_submitted, 0) = 1`);
             }
+            break;
+        case 'verify_running':
+        case 'reverify_running':
+            where.push(hasVerifyColumns ? `${a}.verify_status = 'running'` : '1 = 0');
+            break;
+        case 'verify_failed':
+        case 'reverify_failed':
+            where.push(hasVerifyColumns ? `${a}.verify_status = 'failed'` : '1 = 0');
+            break;
+        case 'verify_pending':
+        case 'reverify_pending':
+            where.push(hasVerifyColumns ? `COALESCE(${a}.verify_status, 'pending') IN ('pending', '')` : '1 = 0');
             break;
         case 'ready':
             where.push(`LENGTH(TRIM(COALESCE(${a}.password, ''))) > 0`);
@@ -5468,6 +6071,11 @@ function mapAccountPoolListRow(row = {}) {
         sub2api_account_id: row.sub2api_account_id || '',
         sub2api_last_error: row.sub2api_last_error || '',
         sub2api_last_attempt_at: row.sub2api_last_attempt_at,
+        verify_status: row.verify_status || 'pending',
+        verify_last_error: row.verify_last_error || '',
+        verify_attempt_count: Number(row.verify_attempt_count || 0),
+        verify_last_attempt_at: row.verify_last_attempt_at,
+        verify_locked_at: row.verify_locked_at,
         sub2api_group_ids: row.sub2api_group_ids || '',
         sub2api_name: row.sub2api_name || '',
         sub2api_priority: Number(row.sub2api_priority || 0),
@@ -5487,7 +6095,8 @@ async function listAccountPoolRows(tableName, alias, options = {}) {
     if (!['sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'].includes(tableName)) {
         throw new Error('invalid account pool table');
     }
-    const query = buildAccountPoolListWhere(alias, { ...options, hasSourceAccountId: false, hasSourcePoolType: false, hasSubmitColumns: true });
+    const hasVerifyColumns = tableName === 'unverified_account_pool';
+    const query = buildAccountPoolListWhere(alias, { ...options, hasSourceAccountId: false, hasSourcePoolType: false, hasSubmitColumns: true, hasVerifyColumns });
     const excludeSub2 = `NOT EXISTS (
                SELECT 1
                  FROM sub2_account_pool sub2_filter
@@ -5515,6 +6124,11 @@ async function listAccountPoolRows(tableName, alias, options = {}) {
                 COALESCE(${alias}.sub2api_account_id, '') AS sub2api_account_id,
                 COALESCE(${alias}.sub2api_last_error, '') AS sub2api_last_error,
                 ${alias}.sub2api_last_attempt_at,
+                ${hasVerifyColumns ? `COALESCE(${alias}.verify_status, 'pending')` : `'pending'`} AS verify_status,
+                ${hasVerifyColumns ? `COALESCE(${alias}.verify_last_error, '')` : `''`} AS verify_last_error,
+                ${hasVerifyColumns ? `COALESCE(${alias}.verify_attempt_count, 0)` : `0`} AS verify_attempt_count,
+                ${hasVerifyColumns ? `${alias}.verify_last_attempt_at` : `NULL`} AS verify_last_attempt_at,
+                ${hasVerifyColumns ? `${alias}.verify_locked_at` : `NULL`} AS verify_locked_at,
                 '' AS sub2api_group_ids,
                 '' AS sub2api_name,
                 0 AS sub2api_priority,
@@ -5653,7 +6267,9 @@ async function listSubAccountCredentialExportRows(ids = []) {
     );
     return rows.map((row) => ({
         id: row.id,
+        sourcePoolEmailId: row.source_pool_email_id || null,
         email: row.email || '',
+        codeUrl: row.code_url || '',
         password: row.password || '',
         mfaLink: row.mfa_link || '',
         usageLimitType: row.usage_limit_type || '',
@@ -5773,22 +6389,32 @@ async function listUnverifiedAccountCredentialExportRows(ids = []) {
         return [];
     }
     const rows = await runQuery(
-        `SELECT id, email, password, mfa_link,
-                usage_limit_type, usage_limit_marked, login_verified,
-                source_registered_at, exported, exported_at,
-                sub2api_submitted, sub2api_submitted_at, sub2api_account_id
-           FROM unverified_account_pool
-          WHERE is_active = 1
-            AND COALESCE(login_verified, 0) = 0
-            AND LENGTH(TRIM(COALESCE(password, ''))) > 0
-            AND LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0
-            AND id IN (${normalizedIds.map(() => '?').join(', ')})
-          ORDER BY id ASC`,
+        `SELECT ua.id, ua.source_pool_email_id, ua.email, ua.password, ua.mfa_link,
+                ua.usage_limit_type, ua.usage_limit_marked, ua.login_verified,
+                ua.source_registered_at, ua.exported, ua.exported_at,
+                ua.sub2api_submitted, ua.sub2api_submitted_at, ua.sub2api_account_id,
+                COALESCE(pe.password, (
+                    SELECT pe2.password
+                      FROM pool_emails pe2
+                     WHERE LOWER(pe2.email) = LOWER(ua.email)
+                     ORDER BY pe2.id DESC
+                     LIMIT 1
+                ), '') AS code_url
+           FROM unverified_account_pool ua
+           LEFT JOIN pool_emails pe ON pe.id = ua.source_pool_email_id
+          WHERE ua.is_active = 1
+            AND COALESCE(ua.login_verified, 0) = 0
+            AND LENGTH(TRIM(COALESCE(ua.password, ''))) > 0
+            AND LENGTH(TRIM(COALESCE(ua.mfa_link, ''))) > 0
+            AND ua.id IN (${normalizedIds.map(() => '?').join(', ')})
+          ORDER BY ua.id ASC`,
         normalizedIds
     );
     return rows.map((row) => ({
         id: row.id,
+        sourcePoolEmailId: row.source_pool_email_id || null,
         email: row.email || '',
+        codeUrl: row.code_url || '',
         password: row.password || '',
         mfaLink: row.mfa_link || '',
         usageLimitType: row.usage_limit_type || '',
@@ -5801,6 +6427,298 @@ async function listUnverifiedAccountCredentialExportRows(ids = []) {
         sub2apiSubmittedAt: row.sub2api_submitted_at,
         sub2apiAccountId: row.sub2api_account_id || ''
     }));
+}
+
+
+function mapUnverifiedAccountVerifyCredentialRow(row = {}) {
+    return {
+        id: row.id,
+        sourcePoolEmailId: row.source_pool_email_id || null,
+        email: row.email || '',
+        codeUrl: row.code_url || '',
+        password: row.password || '',
+        mfaLink: row.mfa_link || '',
+        usageLimitType: row.usage_limit_type || '',
+        usageLimitMarked: Number(row.usage_limit_marked || 0) === 1,
+        loginVerified: Number(row.login_verified || 0) === 1,
+        sourceRegisteredAt: row.source_registered_at,
+        verifyStatus: row.verify_status || 'pending',
+        verifyLastError: row.verify_last_error || '',
+        verifyAttemptCount: Number(row.verify_attempt_count || 0)
+    };
+}
+
+async function getUnverifiedAccountVerifyCredentials(ids = []) {
+    const normalizedIds = normalizeAccountPoolIds(ids);
+    if (!normalizedIds.length) {
+        return [];
+    }
+    await syncUnverifiedMotherAccountsToUnverifiedPool();
+    const rows = await runQuery(
+        `SELECT ua.id,
+                ua.source_pool_email_id,
+                ua.email,
+                ua.password,
+                ua.mfa_link,
+                ua.usage_limit_type,
+                ua.usage_limit_marked,
+                ua.login_verified,
+                ua.source_registered_at,
+                COALESCE(ua.verify_status, 'pending') AS verify_status,
+                COALESCE(ua.verify_last_error, '') AS verify_last_error,
+                COALESCE(ua.verify_attempt_count, 0) AS verify_attempt_count,
+                COALESCE(pe.password, (
+                    SELECT pe2.password
+                      FROM pool_emails pe2
+                     WHERE LOWER(pe2.email) = LOWER(ua.email)
+                     ORDER BY pe2.id DESC
+                     LIMIT 1
+                ), '') AS code_url
+           FROM unverified_account_pool ua
+           LEFT JOIN pool_emails pe ON pe.id = ua.source_pool_email_id
+          WHERE ua.is_active = 1
+            AND COALESCE(ua.login_verified, 0) = 0
+            AND LENGTH(TRIM(COALESCE(ua.password, ''))) > 0
+            AND LENGTH(TRIM(COALESCE(ua.mfa_link, ''))) > 0
+            AND LENGTH(TRIM(COALESCE(pe.password, (
+                SELECT pe3.password
+                  FROM pool_emails pe3
+                 WHERE LOWER(pe3.email) = LOWER(ua.email)
+                 ORDER BY pe3.id DESC
+                 LIMIT 1
+            ), ''))) > 0
+            AND ua.id IN (${normalizedIds.map(() => '?').join(', ')})
+          ORDER BY ua.id ASC`,
+        normalizedIds
+    );
+    return rows.map(mapUnverifiedAccountVerifyCredentialRow);
+}
+
+async function reserveUnverifiedAccountForVerify(id, ownerKey = '') {
+    const normalizedId = Number(id);
+    if (!Number.isInteger(normalizedId) || normalizedId <= 0) {
+        return null;
+    }
+    const owner = String(ownerKey || '').slice(0, 128);
+    return withTransaction(async (connection) => {
+        const rows = await runQuery(
+            `SELECT ua.id,
+                    ua.source_pool_email_id,
+                    ua.email,
+                    ua.password,
+                    ua.mfa_link,
+                    ua.usage_limit_type,
+                    ua.usage_limit_marked,
+                    ua.login_verified,
+                    ua.source_registered_at,
+                    COALESCE(ua.verify_status, 'pending') AS verify_status,
+                    COALESCE(ua.verify_last_error, '') AS verify_last_error,
+                    COALESCE(ua.verify_attempt_count, 0) AS verify_attempt_count,
+                    COALESCE(pe.password, (
+                        SELECT pe2.password
+                          FROM pool_emails pe2
+                         WHERE LOWER(pe2.email) = LOWER(ua.email)
+                         ORDER BY pe2.id DESC
+                         LIMIT 1
+                    ), '') AS code_url
+               FROM unverified_account_pool ua
+               LEFT JOIN pool_emails pe ON pe.id = ua.source_pool_email_id
+              WHERE ua.id = ?
+                AND ua.is_active = 1
+                AND COALESCE(ua.login_verified, 0) = 0
+                AND LENGTH(TRIM(COALESCE(ua.password, ''))) > 0
+                AND LENGTH(TRIM(COALESCE(ua.mfa_link, ''))) > 0
+                AND LENGTH(TRIM(COALESCE(pe.password, (
+                    SELECT pe3.password
+                      FROM pool_emails pe3
+                     WHERE LOWER(pe3.email) = LOWER(ua.email)
+                     ORDER BY pe3.id DESC
+                     LIMIT 1
+                ), ''))) > 0
+                AND (
+                    COALESCE(ua.verify_status, 'pending') IN ('pending', 'failed', '')
+                    OR (ua.verify_status = 'running' AND (ua.verify_locked_at IS NULL OR ua.verify_locked_at < TIMESTAMPADD(MINUTE, -45, CURRENT_TIMESTAMP)))
+                )
+              LIMIT 1
+              FOR UPDATE`,
+            [normalizedId],
+            { connection }
+        );
+        const row = rows[0] || null;
+        if (!row) {
+            return null;
+        }
+        await runExecute(
+            `UPDATE unverified_account_pool
+                SET verify_status = 'running',
+                    verify_locked_by = ?,
+                    verify_locked_at = CURRENT_TIMESTAMP,
+                    verify_last_attempt_at = CURRENT_TIMESTAMP,
+                    verify_attempt_count = COALESCE(verify_attempt_count, 0) + 1,
+                    verify_last_error = '',
+                    updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?`,
+            [owner, normalizedId],
+            { connection }
+        );
+        return mapUnverifiedAccountVerifyCredentialRow(row);
+    });
+}
+
+async function markUnverifiedAccountVerifyFailure(input = {}) {
+    const id = Number(input.id || input.unverifiedId || 0);
+    if (!Number.isInteger(id) || id <= 0) {
+        return 0;
+    }
+    const message = String(input.error || input.message || '').replace(/\s+/g, ' ').trim().slice(0, 4000);
+    const result = await runExecute(
+        `UPDATE unverified_account_pool
+            SET verify_status = 'failed',
+                verify_last_error = ?,
+                verify_locked_by = '',
+                verify_locked_at = NULL,
+                verify_last_attempt_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND is_active = 1`,
+        [message, id]
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function moveUnverifiedAccountToSubPoolAfterVerify(input = {}) {
+    const id = Number(input.id || input.unverifiedId || 0);
+    if (!Number.isInteger(id) || id <= 0) {
+        return 0;
+    }
+    const inputPassword = String(input.password || '').trim();
+    const inputMfaLink = String(input.mfaLink || input.mfa_link || '').trim();
+    return withTransaction(async (connection) => {
+        const rows = await runQuery(
+            `SELECT id, source_pool_email_id, email, password, mfa_link,
+                    usage_limit_type, usage_limit_marked, source_registered_at, exported, exported_at
+               FROM unverified_account_pool
+              WHERE id = ?
+                AND is_active = 1
+              LIMIT 1
+              FOR UPDATE`,
+            [id],
+            { connection }
+        );
+        const row = rows[0] || null;
+        if (!row) {
+            return 0;
+        }
+        const sourcePoolEmailId = Number(row.source_pool_email_id || input.sourcePoolEmailId || 0) || null;
+        const email = String(row.email || input.email || '').trim();
+        const password = String(inputPassword || row.password || '').trim().slice(0, 255);
+        const mfaLink = String(inputMfaLink || row.mfa_link || '').trim();
+        if (!email || !password || !mfaLink) {
+            throw new Error('unverified_verify_missing_credentials');
+        }
+        const sourceWhere = [];
+        const sourceParams = [];
+        if (sourcePoolEmailId) {
+            sourceWhere.push('id = ?');
+            sourceParams.push(sourcePoolEmailId);
+        }
+        sourceWhere.push('LOWER(email) = LOWER(?)');
+        sourceParams.push(email);
+        await runExecute(
+            `UPDATE pool_emails
+                SET mother_registered = 1,
+                    mother_registered_at = COALESCE(mother_registered_at, CURRENT_TIMESTAMP),
+                    mother_password = ?,
+                    mother_mfa_link = ?,
+                    mother_exported = 0,
+                    mother_exported_at = NULL,
+                    mother_login_verified = 1,
+                    mother_login_verified_at = CURRENT_TIMESTAMP,
+                    codex_usage_limit_type = 'monthly',
+                    codex_usage_limit_marked = 0,
+                    codex_usage_limit_checked_at = CURRENT_TIMESTAMP,
+                    mother_register_fail_count = 0,
+                    mother_register_last_error = '',
+                    mother_register_failure_code = '',
+                    mother_register_failure_en = '',
+                    mother_register_failure_zh = '',
+                    mother_register_failed_at = NULL,
+                    mother_register_cooldown_until = NULL,
+                    registered = 1,
+                    registered_at = COALESCE(registered_at, CURRENT_TIMESTAMP),
+                    in_use = 0,
+                    locked_at = NULL,
+                    locked_by = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+              WHERE ${sourceWhere.join(' OR ')}`,
+            [password, mfaLink, ...sourceParams],
+            { connection }
+        );
+        await runExecute(
+            `INSERT INTO sub_account_pool (
+                 source_pool_email_id, email, password, mfa_link,
+                 usage_limit_type, usage_limit_marked, login_verified,
+                 source_registered_at, exported, exported_at, is_active
+             ) VALUES (?, ?, ?, ?, 'monthly', 0, 1, ?, ?, ?, 1)
+             ON DUPLICATE KEY UPDATE
+                 source_pool_email_id = VALUES(source_pool_email_id),
+                 password = VALUES(password),
+                 mfa_link = VALUES(mfa_link),
+                 usage_limit_type = 'monthly',
+                 usage_limit_marked = 0,
+                 login_verified = 1,
+                 source_registered_at = COALESCE(VALUES(source_registered_at), sub_account_pool.source_registered_at),
+                 exported = COALESCE(sub_account_pool.exported, VALUES(exported)),
+                 exported_at = COALESCE(sub_account_pool.exported_at, VALUES(exported_at)),
+                 is_active = 1,
+                 updated_at = CURRENT_TIMESTAMP`,
+            [
+                sourcePoolEmailId,
+                email,
+                password,
+                mfaLink,
+                row.source_registered_at || null,
+                Number(row.exported || 0) === 1 ? 1 : 0,
+                row.exported_at || null
+            ],
+            { connection }
+        );
+        const updateResult = await runExecute(
+            `UPDATE unverified_account_pool
+                SET is_active = 0,
+                    login_verified = 1,
+                    usage_limit_type = 'monthly',
+                    usage_limit_marked = 0,
+                    verify_status = 'success',
+                    verify_last_error = '',
+                    verify_locked_by = '',
+                    verify_locked_at = NULL,
+                    verify_last_attempt_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?`,
+            [id],
+            { connection }
+        );
+        const downflowWhere = [];
+        const downflowParams = [];
+        if (sourcePoolEmailId) {
+            downflowWhere.push('source_pool_email_id = ?');
+            downflowParams.push(sourcePoolEmailId);
+        }
+        downflowWhere.push('LOWER(email) = LOWER(?)');
+        downflowParams.push(email);
+        for (const table of ['mother_account_pool', 'unknown_account_pool', 'mfa_pending_account_pool']) {
+            await runExecute(
+                `UPDATE ${table}
+                    SET is_active = 0,
+                        updated_at = CURRENT_TIMESTAMP
+                  WHERE is_active = 1
+                    AND (${downflowWhere.join(' OR ')})`,
+                downflowParams,
+                { connection }
+            );
+        }
+        return Number(updateResult?.affectedRows || 0);
+    });
 }
 
 async function listUnknownAccountCredentialExportRows(ids = []) {
@@ -6021,6 +6939,57 @@ async function moveUnverifiedAccountToSub2Pool(id, metadata = {}) {
 
 async function moveUnknownAccountToSub2Pool(id, metadata = {}) {
     return moveAccountPoolRowToSub2Pool('unknown_account_pool', 'unknown', id, metadata);
+}
+
+async function markSub2AccountSub2apiResult(id, result = {}) {
+    const normalizedId = Number(id);
+    if (!Number.isInteger(normalizedId) || normalizedId <= 0) {
+        return 0;
+    }
+    if (!result?.success) {
+        const updateResult = await runExecute(
+            `UPDATE sub2_account_pool
+                SET sub2api_last_attempt_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+                AND is_active = 1`,
+            [normalizedId]
+        );
+        return Number(updateResult?.affectedRows || 0);
+    }
+    const meta = normalizeSub2AccountMoveMetadata(result);
+    const updateResult = await runExecute(
+        `UPDATE sub2_account_pool
+            SET sub2api_account_id = COALESCE(NULLIF(?, ''), sub2api_account_id),
+                sub2api_submitted_at = CURRENT_TIMESTAMP,
+                sub2api_last_attempt_at = CURRENT_TIMESTAMP,
+                sub2api_group_ids = ?,
+                sub2api_name = ?,
+                sub2api_priority = ?,
+                sub2api_concurrency = ?,
+                oauth_mode = ?,
+                phone_number = ?,
+                proxy_source = ?,
+                proxy_reused = ?,
+                fingerprint_id = ?,
+                updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+            AND is_active = 1`,
+        [
+            meta.accountId,
+            meta.groupIds,
+            meta.name,
+            meta.priority,
+            meta.concurrency,
+            meta.oauthMode,
+            meta.phoneNumber,
+            meta.proxySource,
+            meta.proxyReused,
+            meta.fingerprintId,
+            normalizedId
+        ]
+    );
+    return Number(updateResult?.affectedRows || 0);
 }
 
 async function listSub2Accounts(options = {}) {
@@ -6814,7 +7783,7 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
         : '';
     const freshRegistrationSql = poolEmailFreshRegistrationSql('pe');
     const registrationFailedSql = poolEmailRegistrationFailedSql('pe');
-    const visiblePoolEmailSql = 'sap_diag.id IS NULL AND mapool_diag.id IS NULL';
+    const visiblePoolEmailSql = 'sap_diag.id IS NULL AND mapool_diag.id IS NULL AND uap_diag.id IS NULL AND ukp_diag.id IS NULL AND mpa_diag.id IS NULL AND sub2_diag.id IS NULL';
     const params = [
         staleThreshold,
         ...excludedPoolEmailIds,
@@ -6965,7 +7934,19 @@ async function getPoolEmailReservationDiagnostics(excludedIds = []) {
           AND (sap_diag.source_pool_email_id = pe.id OR LOWER(sap_diag.email) = LOWER(pe.email))
          LEFT JOIN mother_account_pool mapool_diag
            ON mapool_diag.is_active = 1
-          AND (mapool_diag.source_pool_email_id = pe.id OR LOWER(mapool_diag.email) = LOWER(pe.email))`,
+          AND (mapool_diag.source_pool_email_id = pe.id OR LOWER(mapool_diag.email) = LOWER(pe.email))
+         LEFT JOIN unverified_account_pool uap_diag
+           ON uap_diag.is_active = 1
+          AND (uap_diag.source_pool_email_id = pe.id OR LOWER(uap_diag.email) = LOWER(pe.email))
+         LEFT JOIN unknown_account_pool ukp_diag
+           ON ukp_diag.is_active = 1
+          AND (ukp_diag.source_pool_email_id = pe.id OR LOWER(ukp_diag.email) = LOWER(pe.email))
+         LEFT JOIN mfa_pending_account_pool mpa_diag
+           ON mpa_diag.is_active = 1
+          AND (mpa_diag.source_pool_email_id = pe.id OR LOWER(mpa_diag.email) = LOWER(pe.email))
+         LEFT JOIN sub2_account_pool sub2_diag
+           ON sub2_diag.is_active = 1
+          AND (sub2_diag.source_pool_email_id = pe.id OR LOWER(sub2_diag.email) = LOWER(pe.email))`,
         params
     );
     const row = rows[0] || {};
@@ -7868,6 +8849,30 @@ async function getLatestMotherBatchRegisterTask({ runningOnly = false } = {}) {
     return rows[0] || null;
 }
 
+async function getLatestMfaPendingCompletionTask({ runningOnly = false } = {}) {
+    const rows = await runQuery(
+        `SELECT job_key, status, message, progress, raw_output, cdk_code, phone, card_last4, updated_at
+         FROM task_logs
+         WHERE (token_preview = 'MFA_PENDING_COMPLETE' OR cdk_code LIKE 'MFA_PENDING_COMPLETE:%')
+           ${runningOnly ? "AND status = 'running'" : ''}
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 1`
+    );
+    return rows[0] || null;
+}
+
+
+async function getLatestUnverifiedReverifyTask({ runningOnly = false } = {}) {
+    const rows = await runQuery(
+        `SELECT job_key, status, message, progress, raw_output, cdk_code, phone, card_last4, updated_at
+         FROM task_logs
+         WHERE (token_preview = 'UNVERIFIED_REVERIFY' OR cdk_code LIKE 'UNVERIFIED_REVERIFY:%')
+           ${runningOnly ? "AND status = 'running'" : ''}
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 1`
+    );
+    return rows[0] || null;
+}
 
 async function getLatestSub2ApiSubmitTask({ runningOnly = false } = {}) {
     const rows = await runQuery(
@@ -8808,6 +9813,10 @@ module.exports = {
     syncUnverifiedMotherAccountsToUnverifiedPool,
     listUnverifiedAccounts,
     listUnverifiedAccountCredentialExportRows,
+    getUnverifiedAccountVerifyCredentials,
+    reserveUnverifiedAccountForVerify,
+    markUnverifiedAccountVerifyFailure,
+    moveUnverifiedAccountToSubPoolAfterVerify,
     markUnverifiedAccountCredentialsExported,
     markUnverifiedAccountSub2apiResult,
     listUnverifiedAccountSub2apiSubmittedExportRows,
@@ -8819,8 +9828,16 @@ module.exports = {
     markUnknownAccountSub2apiResult,
     listUnknownAccountSub2apiSubmittedExportRows,
     moveUnknownAccountToSub2Pool,
+    syncMfaPendingAccountsToPendingPool,
+    listMfaPendingAccounts,
+    getMfaPendingAccountCredentials,
+    reserveMfaPendingAccount,
+    markMfaPendingAccountFailure,
+    markMfaPendingAccountResult,
+    deleteMfaPendingAccounts,
     listSub2Accounts,
     listSub2AccountCredentialExportRows,
+    markSub2AccountSub2apiResult,
     markSub2AccountsExported,
     deleteSub2Accounts,
     deleteUnverifiedAccounts,
@@ -8878,6 +9895,8 @@ module.exports = {
     flushTaskEventLogs,
     getTaskStatus,
     getLatestMotherBatchRegisterTask,
+    getLatestMfaPendingCompletionTask,
+    getLatestUnverifiedReverifyTask,
     getLatestSub2ApiSubmitTask,
     listUpdateBlockingTasks,
     mutateTaskLogRawOutput,
