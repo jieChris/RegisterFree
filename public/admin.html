@@ -4170,13 +4170,37 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         <div id="sub2_account_pool" class="page-view">
             <div class="page-header">
                 <h1>Sub2号池</h1>
-                <p>这里集中管理已成功提交到 Sub2API 的账号；账号进入本池后会从月限/未验登号池移出，便于按 Sub2 状态统一导出和删除。</p>
+                <p>这里集中管理已成功提交到目标 API 的账号；账号进入本池后会从月限/未验登号池移出，便于按提交目标统一导出和删除。</p>
             </div>
             <div class="panel" style="margin-bottom: 24px;">
                 <div class="panel-header">
-                    <h2 class="panel-title">Sub2API OAuth 配置（全局共用）</h2>
+                    <h2 class="panel-title">提交目标配置（Sub2API / Codex2API，全局共用）</h2>
                 </div>
-                <div class="batch-actions" style="gap:10px; align-items:flex-end; margin-top: 16px;">
+                <div class="batch-actions" style="gap:10px; align-items:flex-end; margin-top: 16px; flex-wrap:wrap;">
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        提交目标
+                        <select id="sub2api_submit_target" class="asset-input" style="width:120px;" onchange="syncSub2ApiTargetUI(); markAdminConfigDirty();">
+                            <option value="sub2api">Sub2API</option>
+                            <option value="codex2api">Codex2API</option>
+                        </select>
+                    </label>
+                    <button type="button" class="btn btn-secondary" onclick="testSub2apiConfig(this)">
+                        <i data-lucide="activity"></i>
+                        测试连接
+                    </button>
+                    <button type="button" class="btn btn-success" onclick="saveSub2apiConfig(this)">
+                        <i data-lucide="save"></i>
+                        保存配置
+                    </button>
+                    <button type="button" class="btn btn-secondary" onclick="switchPage('phones')" title="Tiger SMS API Key、服务 code、国家和最高价在手机号池里维护，本页提交时共用同一份配置">
+                        <i data-lucide="smartphone"></i>
+                        Tiger SMS 配置
+                    </button>
+                </div>
+                <div id="sub2api_submit_target_hint" style="font-size:13px; color:var(--text-dim); margin-top:10px;">
+                    当前默认使用 Sub2API；可切换为 Codex2API，提交、补登、补验登都共享同一份 Sub2 号池。
+                </div>
+                <div id="sub2api_target_sub2_group" class="batch-actions" style="gap:10px; align-items:flex-end; margin-top: 16px; flex-wrap:wrap;">
                     <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
                         Base URL
                         <input type="text" id="sub2api_base_url" class="asset-input" placeholder="http://sub2api:8080" style="width:250px;">
@@ -4216,21 +4240,34 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         名称前缀
                         <input type="text" id="sub2api_openai_name_prefix" class="asset-input" placeholder="可空" style="width:150px;">
                     </label>
-                    <button type="button" class="btn btn-secondary" onclick="testSub2apiConfig(this)">
-                        <i data-lucide="activity"></i>
-                        测试连接
-                    </button>
-                    <button type="button" class="btn btn-success" onclick="saveSub2apiConfig(this)">
-                        <i data-lucide="save"></i>
-                        保存配置
-                    </button>
-                    <button type="button" class="btn btn-secondary" onclick="switchPage('phones')" title="Tiger SMS API Key、服务 code、国家和最高价在手机号池里维护，本页提交时共用同一份配置">
-                        <i data-lucide="smartphone"></i>
-                        Tiger SMS 配置
-                    </button>
+                </div>
+                <div id="sub2api_target_codex2_group" class="batch-actions" style="gap:10px; align-items:flex-end; margin-top: 16px; flex-wrap:wrap; display:none;">
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        Base URL
+                        <input type="text" id="codex2api_base_url" class="asset-input" placeholder="http://codex2api:8080" style="width:250px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        Admin Secret / Admin Key
+                        <input type="password" id="codex2api_admin_secret" class="asset-input" placeholder="留空不修改" autocomplete="new-password" style="width:250px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        鉴权方式
+                        <select id="codex2api_admin_auth_type" class="asset-input" style="width:120px;">
+                            <option value="admin_key">X-Admin-Key</option>
+                            <option value="bearer">Bearer</option>
+                        </select>
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        Redirect URI
+                        <input type="text" id="codex2api_openai_redirect_uri" class="asset-input" value="http://localhost:1455/auth/callback" placeholder="http://localhost:1455/auth/callback" style="width:310px;">
+                    </label>
+                    <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        名称前缀
+                        <input type="text" id="codex2api_openai_name_prefix" class="asset-input" placeholder="可空" style="width:150px;">
+                    </label>
                 </div>
                 <p style="font-size:13px; color:var(--text-dim); margin-top:10px;">
-                    月限号池、未验登号池和未知号池提交 Sub2API 时都会读取这里的 Sub2API 配置，并共用手机号池中的 Tiger SMS 配置；每个账号提交都会单独生成指纹并单独获取代理会话。
+                    月限号池、未验登号池和未知号池提交时都会读取这里选择的目标；每个账号提交都会单独生成指纹并单独获取代理会话。
                 </p>
             </div>
             <div id="sub2api_submit_progress" class="panel" style="display:none; margin-bottom: 24px; background: rgba(255, 255, 255, 0.02); border: 1px dashed rgba(255, 255, 255, 0.1);">
@@ -4783,6 +4820,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         let mailGatewayApiKeySaved = false;
         let tigerSmsApiKeySaved = false;
         let sub2apiAdminTokenSaved = false;
+        let codex2apiAdminSecretSaved = false;
         let poolEmailApiProvider = 'smsbower';
         let errorScreenshots = [];
         const errorScreenshotState = {
@@ -7636,7 +7674,26 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
         }
 
+        function syncSub2ApiTargetUI(targetValue = null) {
+            const targetSelect = document.getElementById('sub2api_submit_target');
+            const target = String(targetValue ?? targetSelect?.value ?? 'sub2api').trim().toLowerCase() === 'codex2api' ? 'codex2api' : 'sub2api';
+            if (targetSelect && targetSelect.value !== target) {
+                targetSelect.value = target;
+            }
+            const sub2Group = document.getElementById('sub2api_target_sub2_group');
+            const codex2Group = document.getElementById('sub2api_target_codex2_group');
+            if (sub2Group) sub2Group.style.display = target === 'sub2api' ? 'flex' : 'none';
+            if (codex2Group) codex2Group.style.display = target === 'codex2api' ? 'flex' : 'none';
+            const hint = document.getElementById('sub2api_submit_target_hint');
+            if (hint) {
+                hint.textContent = target === 'codex2api'
+                    ? '当前选择 Codex2API；Sub2 号池的提交、补登、补验登都将走 Codex2API，且共用 Tiger SMS / 独立代理与指纹。'
+                    : '当前默认使用 Sub2API；可切换为 Codex2API，提交、补登、补验登都共享同一份 Sub2 号池。';
+            }
+        }
+
         function readSub2apiConfigPayload() {
+            const submitTarget = String(document.getElementById('sub2api_submit_target')?.value || 'sub2api').trim().toLowerCase() === 'codex2api' ? 'codex2api' : 'sub2api';
             const baseUrl = String(document.getElementById('sub2api_base_url')?.value || '').trim().replace(/\/+$/, '');
             const adminToken = String(document.getElementById('sub2api_admin_token')?.value || '').trim();
             const authTypeRaw = String(document.getElementById('sub2api_admin_auth_type')?.value || 'api_key').trim().toLowerCase();
@@ -7646,7 +7703,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             const concurrency = Math.max(0, parseInt(document.getElementById('sub2api_openai_concurrency')?.value, 10) || 1);
             const priority = Math.max(0, parseInt(document.getElementById('sub2api_openai_priority')?.value, 10) || 50);
             const namePrefix = String(document.getElementById('sub2api_openai_name_prefix')?.value || '').trim();
+            const codex2BaseUrl = String(document.getElementById('codex2api_base_url')?.value || '').trim().replace(/\/+$/, '');
+            const codex2AdminSecret = String(document.getElementById('codex2api_admin_secret')?.value || '').trim();
+            const codex2AuthTypeRaw = String(document.getElementById('codex2api_admin_auth_type')?.value || 'admin_key').trim().toLowerCase();
+            const codex2RedirectUri = String(document.getElementById('codex2api_openai_redirect_uri')?.value || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback';
+            const codex2NamePrefix = String(document.getElementById('codex2api_openai_name_prefix')?.value || '').trim();
             return {
+                submitTarget,
                 baseUrl,
                 adminToken,
                 authType: authTypeRaw === 'bearer' ? 'bearer' : 'api_key',
@@ -7655,17 +7718,35 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 proxyId,
                 concurrency,
                 priority,
-                namePrefix
+                namePrefix,
+                codex2BaseUrl,
+                codex2AdminSecret,
+                codex2AuthType: codex2AuthTypeRaw === 'bearer' ? 'bearer' : 'admin_key',
+                codex2RedirectUri,
+                codex2NamePrefix
             };
         }
 
         function applySub2apiConfigResult(data = {}) {
-            if (data.adminTokenSet || data.admin_token_set || data.sub2api_admin_token_set) {
-                sub2apiAdminTokenSaved = true;
+            const submitTarget = String(data.submitTarget ?? data.target ?? data.submit_target ?? 'sub2api').trim().toLowerCase() === 'codex2api' ? 'codex2api' : 'sub2api';
+            const targetEl = document.getElementById('sub2api_submit_target');
+            if (targetEl) targetEl.value = submitTarget;
+            const sub2SecretState = data.adminTokenSet ?? data.admin_token_set ?? data.sub2api_admin_token_set;
+            if (sub2SecretState != null) {
+                sub2apiAdminTokenSaved = Boolean(sub2SecretState);
                 const tokenEl = document.getElementById('sub2api_admin_token');
                 if (tokenEl) {
                     tokenEl.value = '';
-                    tokenEl.placeholder = '已保存，留空继续使用';
+                    tokenEl.placeholder = sub2apiAdminTokenSaved ? '已保存，留空继续使用' : '留空不修改';
+                }
+            }
+            const codex2SecretState = data.codex2AdminSecretSet ?? data.codex2_admin_secret_set ?? data.codex2api_admin_secret_set;
+            if (codex2SecretState != null) {
+                codex2apiAdminSecretSaved = Boolean(codex2SecretState);
+                const secretEl = document.getElementById('codex2api_admin_secret');
+                if (secretEl) {
+                    secretEl.value = '';
+                    secretEl.placeholder = codex2apiAdminSecretSaved ? '已保存，留空继续使用' : '留空不修改';
                 }
             }
             const baseUrl = data.baseUrl ?? data.base_url ?? data.sub2api_base_url;
@@ -7706,12 +7787,36 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const el = document.getElementById('sub2api_openai_name_prefix');
                 if (el) el.value = String(namePrefix || '');
             }
+            const codex2BaseUrl = data.codex2BaseUrl ?? data.codex2_base_url ?? data.codex2api_base_url;
+            if (codex2BaseUrl != null) {
+                const el = document.getElementById('codex2api_base_url');
+                if (el) el.value = codex2BaseUrl || '';
+            }
+            const codex2AuthType = String(data.codex2AuthType ?? data.codex2_auth_type ?? data.codex2api_admin_auth_type ?? 'admin_key').toLowerCase();
+            const codex2AuthEl = document.getElementById('codex2api_admin_auth_type');
+            if (codex2AuthEl) codex2AuthEl.value = codex2AuthType === 'bearer' ? 'bearer' : 'admin_key';
+            const codex2RedirectUri = data.codex2RedirectUri ?? data.codex2_redirect_uri ?? data.codex2api_openai_redirect_uri;
+            if (codex2RedirectUri != null) {
+                const el = document.getElementById('codex2api_openai_redirect_uri');
+                if (el) el.value = codex2RedirectUri || 'http://localhost:1455/auth/callback';
+            }
+            const codex2NamePrefix = data.codex2NamePrefix ?? data.codex2_name_prefix ?? data.codex2api_openai_name_prefix;
+            if (codex2NamePrefix != null) {
+                const el = document.getElementById('codex2api_openai_name_prefix');
+                if (el) el.value = String(codex2NamePrefix || '');
+            }
+            syncSub2ApiTargetUI(submitTarget);
         }
 
         async function saveSub2apiConfig(btn = null) {
             const payload = readSub2apiConfigPayload();
-            if (!payload.baseUrl) {
+            const targetLabel = payload.submitTarget === 'codex2api' ? 'Codex2API' : 'Sub2API';
+            if (payload.submitTarget === 'sub2api' && !payload.baseUrl) {
                 showMessage('请先填写 Sub2API Base URL', 'warning');
+                return;
+            }
+            if (payload.submitTarget === 'codex2api' && !payload.codex2BaseUrl) {
+                showMessage('请先填写 Codex2API Base URL', 'warning');
                 return;
             }
             const originalHTML = btn ? btn.innerHTML : '';
@@ -7728,12 +7833,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 });
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok || data.success === false) {
-                    throw new Error(data.message || 'Sub2API 配置保存失败');
+                    throw new Error(data.message || `${targetLabel} 配置保存失败`);
                 }
                 applySub2apiConfigResult(data);
-                showMessage(data.message || 'Sub2API 配置已保存', 'success');
+                showMessage(data.message || `${targetLabel} 配置已保存`, 'success');
             } catch (error) {
-                showMessage(error.message || 'Sub2API 配置保存失败', 'error');
+                showMessage(error.message || `${targetLabel} 配置保存失败`, 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -7745,13 +7850,25 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         async function testSub2apiConfig(btn = null) {
             const payload = readSub2apiConfigPayload();
-            if (!payload.baseUrl) {
-                showMessage('请先填写 Sub2API Base URL', 'warning');
-                return;
-            }
-            if (!payload.adminToken && !sub2apiAdminTokenSaved) {
-                showMessage('请先填写 Sub2API Admin Token / Admin API Key', 'warning');
-                return;
+            const targetLabel = payload.submitTarget === 'codex2api' ? 'Codex2API' : 'Sub2API';
+            if (payload.submitTarget === 'sub2api') {
+                if (!payload.baseUrl) {
+                    showMessage('请先填写 Sub2API Base URL', 'warning');
+                    return;
+                }
+                if (!payload.adminToken && !sub2apiAdminTokenSaved) {
+                    showMessage('请先填写 Sub2API Admin Token / Admin API Key', 'warning');
+                    return;
+                }
+            } else {
+                if (!payload.codex2BaseUrl) {
+                    showMessage('请先填写 Codex2API Base URL', 'warning');
+                    return;
+                }
+                if (!payload.codex2AdminSecret && !codex2apiAdminSecretSaved) {
+                    showMessage('请先填写 Codex2API Admin Secret / Admin Key', 'warning');
+                    return;
+                }
             }
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
@@ -7767,12 +7884,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 });
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok || data.success === false) {
-                    throw new Error(data.message || 'Sub2API 连接测试失败');
+                    throw new Error(data.message || `${targetLabel} 连接测试失败`);
                 }
                 applySub2apiConfigResult(data);
-                showMessage(data.message || 'Sub2API 连接成功', 'success');
+                showMessage(data.message || `${targetLabel} 连接成功`, 'success');
             } catch (error) {
-                showMessage(error.message || 'Sub2API 连接测试失败', 'error');
+                showMessage(error.message || `${targetLabel} 连接测试失败`, 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -8598,7 +8715,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 || (summary.sourceType === 'unverified' || message.sourceType === 'unverified'
                     ? '未验登账号'
                     : (summary.sourceType === 'unknown' || message.sourceType === 'unknown' ? '未知号池账号' : '月限账号'));
+            const targetLabel = summary.targetLabel
+                || (summary.submitTarget === 'codex2api' || message.submitTarget === 'codex2api' ? 'Codex2API' : 'Sub2API');
             const parts = [
+                `目标 ${targetLabel}`,
                 `来源 ${sourceLabel}`,
                 target ? `进度 ${formatMotherBatchStatInteger(completed)}/${formatMotherBatchStatInteger(target)}` : `已完成 ${formatMotherBatchStatInteger(completed)}`,
                 `已尝试 ${formatMotherBatchStatInteger(attempted)}`,
@@ -10665,7 +10785,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         count: data.config.tiger_sms_count ?? 1
                     });
                     sub2apiAdminTokenSaved = Boolean(data.config.sub2api_admin_token_set);
+                    codex2apiAdminSecretSaved = Boolean(data.config.codex2api_admin_secret_set);
                     applySub2apiConfigResult({
+                        submitTarget: data.config.sub2api_submit_target || 'sub2api',
                         adminTokenSet: sub2apiAdminTokenSaved,
                         baseUrl: data.config.sub2api_base_url || '',
                         authType: data.config.sub2api_admin_auth_type || 'api_key',
@@ -10674,7 +10796,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         proxyId: data.config.sub2api_openai_proxy_id || '',
                         concurrency: data.config.sub2api_openai_concurrency ?? 1,
                         priority: data.config.sub2api_openai_priority ?? 50,
-                        namePrefix: data.config.sub2api_openai_name_prefix || ''
+                        namePrefix: data.config.sub2api_openai_name_prefix || '',
+                        codex2BaseUrl: data.config.codex2api_base_url || '',
+                        codex2AdminSecretSet: codex2apiAdminSecretSaved,
+                        codex2AuthType: data.config.codex2api_admin_auth_type || 'admin_key',
+                        codex2RedirectUri: data.config.codex2api_openai_redirect_uri || 'http://localhost:1455/auth/callback',
+                        codex2NamePrefix: data.config.codex2api_openai_name_prefix || ''
                     });
                     smsbowerApiKeySaved = Boolean(data.config.smsbower_api_key_set);
                     applySmsbowerConfigResult({
@@ -11255,6 +11382,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 'mail_gateway_split_count',
                 'mail_gateway_split_mode',
                 'mail_gateway_split_suffix',
+                'sub2api_submit_target',
                 'sub2api_base_url',
                 'sub2api_admin_token',
                 'sub2api_admin_auth_type',
@@ -11264,6 +11392,11 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 'sub2api_openai_concurrency',
                 'sub2api_openai_priority',
                 'sub2api_openai_name_prefix',
+                'codex2api_base_url',
+                'codex2api_admin_secret',
+                'codex2api_admin_auth_type',
+                'codex2api_openai_redirect_uri',
+                'codex2api_openai_name_prefix',
                 'cdk_count',
                 'product_gen_count',
                 'product_candidate_prepare_count',
@@ -11541,6 +11674,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 pool_email_split_count: Math.max(1, Math.min(999, parseInt(document.getElementById('pool_email_split_count')?.value, 10) || 5)),
                 pool_email_split_mode: String(document.getElementById('pool_email_split_mode')?.value || 'standard'),
                 pool_email_split_suffix: readPoolEmailSplitSuffixInput('pool_email_split_suffix'),
+                sub2api_submit_target: String(document.getElementById('sub2api_submit_target')?.value || 'sub2api').trim().toLowerCase() === 'codex2api' ? 'codex2api' : 'sub2api',
                 sub2api_base_url: String(document.getElementById('sub2api_base_url')?.value || '').trim().replace(/\/+$/, ''),
                 sub2api_admin_token: String(document.getElementById('sub2api_admin_token')?.value || '').trim(),
                 sub2api_admin_auth_type: String(document.getElementById('sub2api_admin_auth_type')?.value || 'api_key').trim().toLowerCase() === 'bearer' ? 'bearer' : 'api_key',
@@ -11550,6 +11684,11 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 sub2api_openai_concurrency: Math.max(0, parseInt(document.getElementById('sub2api_openai_concurrency')?.value, 10) || 1),
                 sub2api_openai_priority: Math.max(0, parseInt(document.getElementById('sub2api_openai_priority')?.value, 10) || 50),
                 sub2api_openai_name_prefix: String(document.getElementById('sub2api_openai_name_prefix')?.value || '').trim(),
+                codex2api_base_url: String(document.getElementById('codex2api_base_url')?.value || '').trim().replace(/\/+$/, ''),
+                codex2api_admin_secret: String(document.getElementById('codex2api_admin_secret')?.value || '').trim(),
+                codex2api_admin_auth_type: String(document.getElementById('codex2api_admin_auth_type')?.value || 'admin_key').trim().toLowerCase() === 'bearer' ? 'bearer' : 'admin_key',
+                codex2api_openai_redirect_uri: String(document.getElementById('codex2api_openai_redirect_uri')?.value || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback',
+                codex2api_openai_name_prefix: String(document.getElementById('codex2api_openai_name_prefix')?.value || '').trim(),
                 cdk_count: Math.max(1, Math.min(100, parseInt(document.getElementById('cdk_count')?.value, 10) || 1)),
                 cdk_generate_type: String(currentGenerateType || '自助').trim() === '成品' ? '成品' : '自助',
                 product_gen_count: Math.max(1, Math.min(999, parseInt(document.getElementById('product_gen_count')?.value, 10) || 1)),

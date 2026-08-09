@@ -26,10 +26,15 @@ const {
 const {
     DEFAULT_SUB2API_OPENAI_REDIRECT_URI,
     createSub2ApiClient,
+    createCodex2ApiClient,
     normalizeSub2ApiBaseUrl,
+    normalizeCodex2ApiBaseUrl,
     normalizeSub2ApiAdminAuthType,
+    normalizeCodex2ApiAdminAuthType,
     normalizeSub2ApiAdminToken,
+    normalizeCodex2ApiAdminSecret,
     normalizeSub2ApiRedirectUri,
+    normalizeCodex2ApiRedirectUri,
     parseSub2ApiGroupIds,
     normalizeOptionalInteger,
     redactSub2ApiSecret
@@ -5797,11 +5802,30 @@ function normalizeSub2ApiText(value, fallback = '') {
     return text || fallback;
 }
 
+function normalizeSub2ApiSubmitTarget(value, fallback = 'sub2api') {
+    const raw = String(value ?? fallback ?? 'sub2api').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    if (['codex2api', 'codex2', 'codex_2_api', 'codex'].includes(raw)) return 'codex2api';
+    if (['sub2api', 'sub2', 'sub_2_api', 'sub2_api', ''].includes(raw)) return 'sub2api';
+    return normalizeSub2ApiSubmitTarget(fallback || 'sub2api', 'sub2api');
+}
+
+function getSub2ApiSubmitTargetLabel(value) {
+    return normalizeSub2ApiSubmitTarget(value) === 'codex2api' ? 'Codex2API' : 'Sub2API';
+}
+
 function normalizeSub2ApiConfigShape(raw = {}, fallback = {}) {
+    const submitTarget = normalizeSub2ApiSubmitTarget(
+        raw.submitTarget ?? raw.submit_target ?? raw.target ?? fallback.submitTarget ?? process.env.SUB2API_SUBMIT_TARGET ?? process.env.OAUTH_SUBMIT_TARGET ?? 'sub2api'
+    );
     const adminToken = normalizeSub2ApiAdminToken(raw.adminToken ?? raw.admin_token ?? fallback.adminToken ?? '');
     const proxyId = normalizeOptionalInteger(raw.proxyId ?? raw.proxy_id ?? fallback.proxyId ?? null, { min: 1, fallback: null });
     const baseUrlRaw = normalizeSub2ApiText(raw.baseUrl ?? raw.base_url ?? fallback.baseUrl ?? '');
+    const codex2BaseUrlRaw = normalizeSub2ApiText(raw.codex2BaseUrl ?? raw.codex2_base_url ?? fallback.codex2BaseUrl ?? '');
+    const codex2AdminSecret = normalizeCodex2ApiAdminSecret(
+        raw.codex2AdminSecret ?? raw.codex2_admin_secret ?? raw.codex2AdminToken ?? raw.codex2_admin_token ?? fallback.codex2AdminSecret ?? ''
+    );
     return {
+        submitTarget,
         baseUrl: baseUrlRaw ? normalizeSub2ApiBaseUrl(baseUrlRaw) : '',
         adminToken,
         authType: normalizeSub2ApiAdminAuthType(raw.authType ?? raw.auth_type ?? fallback.authType ?? 'api_key', adminToken),
@@ -5812,12 +5836,18 @@ function normalizeSub2ApiConfigShape(raw = {}, fallback = {}) {
         proxyId,
         concurrency: Math.max(0, Number(raw.concurrency ?? fallback.concurrency ?? 1) || 1),
         priority: Math.max(0, Number(raw.priority ?? fallback.priority ?? 50) || 50),
-        namePrefix: normalizeSub2ApiText(raw.namePrefix ?? raw.name_prefix ?? fallback.namePrefix ?? '')
+        namePrefix: normalizeSub2ApiText(raw.namePrefix ?? raw.name_prefix ?? fallback.namePrefix ?? ''),
+        codex2BaseUrl: codex2BaseUrlRaw ? normalizeCodex2ApiBaseUrl(codex2BaseUrlRaw) : '',
+        codex2AdminSecret,
+        codex2AuthType: normalizeCodex2ApiAdminAuthType(raw.codex2AuthType ?? raw.codex2_auth_type ?? fallback.codex2AuthType ?? 'admin_key'),
+        codex2RedirectUri: normalizeCodex2ApiRedirectUri(raw.codex2RedirectUri ?? raw.codex2_redirect_uri ?? fallback.codex2RedirectUri ?? DEFAULT_SUB2API_OPENAI_REDIRECT_URI),
+        codex2NamePrefix: normalizeSub2ApiText(raw.codex2NamePrefix ?? raw.codex2_name_prefix ?? fallback.codex2NamePrefix ?? '')
     };
 }
 
 async function getStoredSub2ApiConfig() {
     const [
+        submitTarget,
         baseUrl,
         adminToken,
         authType,
@@ -5826,8 +5856,14 @@ async function getStoredSub2ApiConfig() {
         proxyId,
         concurrency,
         priority,
-        namePrefix
+        namePrefix,
+        codex2BaseUrl,
+        codex2AdminSecret,
+        codex2AuthType,
+        codex2RedirectUri,
+        codex2NamePrefix
     ] = await Promise.all([
+        store.getAppConfigValue('sub2api_submit_target', process.env.SUB2API_SUBMIT_TARGET || process.env.OAUTH_SUBMIT_TARGET || 'sub2api'),
         store.getAppConfigValue('sub2api_base_url', process.env.SUB2API_BASE_URL || ''),
         store.getAppConfigValue('sub2api_admin_token', process.env.SUB2API_ADMIN_TOKEN || ''),
         store.getAppConfigValue('sub2api_admin_auth_type', process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key'),
@@ -5836,9 +5872,15 @@ async function getStoredSub2ApiConfig() {
         store.getAppConfigValue('sub2api_openai_proxy_id', process.env.SUB2API_OPENAI_PROXY_ID || ''),
         store.getAppConfigValue('sub2api_openai_concurrency', process.env.SUB2API_OPENAI_CONCURRENCY || '1'),
         store.getAppConfigValue('sub2api_openai_priority', process.env.SUB2API_OPENAI_PRIORITY || '50'),
-        store.getAppConfigValue('sub2api_openai_name_prefix', process.env.SUB2API_OPENAI_NAME_PREFIX || '')
+        store.getAppConfigValue('sub2api_openai_name_prefix', process.env.SUB2API_OPENAI_NAME_PREFIX || ''),
+        store.getAppConfigValue('codex2api_base_url', process.env.CODEX2API_BASE_URL || ''),
+        store.getAppConfigValue('codex2api_admin_secret', process.env.CODEX2API_ADMIN_SECRET || ''),
+        store.getAppConfigValue('codex2api_admin_auth_type', process.env.CODEX2API_ADMIN_AUTH_TYPE || 'admin_key'),
+        store.getAppConfigValue('codex2api_openai_redirect_uri', process.env.CODEX2API_OPENAI_REDIRECT_URI || DEFAULT_SUB2API_OPENAI_REDIRECT_URI),
+        store.getAppConfigValue('codex2api_openai_name_prefix', process.env.CODEX2API_OPENAI_NAME_PREFIX || '')
     ]);
     return normalizeSub2ApiConfigShape({
+        submitTarget,
         baseUrl,
         adminToken,
         authType,
@@ -5847,12 +5889,18 @@ async function getStoredSub2ApiConfig() {
         proxyId,
         concurrency,
         priority,
-        namePrefix
+        namePrefix,
+        codex2BaseUrl,
+        codex2AdminSecret,
+        codex2AuthType,
+        codex2RedirectUri,
+        codex2NamePrefix
     });
 }
 
 async function saveSub2ApiConfigValues(config = {}) {
     const stored = await getStoredSub2ApiConfig().catch(() => ({
+        submitTarget: 'sub2api',
         baseUrl: '',
         adminToken: '',
         authType: 'api_key',
@@ -5861,10 +5909,16 @@ async function saveSub2ApiConfigValues(config = {}) {
         proxyId: null,
         concurrency: 1,
         priority: 50,
-        namePrefix: ''
+        namePrefix: '',
+        codex2BaseUrl: '',
+        codex2AdminSecret: '',
+        codex2AuthType: 'admin_key',
+        codex2RedirectUri: DEFAULT_SUB2API_OPENAI_REDIRECT_URI,
+        codex2NamePrefix: ''
     }));
     const next = normalizeSub2ApiConfigShape(config, stored);
     const tasks = [
+        store.setAppConfigValue('sub2api_submit_target', next.submitTarget),
         store.setAppConfigValue('sub2api_base_url', next.baseUrl),
         store.setAppConfigValue('sub2api_admin_auth_type', next.authType),
         store.setAppConfigValue('sub2api_openai_redirect_uri', next.redirectUri),
@@ -5872,7 +5926,11 @@ async function saveSub2ApiConfigValues(config = {}) {
         store.setAppConfigValue('sub2api_openai_proxy_id', next.proxyId ? String(next.proxyId) : ''),
         store.setAppConfigValue('sub2api_openai_concurrency', String(next.concurrency)),
         store.setAppConfigValue('sub2api_openai_priority', String(next.priority)),
-        store.setAppConfigValue('sub2api_openai_name_prefix', next.namePrefix)
+        store.setAppConfigValue('sub2api_openai_name_prefix', next.namePrefix),
+        store.setAppConfigValue('codex2api_base_url', next.codex2BaseUrl),
+        store.setAppConfigValue('codex2api_admin_auth_type', next.codex2AuthType),
+        store.setAppConfigValue('codex2api_openai_redirect_uri', next.codex2RedirectUri),
+        store.setAppConfigValue('codex2api_openai_name_prefix', next.codex2NamePrefix)
     ];
     const adminTokenInput = normalizeSub2ApiAdminToken(config.adminToken ?? config.admin_token ?? '');
     if (adminTokenInput) {
@@ -5880,12 +5938,20 @@ async function saveSub2ApiConfigValues(config = {}) {
         next.adminToken = adminTokenInput;
         next.authType = normalizeSub2ApiAdminAuthType(next.authType, adminTokenInput);
     }
+    const codex2AdminSecretInput = normalizeCodex2ApiAdminSecret(config.codex2AdminSecret ?? config.codex2_admin_secret ?? config.codex2AdminToken ?? config.codex2_admin_token ?? '');
+    if (codex2AdminSecretInput) {
+        tasks.push(store.setAppConfigValue('codex2api_admin_secret', codex2AdminSecretInput));
+        next.codex2AdminSecret = codex2AdminSecretInput;
+    }
     await Promise.all(tasks);
     return next;
 }
 
 function buildSub2ApiConfigResponse(config, extra = {}) {
     return {
+        submitTarget: config.submitTarget,
+        target: config.submitTarget,
+        targetLabel: getSub2ApiSubmitTargetLabel(config.submitTarget),
         baseUrl: config.baseUrl,
         adminTokenSet: Boolean(config.adminToken),
         authType: config.authType,
@@ -5895,6 +5961,11 @@ function buildSub2ApiConfigResponse(config, extra = {}) {
         concurrency: config.concurrency,
         priority: config.priority,
         namePrefix: config.namePrefix,
+        codex2BaseUrl: config.codex2BaseUrl,
+        codex2AdminSecretSet: Boolean(config.codex2AdminSecret),
+        codex2AuthType: config.codex2AuthType,
+        codex2RedirectUri: config.codex2RedirectUri,
+        codex2NamePrefix: config.codex2NamePrefix,
         ...extra
     };
 }
@@ -6236,6 +6307,7 @@ app.post('/api/admin/sub2api/config', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
         const config = await saveSub2ApiConfigValues({
+            submitTarget: req.body?.submitTarget ?? req.body?.submit_target ?? req.body?.target ?? 'sub2api',
             adminToken: req.body?.adminToken ?? req.body?.admin_token ?? '',
             baseUrl: req.body?.baseUrl ?? req.body?.base_url ?? '',
             authType: req.body?.authType ?? req.body?.auth_type ?? 'api_key',
@@ -6244,11 +6316,16 @@ app.post('/api/admin/sub2api/config', authenticateAdmin, async (req, res) => {
             proxyId: req.body?.proxyId ?? req.body?.proxy_id ?? '',
             concurrency: req.body?.concurrency ?? 1,
             priority: req.body?.priority ?? 50,
-            namePrefix: req.body?.namePrefix ?? req.body?.name_prefix ?? ''
+            namePrefix: req.body?.namePrefix ?? req.body?.name_prefix ?? '',
+            codex2BaseUrl: req.body?.codex2BaseUrl ?? req.body?.codex2_base_url ?? '',
+            codex2AdminSecret: req.body?.codex2AdminSecret ?? req.body?.codex2_admin_secret ?? req.body?.codex2AdminToken ?? req.body?.codex2_admin_token ?? '',
+            codex2AuthType: req.body?.codex2AuthType ?? req.body?.codex2_auth_type ?? 'admin_key',
+            codex2RedirectUri: req.body?.codex2RedirectUri ?? req.body?.codex2_redirect_uri ?? DEFAULT_SUB2API_OPENAI_REDIRECT_URI,
+            codex2NamePrefix: req.body?.codex2NamePrefix ?? req.body?.codex2_name_prefix ?? ''
         });
         res.json({
             success: true,
-            message: 'Sub2API 配置已保存',
+            message: `${getSub2ApiSubmitTargetLabel(config.submitTarget)} 配置已保存`,
             ...buildSub2ApiConfigResponse(config)
         });
     } catch (error) {
@@ -6261,7 +6338,9 @@ app.post('/api/admin/sub2api/test', authenticateAdmin, async (req, res) => {
         await ensureStoreReady();
         const stored = await getStoredSub2ApiConfig();
         const adminTokenInput = normalizeSub2ApiAdminToken(req.body?.adminToken ?? req.body?.admin_token ?? '');
+        const codex2AdminSecretInput = normalizeCodex2ApiAdminSecret(req.body?.codex2AdminSecret ?? req.body?.codex2_admin_secret ?? req.body?.codex2AdminToken ?? req.body?.codex2_admin_token ?? '');
         const config = normalizeSub2ApiConfigShape({
+            submitTarget: req.body?.submitTarget ?? req.body?.submit_target ?? req.body?.target ?? stored.submitTarget,
             baseUrl: req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl,
             adminToken: adminTokenInput || stored.adminToken,
             authType: req.body?.authType ?? req.body?.auth_type ?? stored.authType,
@@ -6270,17 +6349,32 @@ app.post('/api/admin/sub2api/test', authenticateAdmin, async (req, res) => {
             proxyId: req.body?.proxyId ?? req.body?.proxy_id ?? stored.proxyId,
             concurrency: req.body?.concurrency ?? stored.concurrency,
             priority: req.body?.priority ?? stored.priority,
-            namePrefix: req.body?.namePrefix ?? req.body?.name_prefix ?? stored.namePrefix
-        });
-        const client = createSub2ApiClient({
-            baseUrl: config.baseUrl,
-            adminToken: config.adminToken,
-            authType: config.authType
-        });
-        await client.request('/api/v1/admin/accounts?page=1&page_size=1', {}, { method: 'GET' });
+            namePrefix: req.body?.namePrefix ?? req.body?.name_prefix ?? stored.namePrefix,
+            codex2BaseUrl: req.body?.codex2BaseUrl ?? req.body?.codex2_base_url ?? stored.codex2BaseUrl,
+            codex2AdminSecret: codex2AdminSecretInput || stored.codex2AdminSecret,
+            codex2AuthType: req.body?.codex2AuthType ?? req.body?.codex2_auth_type ?? stored.codex2AuthType,
+            codex2RedirectUri: req.body?.codex2RedirectUri ?? req.body?.codex2_redirect_uri ?? stored.codex2RedirectUri,
+            codex2NamePrefix: req.body?.codex2NamePrefix ?? req.body?.codex2_name_prefix ?? stored.codex2NamePrefix
+        }, stored);
+        const targetLabel = getSub2ApiSubmitTargetLabel(config.submitTarget);
+        if (config.submitTarget === 'codex2api') {
+            const client = createCodex2ApiClient({
+                baseUrl: config.codex2BaseUrl,
+                adminSecret: config.codex2AdminSecret,
+                authType: config.codex2AuthType
+            });
+            await client.request('/api/admin/health', {}, { method: 'GET' });
+        } else {
+            const client = createSub2ApiClient({
+                baseUrl: config.baseUrl,
+                adminToken: config.adminToken,
+                authType: config.authType
+            });
+            await client.request('/api/v1/admin/accounts?page=1&page_size=1', {}, { method: 'GET' });
+        }
         res.json({
             success: true,
-            message: 'Sub2API 连接成功',
+            message: `${targetLabel} 连接成功`,
             ...buildSub2ApiConfigResponse(config)
         });
     } catch (error) {
@@ -10136,7 +10230,7 @@ app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req
         await ensureStoreReady();
         const ids = normalizeAdminNumericIds(req.body?.ids);
         if (!ids.length) {
-            return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的月限账号' });
+            return res.status(400).json({ success: false, message: '请先勾选要提交的月限账号' });
         }
         const rows = await store.listSubAccountCredentialExportRows(ids);
         const launched = await startSub2ApiSubmitTask({
@@ -10154,7 +10248,9 @@ app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req
             skipped: launched.skipped,
             targetCount: launched.targetCount,
             oauthMode: launched.oauthMode,
-            message: `Sub2API 后台提交任务已启动：月限账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
+            submitTarget: launched.submitTarget,
+            targetLabel: launched.targetLabel,
+            message: `${launched.targetLabel || 'Sub2API'} 后台提交任务已启动：月限账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
         });
     } catch (error) {
         const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
@@ -10296,12 +10392,10 @@ function buildSub2ApiSubmitStats({ startedAt = Date.now(), targetCount = 0, atte
 
 async function loadSub2ApiSubmitRuntimeConfig(reqBody = {}) {
     const storedConfig = await getStoredSub2ApiConfig();
-    if (!storedConfig.baseUrl) {
-        throw createAdminRouteError(400, '请先配置 Sub2API Base URL');
-    }
-    if (!storedConfig.adminToken) {
-        throw createAdminRouteError(400, '请先配置 Sub2API Admin Token / Admin API Key');
-    }
+    const submitTarget = normalizeSub2ApiSubmitTarget(
+        reqBody?.submitTarget ?? reqBody?.submit_target ?? reqBody?.target ?? storedConfig.submitTarget
+    );
+    const targetLabel = getSub2ApiSubmitTargetLabel(submitTarget);
     const tigerConfig = await getStoredTigerSmsConfig();
     if (!tigerConfig.apiKey) {
         throw createAdminRouteError(400, '请先配置 Tiger SMS API Key');
@@ -10309,24 +10403,47 @@ async function loadSub2ApiSubmitRuntimeConfig(reqBody = {}) {
     if (!tigerConfig.serviceCode) {
         throw createAdminRouteError(400, '请先配置 Tiger SMS 服务 code，用于 OAuth 手机验证');
     }
-    const client = createSub2ApiClient({
-        baseUrl: storedConfig.baseUrl,
-        adminToken: storedConfig.adminToken,
-        authType: storedConfig.authType
-    });
+    if (submitTarget === 'codex2api') {
+        if (!storedConfig.codex2BaseUrl) {
+            throw createAdminRouteError(400, '请先配置 Codex2API Base URL');
+        }
+        if (!storedConfig.codex2AdminSecret) {
+            throw createAdminRouteError(400, '请先配置 Codex2API Admin Secret / Admin Key');
+        }
+    } else {
+        if (!storedConfig.baseUrl) {
+            throw createAdminRouteError(400, '请先配置 Sub2API Base URL');
+        }
+        if (!storedConfig.adminToken) {
+            throw createAdminRouteError(400, '请先配置 Sub2API Admin Token / Admin API Key');
+        }
+    }
+    const client = submitTarget === 'codex2api'
+        ? createCodex2ApiClient({
+            baseUrl: storedConfig.codex2BaseUrl,
+            adminSecret: storedConfig.codex2AdminSecret,
+            authType: storedConfig.codex2AuthType
+        })
+        : createSub2ApiClient({
+            baseUrl: storedConfig.baseUrl,
+            adminToken: storedConfig.adminToken,
+            authType: storedConfig.authType
+        });
     const oauthSubmitMode = normalizeSub2ApiOAuthSubmitMode(reqBody?.oauthMode ?? reqBody?.oauth_mode ?? process.env.SUB2API_OAUTH_MODE ?? 'auto');
     const oauthTimeoutMs = Math.max(60000, Number(reqBody?.timeoutMs || reqBody?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000);
     const oauthHeadful = String(reqBody?.headful || '').trim() === '1' || reqBody?.headful === true;
     const resubmit = reqBody?.resubmit === true || String(reqBody?.resubmit || '').trim() === '1';
-    return { storedConfig, tigerConfig, client, oauthSubmitMode, oauthTimeoutMs, oauthHeadful, resubmit };
+    return { storedConfig, tigerConfig, client, oauthSubmitMode, oauthTimeoutMs, oauthHeadful, resubmit, submitTarget, targetLabel };
 }
 
 async function submitOneAccountCredentialRowToSub2Api(row, context = {}) {
     const storedConfig = context.storedConfig;
     const tigerConfig = context.tigerConfig;
     const client = context.client;
+    const submitTarget = normalizeSub2ApiSubmitTarget(context.submitTarget ?? storedConfig?.submitTarget ?? 'sub2api');
+    const targetLabel = context.targetLabel || getSub2ApiSubmitTargetLabel(submitTarget);
     if (!row || !row.email) {
-        throw new Error('账号行为空，无法提交 Sub2API');
+        throw new Error(`账号行为空，无法提交 ${targetLabel}`);
     }
     if (row.sub2apiSubmitted && !context.resubmit) {
         return {
@@ -10337,20 +10454,30 @@ async function submitOneAccountCredentialRowToSub2Api(row, context = {}) {
             message: '已提交过，跳过；如需重提请勾选强制重提'
         };
     }
-    const auth = await client.generateOpenAIAuthUrl({
-        redirectUri: storedConfig.redirectUri,
-        proxyId: storedConfig.proxyId
-    });
+    const oauthProxy = await getSub2ApiOAuthSubmitProxy(context.usedProxyKeys || new Set());
+    const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
+    const redirectUri = submitTarget === 'codex2api'
+        ? storedConfig.codex2RedirectUri
+        : storedConfig.redirectUri;
+    const auth = await client.generateOpenAIAuthUrl(
+        submitTarget === 'codex2api'
+            ? {
+                redirectUri,
+                proxyUrl: oauthProxy.proxy
+            }
+            : {
+                redirectUri,
+                proxyId: storedConfig.proxyId
+            }
+    );
     const authUrl = String(auth.auth_url || auth.authUrl || '').trim();
     const sessionId = String(auth.session_id || auth.sessionId || '').trim();
     if (!authUrl || !sessionId) {
-        throw new Error('Sub2API 未返回 auth_url/session_id');
+        throw new Error(`${targetLabel} 未返回 auth_url/session_id`);
     }
-    const oauthProxy = await getSub2ApiOAuthSubmitProxy(context.usedProxyKeys || new Set());
-    const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
     const oauthFlowConfig = {
         authUrl,
-        redirectUri: storedConfig.redirectUri,
+        redirectUri,
         email: row.email,
         password: row.password,
         mfaLink: row.mfaLink,
@@ -10392,7 +10519,7 @@ async function submitOneAccountCredentialRowToSub2Api(row, context = {}) {
             const httpMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
             oauthAttempts.push({ mode: 'http', success: false, message: httpMessage });
             if (context.oauthSubmitMode === 'http') {
-                throw new Error(`Sub2API HTTP OAuth 失败: ${httpMessage}`);
+                throw new Error(`${targetLabel} HTTP OAuth 失败: ${httpMessage}`);
             }
         }
     }
@@ -10411,38 +10538,48 @@ async function submitOneAccountCredentialRowToSub2Api(row, context = {}) {
     }
     const callback = childResult.result || {};
     if (!String(callback.code || '').trim()) {
-        throw new Error(`Sub2API OAuth ${usedOAuthMode || context.oauthSubmitMode} 模式未返回 code`);
+        throw new Error(`${targetLabel} OAuth ${usedOAuthMode || context.oauthSubmitMode} 模式未返回 code`);
     }
     const oauthMode = usedOAuthMode || context.oauthSubmitMode || 'oauth';
-    const sub2Name = `${storedConfig.namePrefix || ''}${row.email}`;
-    const created = await client.createOpenAIAccountFromOAuth({
+    const namePrefix = submitTarget === 'codex2api' ? storedConfig.codex2NamePrefix : storedConfig.namePrefix;
+    const accountName = `${namePrefix || ''}${row.email}`;
+    const createPayload = {
         sessionId,
         code: callback.code,
         state: callback.state,
-        redirectUri: storedConfig.redirectUri,
-        proxyId: storedConfig.proxyId,
-        name: sub2Name,
-        groupIds: parseSub2ApiGroupIds(storedConfig.groupIdsText),
-        concurrency: storedConfig.concurrency,
-        priority: storedConfig.priority
-    });
+        redirectUri,
+        name: accountName
+    };
+    if (submitTarget === 'codex2api') {
+        if (oauthProxy.proxy) {
+            createPayload.proxyUrl = oauthProxy.proxy;
+        }
+    } else {
+        createPayload.proxyId = storedConfig.proxyId;
+        createPayload.groupIds = parseSub2ApiGroupIds(storedConfig.groupIdsText);
+        createPayload.concurrency = storedConfig.concurrency;
+        createPayload.priority = storedConfig.priority;
+    }
+    const created = await client.createOpenAIAccountFromOAuth(createPayload);
     const accountId = String(created.id || created.account_id || created.accountId || created?.account?.id || '').trim();
     const phone = callback.phone || callback.phone_number || null;
     item.success = true;
     item.accountId = accountId;
     item.oauthMode = oauthMode;
     item.phone = phone;
-    item.message = accountId ? `已通过 ${oauthMode} 提交到 Sub2API，account_id=${accountId}` : `已通过 ${oauthMode} 提交到 Sub2API`;
+    item.message = accountId ? `已通过 ${oauthMode} 提交到 ${targetLabel}，account_id=${accountId}` : `已通过 ${oauthMode} 提交到 ${targetLabel}`;
     if (oauthAttempts.length) {
         item.oauthAttempts = oauthAttempts;
     }
     item.metadata = {
         success: true,
         accountId,
-        groupIdsText: storedConfig.groupIdsText,
-        name: sub2Name,
-        priority: storedConfig.priority,
-        concurrency: storedConfig.concurrency,
+        submitTarget,
+        targetLabel,
+        groupIdsText: submitTarget === 'codex2api' ? '' : storedConfig.groupIdsText,
+        name: accountName,
+        priority: submitTarget === 'codex2api' ? 0 : storedConfig.priority,
+        concurrency: submitTarget === 'codex2api' ? 0 : storedConfig.concurrency,
         oauthMode,
         phone,
         proxySource: item.proxySource,
@@ -10463,12 +10600,14 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
         throw createAdminRouteError(400, getSub2ApiSubmitEmptyMessage(normalizedSourceType));
     }
     const runtime = await loadSub2ApiSubmitRuntimeConfig(reqBody);
+    const submitTarget = runtime.submitTarget || 'sub2api';
+    const targetLabel = runtime.targetLabel || getSub2ApiSubmitTargetLabel(submitTarget);
     const requestedMap = new Set(rows.map((row) => Number(row.id)));
     const initialSkipped = ids.filter((id) => !requestedMap.has(Number(id))).length;
     const targetCount = rows.length;
-    const cdkCode = `SUB2API_SUBMIT:${normalizedSourceType}:${targetCount}`;
+    const cdkCode = `SUB2API_SUBMIT:${submitTarget}:${normalizedSourceType}:${targetCount}`;
     const task = await store.createTaskLog({
-        tokenPreview: 'SUB2API_SUBMIT',
+        tokenPreview: `${targetLabel}_SUBMIT`,
         cdkCode,
         status: 'running',
         progress: 0
@@ -10487,6 +10626,8 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
     const buildSummary = () => ({
         kind: 'sub2api_submit',
         sourceType: normalizedSourceType,
+        submitTarget,
+        targetLabel,
         accountLabel,
         targetCount,
         requestedCount: ids.length,
@@ -10541,15 +10682,15 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
 
     (async () => {
         try {
-            logTask(task.jobKey, `Sub2API 后台提交任务启动：${accountLabel} ${targetCount} 个，模式 ${runtime.oauthSubmitMode}，每个账号独立指纹/代理会话`);
-            await updateProgress(`Sub2API 后台提交任务已启动：${accountLabel} ${targetCount} 个`, 1, 'running');
+            logTask(task.jobKey, `${targetLabel} 后台提交任务启动：${accountLabel} ${targetCount} 个，模式 ${runtime.oauthSubmitMode}，每个账号独立指纹/代理会话`);
+            await updateProgress(`${targetLabel} 后台提交任务已启动：${accountLabel} ${targetCount} 个`, 1, 'running');
             for (const row of rows) {
                 if (aborted) {
                     break;
                 }
                 activeCount = 1;
                 attemptCount += 1;
-                await updateProgress(`Sub2API OAuth 提交中 (${attemptCount}/${targetCount})：${row.email}`);
+                await updateProgress(`${targetLabel} OAuth 提交中 (${attemptCount}/${targetCount})：${row.email}`);
                 const itemBase = { id: row.id, email: row.email, success: false, message: '' };
                 try {
                     const item = await submitOneAccountCredentialRowToSub2Api(row, {
@@ -10564,10 +10705,12 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
                         const metadata = item.metadata || {
                             success: true,
                             accountId: item.accountId,
+                            submitTarget,
+                            targetLabel,
                             groupIdsText: runtime.storedConfig.groupIdsText,
-                            name: `${runtime.storedConfig.namePrefix || ''}${row.email}`,
-                            priority: runtime.storedConfig.priority,
-                            concurrency: runtime.storedConfig.concurrency,
+                            name: `${submitTarget === 'codex2api' ? (runtime.storedConfig.codex2NamePrefix || '') : (runtime.storedConfig.namePrefix || '')}${row.email}`,
+                            priority: submitTarget === 'codex2api' ? 0 : runtime.storedConfig.priority,
+                            concurrency: submitTarget === 'codex2api' ? 0 : runtime.storedConfig.concurrency,
                             oauthMode: item.oauthMode,
                             phone: item.phone,
                             proxySource: item.proxySource,
@@ -10605,19 +10748,19 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
                 } finally {
                     activeCount = 0;
                 }
-                await updateProgress(`Sub2API OAuth 提交进度：成功 ${successCount}，失败 ${failedCount}，跳过 ${skipped}`);
+                await updateProgress(`${targetLabel} OAuth 提交进度：成功 ${successCount}，失败 ${failedCount}，跳过 ${skipped}`);
             }
             const finalStatus = aborted ? 'maintenance' : (successCount > 0 ? 'success' : 'failed');
             const finalMessage = aborted
-                ? `Sub2API 提交任务已停止：成功 ${successCount} 个，失败 ${failedCount} 个，跳过 ${skipped} 个`
-                : `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}`;
+                ? `${targetLabel} 提交任务已停止：成功 ${successCount} 个，失败 ${failedCount} 个，跳过 ${skipped} 个`
+                : `${targetLabel} 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}`;
             await updateProgress(finalMessage, 100, finalStatus);
         } catch (error) {
             lastError = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
             failedCount = failedCount || targetCount;
             activeCount = 0;
-            await updateProgress(`Sub2API 提交任务异常：${lastError}`, 100, 'failed');
-            logTask(task.jobKey, `Sub2API 提交任务异常：${lastError}`, 'error');
+            await updateProgress(`${targetLabel} 提交任务异常：${lastError}`, 100, 'failed');
+            logTask(task.jobKey, `${targetLabel} 提交任务异常：${lastError}`, 'error');
         } finally {
             unregisterAdminGenerationStop(task.jobKey);
             if (activeSub2ApiSubmitJob?.jobKey === task.jobKey) {
@@ -10631,6 +10774,8 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
     return {
         task,
         sourceType: normalizedSourceType,
+        submitTarget,
+        targetLabel,
         targetCount,
         skipped: initialSkipped,
         oauthMode: runtime.oauthSubmitMode
@@ -10794,7 +10939,7 @@ app.post('/api/admin/unverified-accounts/sub2api-submit', authenticateAdmin, asy
         await ensureStoreReady();
         const ids = normalizeAdminNumericIds(req.body?.ids);
         if (!ids.length) {
-            return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的未验登账号' });
+            return res.status(400).json({ success: false, message: '请先勾选要提交的未验登账号' });
         }
         const rows = await store.listUnverifiedAccountCredentialExportRows(ids);
         const launched = await startSub2ApiSubmitTask({
@@ -10812,7 +10957,9 @@ app.post('/api/admin/unverified-accounts/sub2api-submit', authenticateAdmin, asy
             skipped: launched.skipped,
             targetCount: launched.targetCount,
             oauthMode: launched.oauthMode,
-            message: `Sub2API 后台提交任务已启动：未验登账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
+            submitTarget: launched.submitTarget,
+            targetLabel: launched.targetLabel,
+            message: `${launched.targetLabel || 'Sub2API'} 后台提交任务已启动：未验登账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
         });
     } catch (error) {
         const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
@@ -10836,7 +10983,7 @@ app.get('/api/admin/sub2api-submit-active', authenticateAdmin, async (req, res) 
             return res.json({
                 success: true,
                 active: false,
-                message: '当前没有运行中的 Sub2API 提交任务'
+                message: '当前没有运行中的提交任务'
             });
         }
         const summary = parseTaskSummaryByKind(task, 'sub2api_submit');
@@ -10847,7 +10994,7 @@ app.get('/api/admin/sub2api-submit-active', authenticateAdmin, async (req, res) 
             jobKey,
             canStop: activeSub2ApiSubmitJob?.jobKey === jobKey,
             status: task.status || 'running',
-            message: task.message || 'Sub2API 提交任务运行中',
+            message: task.message || `${summary.targetLabel || 'Sub2API'} 提交任务运行中`,
             progress: Number(task.progress || 0),
             cdkCode: task.cdk_code || null,
             summary: transportSummary,
@@ -10862,7 +11009,7 @@ app.post('/api/admin/sub2api-submit-stop', authenticateAdmin, async (req, res) =
     try {
         const jobKey = String(req.body?.jobKey || activeSub2ApiSubmitJob?.jobKey || '').trim();
         if (!jobKey) {
-            return res.json({ success: true, stopped: 0, message: '当前没有运行中的 Sub2API 提交任务' });
+            return res.json({ success: true, stopped: 0, message: '当前没有运行中的提交任务' });
         }
         const ok = requestAdminGenerationStop(jobKey);
         if (activeSub2ApiSubmitJob?.jobKey === jobKey && typeof activeSub2ApiSubmitJob.stop === 'function') {
@@ -10872,7 +11019,7 @@ app.post('/api/admin/sub2api-submit-stop', authenticateAdmin, async (req, res) =
             success: true,
             stopped: ok ? 1 : 0,
             jobKey,
-            message: ok ? '已发送停止 Sub2API 提交任务指令；当前账号执行完后会停止后续账号' : '未找到运行中的 Sub2API 提交任务'
+            message: ok ? '已发送停止提交任务指令；当前账号执行完后会停止后续账号' : '未找到运行中的提交任务'
         });
     } catch (error) {
         res.status(500).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
@@ -10913,7 +11060,9 @@ app.post('/api/admin/sub2-accounts/sub2api-submit', authenticateAdmin, async (re
             skipped: launched.skipped,
             targetCount: launched.targetCount,
             oauthMode: launched.oauthMode,
-            message: `Sub2号池补登/重新授权后台任务已启动：${launched.targetCount} 个账号${launched.skipped ? `，跳过 ${launched.skipped} 个不可补登账号` : ''}`
+            submitTarget: launched.submitTarget,
+            targetLabel: launched.targetLabel,
+            message: `${launched.targetLabel || 'Sub2API'} 补登/重新授权后台任务已启动：${launched.targetCount} 个账号${launched.skipped ? `，跳过 ${launched.skipped} 个不可补登账号` : ''}`
         });
     } catch (error) {
         const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
@@ -11071,7 +11220,7 @@ app.post('/api/admin/unknown-accounts/sub2api-submit', authenticateAdmin, async 
         await ensureStoreReady();
         const ids = normalizeAdminNumericIds(req.body?.ids);
         if (!ids.length) {
-            return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的未知号池账号' });
+            return res.status(400).json({ success: false, message: '请先勾选要提交的未知号池账号' });
         }
         const rows = await store.listUnknownAccountCredentialExportRows(ids);
         const launched = await startSub2ApiSubmitTask({
@@ -11089,7 +11238,9 @@ app.post('/api/admin/unknown-accounts/sub2api-submit', authenticateAdmin, async 
             skipped: launched.skipped,
             targetCount: launched.targetCount,
             oauthMode: launched.oauthMode,
-            message: `Sub2API 后台提交任务已启动：未知号池账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
+            submitTarget: launched.submitTarget,
+            targetLabel: launched.targetLabel,
+            message: `${launched.targetLabel || 'Sub2API'} 后台提交任务已启动：未知号池账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
         });
     } catch (error) {
         const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));

@@ -999,21 +999,28 @@ async function initializeBaseData() {
         ]
     );
 
+    const sub2ApiConfigPairs = [
+        ['sub2api_submit_target', String(process.env.SUB2API_SUBMIT_TARGET || process.env.OAUTH_SUBMIT_TARGET || 'sub2api').trim() || 'sub2api'],
+        ['sub2api_base_url', String(process.env.SUB2API_BASE_URL || '').trim().replace(/\/+$/, '')],
+        ['sub2api_admin_token', String(process.env.SUB2API_ADMIN_TOKEN || '').trim()],
+        ['sub2api_admin_auth_type', String(process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim() || 'api_key'],
+        ['sub2api_openai_redirect_uri', String(process.env.SUB2API_OPENAI_REDIRECT_URI || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback'],
+        ['sub2api_openai_group_ids', String(process.env.SUB2API_OPENAI_GROUP_IDS || '').trim()],
+        ['sub2api_openai_proxy_id', String(process.env.SUB2API_OPENAI_PROXY_ID || '').trim()],
+        ['sub2api_openai_concurrency', String(process.env.SUB2API_OPENAI_CONCURRENCY || '1').trim() || '1'],
+        ['sub2api_openai_priority', String(process.env.SUB2API_OPENAI_PRIORITY || '50').trim() || '50'],
+        ['sub2api_openai_name_prefix', String(process.env.SUB2API_OPENAI_NAME_PREFIX || '').trim()],
+        ['codex2api_base_url', String(process.env.CODEX2API_BASE_URL || '').trim().replace(/\/+$/, '')],
+        ['codex2api_admin_secret', String(process.env.CODEX2API_ADMIN_SECRET || '').trim()],
+        ['codex2api_admin_auth_type', String(process.env.CODEX2API_ADMIN_AUTH_TYPE || 'admin_key').trim() || 'admin_key'],
+        ['codex2api_openai_redirect_uri', String(process.env.CODEX2API_OPENAI_REDIRECT_URI || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback'],
+        ['codex2api_openai_name_prefix', String(process.env.CODEX2API_OPENAI_NAME_PREFIX || '').trim()]
+    ];
     await runExecute(
         `INSERT INTO app_config (config_key, config_value)
-         VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
+         VALUES ${sub2ApiConfigPairs.map(() => '(?, ?)').join(', ')}
          ON DUPLICATE KEY UPDATE config_value = app_config.config_value;`,
-        [
-            'sub2api_base_url', String(process.env.SUB2API_BASE_URL || '').trim().replace(/\/+$/, ''),
-            'sub2api_admin_token', String(process.env.SUB2API_ADMIN_TOKEN || '').trim(),
-            'sub2api_admin_auth_type', String(process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim() || 'api_key',
-            'sub2api_openai_redirect_uri', String(process.env.SUB2API_OPENAI_REDIRECT_URI || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback',
-            'sub2api_openai_group_ids', String(process.env.SUB2API_OPENAI_GROUP_IDS || '').trim(),
-            'sub2api_openai_proxy_id', String(process.env.SUB2API_OPENAI_PROXY_ID || '').trim(),
-            'sub2api_openai_concurrency', String(process.env.SUB2API_OPENAI_CONCURRENCY || '1').trim() || '1',
-            'sub2api_openai_priority', String(process.env.SUB2API_OPENAI_PRIORITY || '50').trim() || '50',
-            'sub2api_openai_name_prefix', String(process.env.SUB2API_OPENAI_NAME_PREFIX || '').trim()
-        ]
+        sub2ApiConfigPairs.flat()
     );
 
     await runExecute(
@@ -2335,6 +2342,7 @@ async function getAdminData() {
         'pool_email_split_count',
         'pool_email_split_mode',
         'pool_email_split_suffix',
+        'sub2api_submit_target',
         'sub2api_base_url',
         'sub2api_admin_token',
         'sub2api_admin_auth_type',
@@ -2344,6 +2352,11 @@ async function getAdminData() {
         'sub2api_openai_concurrency',
         'sub2api_openai_priority',
         'sub2api_openai_name_prefix',
+        'codex2api_base_url',
+        'codex2api_admin_secret',
+        'codex2api_admin_auth_type',
+        'codex2api_openai_redirect_uri',
+        'codex2api_openai_name_prefix',
         'cdk_count',
         'cdk_generate_type',
         'product_gen_count',
@@ -2614,6 +2627,7 @@ async function getAdminData() {
             pool_email_split_count: Math.max(1, Math.min(999, Number(configMap.pool_email_split_count ?? 5) || 5)),
             pool_email_split_mode: normalizePoolEmailSplitMode(configMap.pool_email_split_mode || 'standard'),
             pool_email_split_suffix: normalizePoolEmailSplitSuffix(configMap.pool_email_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX),
+            sub2api_submit_target: ['codex2api', 'codex2', 'codex'].includes(String(configMap.sub2api_submit_target || process.env.SUB2API_SUBMIT_TARGET || process.env.OAUTH_SUBMIT_TARGET || 'sub2api').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')) ? 'codex2api' : 'sub2api',
             sub2api_base_url: String(configMap.sub2api_base_url || process.env.SUB2API_BASE_URL || '').trim().replace(/\/+$/, ''),
             sub2api_admin_token_set: String(configMap.sub2api_admin_token || process.env.SUB2API_ADMIN_TOKEN || '').trim().length > 0,
             sub2api_admin_auth_type: ['api_key', 'bearer'].includes(String(configMap.sub2api_admin_auth_type || process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim().toLowerCase())
@@ -2625,6 +2639,13 @@ async function getAdminData() {
             sub2api_openai_concurrency: Math.max(0, Number(configMap.sub2api_openai_concurrency || process.env.SUB2API_OPENAI_CONCURRENCY || 1) || 1),
             sub2api_openai_priority: Math.max(0, Number(configMap.sub2api_openai_priority || process.env.SUB2API_OPENAI_PRIORITY || 50) || 50),
             sub2api_openai_name_prefix: String(configMap.sub2api_openai_name_prefix || process.env.SUB2API_OPENAI_NAME_PREFIX || '').trim(),
+            codex2api_base_url: String(configMap.codex2api_base_url || process.env.CODEX2API_BASE_URL || '').trim().replace(/\/+$/, ''),
+            codex2api_admin_secret_set: String(configMap.codex2api_admin_secret || process.env.CODEX2API_ADMIN_SECRET || '').trim().length > 0,
+            codex2api_admin_auth_type: ['admin_key', 'bearer'].includes(String(configMap.codex2api_admin_auth_type || process.env.CODEX2API_ADMIN_AUTH_TYPE || 'admin_key').trim().toLowerCase())
+                ? String(configMap.codex2api_admin_auth_type || process.env.CODEX2API_ADMIN_AUTH_TYPE || 'admin_key').trim().toLowerCase()
+                : 'admin_key',
+            codex2api_openai_redirect_uri: String(configMap.codex2api_openai_redirect_uri || process.env.CODEX2API_OPENAI_REDIRECT_URI || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback',
+            codex2api_openai_name_prefix: String(configMap.codex2api_openai_name_prefix || process.env.CODEX2API_OPENAI_NAME_PREFIX || '').trim(),
             cdk_count: Math.max(1, Math.min(100, Number(configMap.cdk_count ?? 1) || 1)),
             cdk_generate_type: String(configMap.cdk_generate_type || '自助').trim() === '成品' ? '成品' : '自助',
             product_gen_count: Math.max(1, Math.min(ADMIN_PRODUCT_GENERATION_MAX_COUNT, Number(configMap.product_gen_count ?? 1) || 1)),
@@ -2900,6 +2921,7 @@ async function saveConfig(config) {
     const poolEmailSplitCount = Math.max(1, Math.min(999, Number(config?.pool_email_split_count ?? 5) || 5));
     const poolEmailSplitMode = normalizePoolEmailSplitMode(config?.pool_email_split_mode || 'standard');
     const poolEmailSplitSuffix = normalizePoolEmailSplitSuffix(config?.pool_email_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX);
+    const sub2apiSubmitTarget = ['codex2api', 'codex2', 'codex'].includes(String(config?.sub2api_submit_target || process.env.SUB2API_SUBMIT_TARGET || process.env.OAUTH_SUBMIT_TARGET || 'sub2api').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')) ? 'codex2api' : 'sub2api';
     const sub2apiBaseUrl = String(config?.sub2api_base_url || process.env.SUB2API_BASE_URL || '').trim().replace(/\/+$/, '');
     const sub2apiAdminToken = String(config?.sub2api_admin_token || '').trim();
     const sub2apiAdminAuthType = ['api_key', 'bearer'].includes(String(config?.sub2api_admin_auth_type || process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim().toLowerCase())
@@ -2911,6 +2933,13 @@ async function saveConfig(config) {
     const sub2apiOpenaiConcurrency = Math.max(0, Number(config?.sub2api_openai_concurrency ?? process.env.SUB2API_OPENAI_CONCURRENCY ?? 1) || 1);
     const sub2apiOpenaiPriority = Math.max(0, Number(config?.sub2api_openai_priority ?? process.env.SUB2API_OPENAI_PRIORITY ?? 50) || 50);
     const sub2apiOpenaiNamePrefix = String(config?.sub2api_openai_name_prefix || '').trim();
+    const codex2apiBaseUrl = String(config?.codex2api_base_url || process.env.CODEX2API_BASE_URL || '').trim().replace(/\/+$/, '');
+    const codex2apiAdminSecret = String(config?.codex2api_admin_secret || '').trim();
+    const codex2apiAdminAuthType = ['admin_key', 'bearer'].includes(String(config?.codex2api_admin_auth_type || process.env.CODEX2API_ADMIN_AUTH_TYPE || 'admin_key').trim().toLowerCase())
+        ? String(config?.codex2api_admin_auth_type || process.env.CODEX2API_ADMIN_AUTH_TYPE || 'admin_key').trim().toLowerCase()
+        : 'admin_key';
+    const codex2apiOpenaiRedirectUri = String(config?.codex2api_openai_redirect_uri || process.env.CODEX2API_OPENAI_REDIRECT_URI || 'http://localhost:1455/auth/callback').trim() || 'http://localhost:1455/auth/callback';
+    const codex2apiOpenaiNamePrefix = String(config?.codex2api_openai_name_prefix || '').trim();
     const cdkCount = Math.max(1, Math.min(100, Number(config?.cdk_count ?? 1) || 1));
     const cdkGenerateType = String(config?.cdk_generate_type || '自助').trim() === '成品' ? '成品' : '自助';
     const productGenCount = Math.max(1, Math.min(ADMIN_PRODUCT_GENERATION_MAX_COUNT, Number(config?.product_gen_count ?? 1) || 1));
@@ -3012,6 +3041,7 @@ async function saveConfig(config) {
             ['pool_email_split_count', String(poolEmailSplitCount)],
             ['pool_email_split_mode', poolEmailSplitMode],
             ['pool_email_split_suffix', poolEmailSplitSuffix],
+            ['sub2api_submit_target', sub2apiSubmitTarget],
             ['sub2api_base_url', sub2apiBaseUrl],
             ['sub2api_admin_auth_type', sub2apiAdminAuthType],
             ['sub2api_openai_redirect_uri', sub2apiOpenaiRedirectUri],
@@ -3020,6 +3050,10 @@ async function saveConfig(config) {
             ['sub2api_openai_concurrency', String(sub2apiOpenaiConcurrency)],
             ['sub2api_openai_priority', String(sub2apiOpenaiPriority)],
             ['sub2api_openai_name_prefix', sub2apiOpenaiNamePrefix],
+            ['codex2api_base_url', codex2apiBaseUrl],
+            ['codex2api_admin_auth_type', codex2apiAdminAuthType],
+            ['codex2api_openai_redirect_uri', codex2apiOpenaiRedirectUri],
+            ['codex2api_openai_name_prefix', codex2apiOpenaiNamePrefix],
             ['cdk_count', String(cdkCount)],
             ['cdk_generate_type', cdkGenerateType],
             ['product_gen_count', String(productGenCount)],
@@ -3152,6 +3186,16 @@ async function saveConfig(config) {
                  VALUES (?, ?)
                  ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
                 ['sub2api_admin_token', sub2apiAdminToken],
+                { connection }
+            );
+        }
+
+        if (codex2apiAdminSecret) {
+            await runExecute(
+                `INSERT INTO app_config (config_key, config_value)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)`,
+                ['codex2api_admin_secret', codex2apiAdminSecret],
                 { connection }
             );
         }
