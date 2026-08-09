@@ -2329,6 +2329,78 @@
                 </div>
                 <div class="stat-card">
                     <div class="stat-header">
+                        <span class="stat-label">账号池合计</span>
+                        <div class="stat-icon" style="background: rgba(99, 102, 241, 0.1); color: #818cf8;">
+                            <i data-lucide="layers"></i>
+                        </div>
+                    </div>
+                    <div id="stat_account_pool_total" class="stat-value" style="color: #a5b4fc;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
+                        <span class="stat-label">邮箱管理</span>
+                        <div class="stat-icon" style="background: rgba(14, 165, 233, 0.1); color: #38bdf8;">
+                            <i data-lucide="mail"></i>
+                        </div>
+                    </div>
+                    <div id="stat_pool_email_total" class="stat-value" style="color: #7dd3fc;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
+                        <span class="stat-label">周限号池</span>
+                        <div class="stat-icon" style="background: rgba(45, 212, 191, 0.1); color: #2dd4bf;">
+                            <i data-lucide="calendar-clock"></i>
+                        </div>
+                    </div>
+                    <div id="stat_mother_account_total" class="stat-value" style="color: #5eead4;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
+                        <span class="stat-label">月限号池</span>
+                        <div class="stat-icon" style="background: rgba(16, 185, 129, 0.1); color: #10b981;">
+                            <i data-lucide="calendar-days"></i>
+                        </div>
+                    </div>
+                    <div id="stat_sub_account_total" class="stat-value" style="color: #34d399;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
+                        <span class="stat-label">待补 MFA</span>
+                        <div class="stat-icon" style="background: rgba(245, 158, 11, 0.1); color: #f59e0b;">
+                            <i data-lucide="shield-plus"></i>
+                        </div>
+                    </div>
+                    <div id="stat_mfa_pending_account_total" class="stat-value" style="color: #fbbf24;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
+                        <span class="stat-label">未验登号池</span>
+                        <div class="stat-icon" style="background: rgba(168, 85, 247, 0.1); color: #a855f7;">
+                            <i data-lucide="user-check"></i>
+                        </div>
+                    </div>
+                    <div id="stat_unverified_account_total" class="stat-value" style="color: #c084fc;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
+                        <span class="stat-label">未知号池</span>
+                        <div class="stat-icon" style="background: rgba(148, 163, 184, 0.1); color: #94a3b8;">
+                            <i data-lucide="circle-help"></i>
+                        </div>
+                    </div>
+                    <div id="stat_unknown_account_total" class="stat-value" style="color: #cbd5e1;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
+                        <span class="stat-label">Sub2 号池</span>
+                        <div class="stat-icon" style="background: rgba(236, 72, 153, 0.1); color: #ec4899;">
+                            <i data-lucide="send"></i>
+                        </div>
+                    </div>
+                    <div id="stat_sub2_account_total" class="stat-value" style="color: #f9a8d4;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
                         <span class="stat-label">成品号数量</span>
                         <div class="stat-icon" style="background: rgba(16, 185, 129, 0.1); color: #10b981;">
                             <i data-lucide="package"></i>
@@ -3228,9 +3300,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         <i data-lucide="square"></i>
                         停止母号注册
                     </button>
-                    <button type="button" class="btn btn-success" onclick="exportMotherBatchCredentials(this)">
+                    <button type="button" class="btn btn-success" onclick="exportMotherBatchCredentials(this)" title="未勾选时导出全部可导出的周限账号；勾选时只导出选中项。格式：邮箱--密码--MFA(可空)">
                         <i data-lucide="download"></i>
-                        导出选中邮箱--密码--MFA(可空)
+                        导出全部/选中邮箱--密码--MFA(可空)
                     </button>
                 </div>
                 <div class="form-group" style="margin-top: 16px;">
@@ -3618,9 +3690,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                             <i data-lucide="check-square"></i>
                             全选本页
                         </button>
-                        <button type="button" class="btn btn-success" onclick="exportMotherAccountCredentials(this)">
+                        <button type="button" class="btn btn-success" onclick="exportMotherAccountCredentials(this)" title="未勾选时导出周限号池全部可导出账号；勾选时只导出选中项">
                             <i data-lucide="download"></i>
-                            导出选中邮箱--密码--MFA
+                            导出全部/选中邮箱--密码--MFA
                         </button>
                         <button type="button" class="btn btn-delete" onclick="deleteSelectedMotherAccounts(this)">
                             <i data-lucide="trash-2"></i>
@@ -3858,9 +3930,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                             <i data-lucide="check-square"></i>
                             全选本页
                         </button>
-                        <button type="button" class="btn btn-success" onclick="exportUnverifiedAccountCredentials(this)">
+                        <button type="button" class="btn btn-success" onclick="exportUnverifiedAccountCredentials(this)" title="未勾选时导出未验登号池全部可导出账号；勾选时只导出选中项">
                             <i data-lucide="download"></i>
-                            导出选中邮箱--密码--MFA
+                            导出全部/选中邮箱--密码--MFA
                         </button>
                         <button type="button" class="btn btn-delete" onclick="deleteSelectedUnverifiedAccounts(this)">
                             <i data-lucide="trash-2"></i>
@@ -3960,9 +4032,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                             <i data-lucide="check-square"></i>
                             全选本页
                         </button>
-                        <button type="button" class="btn btn-success" onclick="exportSubAccountCredentials(this)">
+                        <button type="button" class="btn btn-success" onclick="exportSubAccountCredentials(this)" title="未勾选时导出月限号池全部可导出账号；勾选时只导出选中项">
                             <i data-lucide="download"></i>
-                            导出选中邮箱--密码--MFA
+                            导出全部/选中邮箱--密码--MFA
                         </button>
                         <button type="button" class="btn btn-delete" onclick="deleteSelectedSubAccounts(this)">
                             <i data-lucide="trash-2"></i>
@@ -4061,9 +4133,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                             <i data-lucide="check-square"></i>
                             全选本页
                         </button>
-                        <button type="button" class="btn btn-success" onclick="exportUnknownAccountCredentials(this)">
+                        <button type="button" class="btn btn-success" onclick="exportUnknownAccountCredentials(this)" title="未勾选时导出未知号池全部可导出账号；勾选时只导出选中项">
                             <i data-lucide="download"></i>
-                            导出选中邮箱--密码--MFA
+                            导出全部/选中邮箱--密码--MFA
                         </button>
                         <button type="button" class="btn btn-delete" onclick="deleteSelectedUnknownAccounts(this)">
                             <i data-lucide="trash-2"></i>
@@ -5705,6 +5777,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (input) {
                 input.value = requested;
             }
+            markAdminConfigDirty();
             const picked = candidates.slice(0, requested);
 
             selectedItems.product.clear();
@@ -7216,6 +7289,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 selectedIds.forEach((id) => selectedItems.pool_emails.delete(String(id)));
                 paginationState.pool_emails.page = 1;
                 await loadPoolEmails(false);
+                adminConfigDirty = false;
                 showMessage(data.message || `已新增 ${data.created || 0} 个子邮箱`, 'success');
             } catch (error) {
                 showMessage(error.message || '邮箱分裂失败', 'error');
@@ -7443,6 +7517,11 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (maxPrice != null) {
                 const el = document.getElementById('tiger_sms_max_price');
                 if (el) el.value = maxPrice || '';
+            }
+            const count = data.count ?? data.tiger_sms_count;
+            if (count != null) {
+                const el = document.getElementById('tiger_sms_count');
+                if (el) el.value = Math.max(1, Math.min(50, parseInt(count, 10) || 1));
             }
         }
 
@@ -7706,7 +7785,11 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         function switchPoolEmailApiProvider(provider = 'smsbower') {
             const raw = String(provider || '').trim().toLowerCase();
             const normalized = ['smsbower', 'gmailnator', 'mail_gateway'].includes(raw) ? raw : 'smsbower';
+            const changed = poolEmailApiProvider !== normalized;
             poolEmailApiProvider = normalized;
+            if (changed) {
+                markAdminConfigDirty();
+            }
             const select = document.getElementById('pool_email_api_provider');
             if (select && select.value !== normalized) {
                 select.value = normalized;
@@ -7873,6 +7956,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const el = document.getElementById('gmailnator_types');
                 if (el) el.value = data.types || data.gmailnator_types || 'public_gmail_dot,public_gmail_plus,public_googlemail';
             }
+            if (data.count != null || data.gmailnator_count != null) {
+                const el = document.getElementById('gmailnator_count');
+                if (el) el.value = data.count ?? data.gmailnator_count ?? 1;
+            }
             if (data.splitCount != null || data.gmailnator_split_count != null) {
                 const el = document.getElementById('gmailnator_split_count');
                 if (el) el.value = data.splitCount ?? data.gmailnator_split_count ?? 5;
@@ -7991,6 +8078,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (data.mode || data.mail_gateway_mode) {
                 const el = document.getElementById('mail_gateway_mode');
                 if (el) el.value = data.mode || data.mail_gateway_mode || 'plus';
+            }
+            if (data.count != null || data.mail_gateway_count != null) {
+                const el = document.getElementById('mail_gateway_count');
+                if (el) el.value = data.count ?? data.mail_gateway_count ?? 1;
             }
             if (data.splitCount != null || data.mail_gateway_split_count != null) {
                 const el = document.getElementById('mail_gateway_split_count');
@@ -8306,6 +8397,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 activeJobKey = String(data.jobKey || '');
                 window.__motherBatchRegisterJobKey = activeJobKey;
                 setMotherBatchRegisterStopVisible(true);
+                adminConfigDirty = false;
                 if (statusText) statusText.textContent = data.message || '母号批量注册任务已启动';
 
                 const connectSocket = () => {
@@ -8658,10 +8750,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         async function exportMotherBatchCredentials(btn = null) {
             const selectedIds = Array.from(selectedItems.pool_emails || []);
-            if (!selectedIds.length) {
-                showMessage('请先勾选要导出的账号', 'warning');
-                return;
-            }
+            const exportAll = !selectedIds.length;
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
                 btn.disabled = true;
@@ -8672,7 +8761,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const res = await authFetch('/api/admin/pool-emails/mother-batch-export', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ids: selectedIds })
+                    body: JSON.stringify(exportAll ? { all: true } : { ids: selectedIds })
                 });
                 if (!res.ok) {
                     let message = '导出周限账号失败';
@@ -8696,9 +8785,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 URL.revokeObjectURL(url);
                 const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
                 const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
-                selectedIds.forEach((id) => selectedItems.pool_emails.delete(String(id)));
+                if (!exportAll) {
+                    selectedIds.forEach((id) => selectedItems.pool_emails.delete(String(id)));
+                }
                 await loadPoolEmails(false);
-                showMessage(`已导出 ${exportedCount || 0} 个周限账号（邮箱--密码--MFA，MFA 可空）${skippedCount ? `，跳过 ${skippedCount} 个未完成基础注册的选中账号` : ''}`, 'success');
+                const scopeText = exportAll ? '全部' : '选中';
+                showMessage(`${scopeText}已导出 ${exportedCount || 0} 个周限账号（邮箱--密码--MFA，MFA 可空）${skippedCount ? `，跳过 ${skippedCount} 个未完成基础注册的选中账号` : ''}`, 'success');
             } catch (error) {
                 showMessage(error.message || '导出周限账号失败', 'error');
             } finally {
@@ -8794,10 +8886,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         async function exportMotherAccountCredentials(btn = null) {
             const selectedIds = Array.from(selectedItems.mother_accounts || []);
-            if (!selectedIds.length) {
-                showMessage('请先勾选要导出的周限账号', 'warning');
-                return;
-            }
+            const exportAll = !selectedIds.length;
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
                 btn.disabled = true;
@@ -8808,7 +8897,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const res = await authFetch('/api/admin/mother-accounts/export', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ids: selectedIds })
+                    body: JSON.stringify(exportAll ? { all: true } : { ids: selectedIds })
                 });
                 if (!res.ok) {
                     let message = '导出周限账号失败';
@@ -8832,9 +8921,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 URL.revokeObjectURL(url);
                 const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
                 const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
-                selectedIds.forEach((id) => selectedItems.mother_accounts.delete(String(id)));
+                if (!exportAll) {
+                    selectedIds.forEach((id) => selectedItems.mother_accounts.delete(String(id)));
+                }
                 await loadMotherAccounts(false);
-                showMessage(`已导出 ${exportedCount || 0} 个周限账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
+                const scopeText = exportAll ? '全部' : '选中';
+                showMessage(`${scopeText}已导出 ${exportedCount || 0} 个周限账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
             } catch (error) {
                 showMessage(error.message || '导出周限账号失败', 'error');
             } finally {
@@ -9173,6 +9265,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 }
                 ids.forEach((id) => selectedItems.mfa_pending_accounts.delete(String(id)));
                 connectMfaPendingCompletionMonitor(data.jobKey, data);
+                adminConfigDirty = false;
                 showMessage(data.message || '待补 MFA 任务已启动', 'success');
             } catch (error) {
                 showMessage(error.message || '启动待补 MFA 任务失败', 'error');
@@ -9464,6 +9557,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 }
                 ids.forEach((id) => selectedItems.unverified_accounts.delete(String(id)));
                 connectUnverifiedReverifyMonitor(data.jobKey, data);
+                adminConfigDirty = false;
                 await loadUnverifiedAccounts(false).catch(() => { });
                 showMessage(data.message || '未验登补验登任务已启动', 'success');
             } catch (error) {
@@ -9566,10 +9660,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         async function exportUnverifiedAccountCredentials(btn = null) {
             const selectedIds = Array.from(selectedItems.unverified_accounts || []);
-            if (!selectedIds.length) {
-                showMessage('请先勾选要导出的未验登账号', 'warning');
-                return;
-            }
+            const exportAll = !selectedIds.length;
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
                 btn.disabled = true;
@@ -9580,7 +9671,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const res = await authFetch('/api/admin/unverified-accounts/export', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ids: selectedIds })
+                    body: JSON.stringify(exportAll ? { all: true } : { ids: selectedIds })
                 });
                 if (!res.ok) {
                     let message = '导出未验登账号失败';
@@ -9601,9 +9692,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 URL.revokeObjectURL(url);
                 const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
                 const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
-                selectedIds.forEach((id) => selectedItems.unverified_accounts.delete(String(id)));
+                if (!exportAll) {
+                    selectedIds.forEach((id) => selectedItems.unverified_accounts.delete(String(id)));
+                }
                 await loadUnverifiedAccounts(false);
-                showMessage(`已导出 ${exportedCount || 0} 个未验登账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
+                const scopeText = exportAll ? '全部' : '选中';
+                showMessage(`${scopeText}已导出 ${exportedCount || 0} 个未验登账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
             } catch (error) {
                 showMessage(error.message || '导出未验登账号失败', 'error');
             } finally {
@@ -9758,10 +9852,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         async function exportSubAccountCredentials(btn = null) {
             const selectedIds = Array.from(selectedItems.sub_accounts || []);
-            if (!selectedIds.length) {
-                showMessage('请先勾选要导出的月限账号', 'warning');
-                return;
-            }
+            const exportAll = !selectedIds.length;
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
                 btn.disabled = true;
@@ -9772,7 +9863,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const res = await authFetch('/api/admin/sub-accounts/export', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ids: selectedIds })
+                    body: JSON.stringify(exportAll ? { all: true } : { ids: selectedIds })
                 });
                 if (!res.ok) {
                     let message = '导出月限账号失败';
@@ -9793,9 +9884,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 URL.revokeObjectURL(url);
                 const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
                 const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
-                selectedIds.forEach((id) => selectedItems.sub_accounts.delete(String(id)));
+                if (!exportAll) {
+                    selectedIds.forEach((id) => selectedItems.sub_accounts.delete(String(id)));
+                }
                 await loadSubAccounts(false);
-                showMessage(`已导出 ${exportedCount || 0} 个月限账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
+                const scopeText = exportAll ? '全部' : '选中';
+                showMessage(`${scopeText}已导出 ${exportedCount || 0} 个月限账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
             } catch (error) {
                 showMessage(error.message || '导出月限账号失败', 'error');
             } finally {
@@ -9950,10 +10044,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         async function exportUnknownAccountCredentials(btn = null) {
             const selectedIds = Array.from(selectedItems.unknown_accounts || []);
-            if (!selectedIds.length) {
-                showMessage('请先勾选要导出的未知号池账号', 'warning');
-                return;
-            }
+            const exportAll = !selectedIds.length;
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
                 btn.disabled = true;
@@ -9964,7 +10055,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const res = await authFetch('/api/admin/unknown-accounts/export', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ids: selectedIds })
+                    body: JSON.stringify(exportAll ? { all: true } : { ids: selectedIds })
                 });
                 if (!res.ok) {
                     let message = '导出未知号池失败';
@@ -9985,9 +10076,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 URL.revokeObjectURL(url);
                 const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
                 const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
-                selectedIds.forEach((id) => selectedItems.unknown_accounts.delete(String(id)));
+                if (!exportAll) {
+                    selectedIds.forEach((id) => selectedItems.unknown_accounts.delete(String(id)));
+                }
                 await loadUnknownAccounts(false);
-                showMessage(`已导出 ${exportedCount || 0} 个未知号池账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
+                const scopeText = exportAll ? '全部' : '选中';
+                showMessage(`${scopeText}已导出 ${exportedCount || 0} 个未知号池账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
             } catch (error) {
                 showMessage(error.message || '导出未知号池失败', 'error');
             } finally {
@@ -10403,6 +10497,18 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 document.getElementById('stat_cdk_unused').innerText = data.stats.cdk_unused || 0;
                 document.getElementById('stat_phone_total').innerText = (data.config.phone_pool || []).length;
                 document.getElementById('stat_card_total').innerText = (data.config.card_pool || []).length;
+                const setStatText = (id, value) => {
+                    const el = document.getElementById(id);
+                    if (el) el.innerText = Number(value || 0);
+                };
+                setStatText('stat_account_pool_total', data.stats?.account_pool_total);
+                setStatText('stat_pool_email_total', data.stats?.pool_email_total);
+                setStatText('stat_mother_account_total', data.stats?.mother_account_total);
+                setStatText('stat_sub_account_total', data.stats?.sub_account_total);
+                setStatText('stat_mfa_pending_account_total', data.stats?.mfa_pending_account_total);
+                setStatText('stat_unverified_account_total', data.stats?.unverified_account_total);
+                setStatText('stat_unknown_account_total', data.stats?.unknown_account_total);
+                setStatText('stat_sub2_account_total', data.stats?.sub2_account_total);
                 document.getElementById('stat_product_total').innerText = data.stats.product_total || 0;
                 document.getElementById('stat_product_disabled').innerText = data.stats.product_disabled || 0;
                 document.getElementById('stat_product_pending').innerText = data.stats.product_pending || 0;
@@ -10536,6 +10642,17 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     }
                     const protocolBrowserFallbackEl = document.getElementById('protocol_browser_fallback');
                     if (protocolBrowserFallbackEl) protocolBrowserFallbackEl.checked = Boolean(data.config.protocol_browser_fallback);
+                    const cdkCountEl = document.getElementById('cdk_count');
+                    if (cdkCountEl) cdkCountEl.value = Math.max(1, Math.min(100, parseInt(data.config.cdk_count, 10) || 1));
+                    selectGenerateType(data.config.cdk_generate_type || '自助', { silent: true });
+                    const productGenCountEl = document.getElementById('product_gen_count');
+                    if (productGenCountEl) productGenCountEl.value = Math.max(1, Math.min(999, parseInt(data.config.product_gen_count, 10) || 1));
+                    const productCandidatePrepareCountEl = document.getElementById('product_candidate_prepare_count');
+                    if (productCandidatePrepareCountEl) productCandidatePrepareCountEl.value = Math.max(1, Math.min(999, parseInt(data.config.product_candidate_prepare_count, 10) || 1));
+                    const productProtocolRepairWorkersEl = document.getElementById('product_protocol_repair_workers');
+                    if (productProtocolRepairWorkersEl) productProtocolRepairWorkersEl.value = Math.max(1, Math.min(8, parseInt(data.config.product_protocol_repair_workers, 10) || 1));
+                    const productSelectCredentialCountEl = document.getElementById('product_select_credential_count');
+                    if (productSelectCredentialCountEl) productSelectCredentialCountEl.value = Math.max(1, Math.min(1000, parseInt(data.config.product_select_credential_count, 10) || 1));
                     document.getElementById('max_concurrent_activations').value = data.config.max_concurrent_activations || 1;
                     document.getElementById('max_background_concurrent').value = data.config.max_background_concurrent || 1;
                     tigerSmsApiKeySaved = Boolean(data.config.tiger_sms_api_key_set);
@@ -10544,7 +10661,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         baseUrl: data.config.tiger_sms_base_url || 'https://api.tiger-sms.com',
                         serviceCode: data.config.tiger_sms_service_code || '',
                         country: data.config.tiger_sms_country || '6',
-                        maxPrice: data.config.tiger_sms_max_price || ''
+                        maxPrice: data.config.tiger_sms_max_price || '',
+                        count: data.config.tiger_sms_count ?? 1
                     });
                     sub2apiAdminTokenSaved = Boolean(data.config.sub2api_admin_token_set);
                     applySub2apiConfigResult({
@@ -10574,6 +10692,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         apiKeySet: gmailnatorApiKeySaved,
                         host: data.config.gmailnator_host || 'gmailnator.p.rapidapi.com',
                         types: data.config.gmailnator_types || 'public_gmail_dot,public_gmail_plus,public_googlemail',
+                        count: data.config.gmailnator_count ?? 1,
                         splitCount: data.config.gmailnator_split_count ?? 5,
                         splitMode: data.config.gmailnator_split_mode || 'gmail_googlemail',
                         splitSuffix: data.config.gmailnator_split_suffix || '+gol{NN}'
@@ -10584,10 +10703,30 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         baseUrl: data.config.mail_gateway_base_url || 'http://mail-api-gateway:3100',
                         provider: data.config.mail_gateway_provider || 'rapidapi_temp_gmail',
                         mode: data.config.mail_gateway_mode || 'plus',
+                        count: data.config.mail_gateway_count ?? 1,
                         splitCount: data.config.mail_gateway_split_count ?? 0,
                         splitMode: data.config.mail_gateway_split_mode || 'standard',
                         splitSuffix: data.config.mail_gateway_split_suffix || '+gol{NN}'
                     });
+                    const motherBatchCountEl = document.getElementById('mother_batch_register_count');
+                    if (motherBatchCountEl) motherBatchCountEl.value = data.config.mother_batch_register_count ?? 1;
+                    const motherBatchConcurrencyEl = document.getElementById('mother_batch_register_concurrency');
+                    if (motherBatchConcurrencyEl) motherBatchConcurrencyEl.value = data.config.mother_batch_register_concurrency ?? 1;
+                    const motherBatchAutoEl = document.getElementById('mother_batch_auto_request_api');
+                    if (motherBatchAutoEl) motherBatchAutoEl.checked = Boolean(data.config.mother_batch_auto_request_api);
+                    const motherBatchMfaEl = document.getElementById('mother_batch_enable_mfa');
+                    if (motherBatchMfaEl) motherBatchMfaEl.checked = Boolean(data.config.mother_batch_enable_mfa);
+                    const poolSplitCountEl = document.getElementById('pool_email_split_count');
+                    if (poolSplitCountEl) poolSplitCountEl.value = data.config.pool_email_split_count ?? 5;
+                    const poolSplitModeEl = document.getElementById('pool_email_split_mode');
+                    if (poolSplitModeEl) poolSplitModeEl.value = data.config.pool_email_split_mode || 'standard';
+                    const poolSplitSuffixEl = document.getElementById('pool_email_split_suffix');
+                    if (poolSplitSuffixEl) poolSplitSuffixEl.value = data.config.pool_email_split_suffix || '+gol{NN}';
+                    const mfaPendingConcurrencyEl = document.getElementById('mfa_pending_concurrency');
+                    if (mfaPendingConcurrencyEl) mfaPendingConcurrencyEl.value = data.config.mfa_pending_concurrency ?? 1;
+                    const unverifiedReverifyConcurrencyEl = document.getElementById('unverified_reverify_concurrency');
+                    if (unverifiedReverifyConcurrencyEl) unverifiedReverifyConcurrencyEl.value = data.config.unverified_reverify_concurrency ?? 1;
+                    switchPoolEmailApiProvider(data.config.pool_email_api_provider || data.config.mother_batch_auto_request_api_provider || 'smsbower');
                     phonePool = data.config.phone_pool || [];
                     cardPool = data.config.card_pool || [];
                     pruneSelection('phone_pool', phonePool);
@@ -11082,6 +11221,40 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 'tiger_sms_service_code',
                 'tiger_sms_country',
                 'tiger_sms_max_price',
+                'tiger_sms_count',
+                'mother_batch_register_count',
+                'mother_batch_register_concurrency',
+                'mother_batch_auto_request_api',
+                'mother_batch_enable_mfa',
+                'mfa_pending_concurrency',
+                'unverified_reverify_concurrency',
+                'pool_email_api_provider',
+                'pool_email_split_count',
+                'pool_email_split_mode',
+                'pool_email_split_suffix',
+                'smsbower_api_key',
+                'smsbower_service',
+                'smsbower_domain',
+                'smsbower_count',
+                'smsbower_split_count',
+                'smsbower_split_mode',
+                'smsbower_split_suffix',
+                'smsbower_max_price',
+                'gmailnator_api_key',
+                'gmailnator_host',
+                'gmailnator_types',
+                'gmailnator_count',
+                'gmailnator_split_count',
+                'gmailnator_split_mode',
+                'gmailnator_split_suffix',
+                'mail_gateway_base_url',
+                'mail_gateway_api_key',
+                'mail_gateway_provider',
+                'mail_gateway_mode',
+                'mail_gateway_count',
+                'mail_gateway_split_count',
+                'mail_gateway_split_mode',
+                'mail_gateway_split_suffix',
                 'sub2api_base_url',
                 'sub2api_admin_token',
                 'sub2api_admin_auth_type',
@@ -11090,7 +11263,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 'sub2api_openai_proxy_id',
                 'sub2api_openai_concurrency',
                 'sub2api_openai_priority',
-                'sub2api_openai_name_prefix'
+                'sub2api_openai_name_prefix',
+                'cdk_count',
+                'product_gen_count',
+                'product_candidate_prepare_count',
+                'product_protocol_repair_workers',
+                'product_select_credential_count'
             ];
             ids.forEach((id) => {
                 const el = document.getElementById(id);
@@ -11351,6 +11529,18 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 tiger_sms_service_code: String(document.getElementById('tiger_sms_service_code')?.value || '').trim(),
                 tiger_sms_country: String(document.getElementById('tiger_sms_country')?.value || '6').trim() || '6',
                 tiger_sms_max_price: String(document.getElementById('tiger_sms_max_price')?.value || '').trim(),
+                tiger_sms_count: Math.max(1, Math.min(50, parseInt(document.getElementById('tiger_sms_count')?.value, 10) || 1)),
+                mother_batch_register_count: Math.max(1, Math.min(999, parseInt(document.getElementById('mother_batch_register_count')?.value, 10) || 1)),
+                mother_batch_register_concurrency: Math.max(1, Math.min(20, parseInt(document.getElementById('mother_batch_register_concurrency')?.value, 10) || 1)),
+                mother_batch_auto_request_api: Boolean(document.getElementById('mother_batch_auto_request_api')?.checked),
+                mother_batch_auto_request_api_provider: ['smsbower', 'gmailnator', 'mail_gateway'].includes(String(poolEmailApiProvider || '').trim().toLowerCase()) ? String(poolEmailApiProvider || '').trim().toLowerCase() : 'smsbower',
+                mother_batch_enable_mfa: Boolean(document.getElementById('mother_batch_enable_mfa')?.checked),
+                mfa_pending_concurrency: Math.max(1, Math.min(10, parseInt(document.getElementById('mfa_pending_concurrency')?.value, 10) || 1)),
+                unverified_reverify_concurrency: Math.max(1, Math.min(10, parseInt(document.getElementById('unverified_reverify_concurrency')?.value, 10) || 1)),
+                pool_email_api_provider: ['smsbower', 'gmailnator', 'mail_gateway'].includes(String(poolEmailApiProvider || '').trim().toLowerCase()) ? String(poolEmailApiProvider || '').trim().toLowerCase() : 'smsbower',
+                pool_email_split_count: Math.max(1, Math.min(999, parseInt(document.getElementById('pool_email_split_count')?.value, 10) || 5)),
+                pool_email_split_mode: String(document.getElementById('pool_email_split_mode')?.value || 'standard'),
+                pool_email_split_suffix: readPoolEmailSplitSuffixInput('pool_email_split_suffix'),
                 sub2api_base_url: String(document.getElementById('sub2api_base_url')?.value || '').trim().replace(/\/+$/, ''),
                 sub2api_admin_token: String(document.getElementById('sub2api_admin_token')?.value || '').trim(),
                 sub2api_admin_auth_type: String(document.getElementById('sub2api_admin_auth_type')?.value || 'api_key').trim().toLowerCase() === 'bearer' ? 'bearer' : 'api_key',
@@ -11360,6 +11550,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 sub2api_openai_concurrency: Math.max(0, parseInt(document.getElementById('sub2api_openai_concurrency')?.value, 10) || 1),
                 sub2api_openai_priority: Math.max(0, parseInt(document.getElementById('sub2api_openai_priority')?.value, 10) || 50),
                 sub2api_openai_name_prefix: String(document.getElementById('sub2api_openai_name_prefix')?.value || '').trim(),
+                cdk_count: Math.max(1, Math.min(100, parseInt(document.getElementById('cdk_count')?.value, 10) || 1)),
+                cdk_generate_type: String(currentGenerateType || '自助').trim() === '成品' ? '成品' : '自助',
+                product_gen_count: Math.max(1, Math.min(999, parseInt(document.getElementById('product_gen_count')?.value, 10) || 1)),
+                product_candidate_prepare_count: Math.max(1, Math.min(999, parseInt(document.getElementById('product_candidate_prepare_count')?.value, 10) || 1)),
+                product_protocol_repair_workers: Math.max(1, Math.min(8, parseInt(document.getElementById('product_protocol_repair_workers')?.value, 10) || 1)),
+                product_select_credential_count: Math.max(1, Math.min(1000, parseInt(document.getElementById('product_select_credential_count')?.value, 10) || 1)),
                 smsbower_api_key: String(document.getElementById('smsbower_api_key')?.value || '').trim(),
                 smsbower_service_code: String(document.getElementById('smsbower_service')?.value || 'chatgpt').trim() || 'chatgpt',
                 smsbower_domain: String(document.getElementById('smsbower_domain')?.value || 'gmail.com').trim() || 'gmail.com',
@@ -11371,6 +11567,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 gmailnator_api_key: String(document.getElementById('gmailnator_api_key')?.value || '').trim(),
                 gmailnator_host: String(document.getElementById('gmailnator_host')?.value || 'gmailnator.p.rapidapi.com').trim() || 'gmailnator.p.rapidapi.com',
                 gmailnator_types: String(document.getElementById('gmailnator_types')?.value || 'public_gmail_dot,public_gmail_plus,public_googlemail').trim() || 'public_gmail_dot,public_gmail_plus,public_googlemail',
+                gmailnator_count: Math.max(1, Math.min(50, parseInt(document.getElementById('gmailnator_count')?.value, 10) || 1)),
                 gmailnator_split_count: Math.max(0, Math.min(999, parseInt(document.getElementById('gmailnator_split_count')?.value, 10) || 0)),
                 gmailnator_split_mode: String(document.getElementById('gmailnator_split_mode')?.value || 'gmail_googlemail'),
                 gmailnator_split_suffix: readPoolEmailSplitSuffixInput('gmailnator_split_suffix'),
@@ -11378,6 +11575,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 mail_gateway_api_key: String(document.getElementById('mail_gateway_api_key')?.value || '').trim(),
                 mail_gateway_provider: String(document.getElementById('mail_gateway_provider')?.value || 'rapidapi_temp_gmail').trim() || 'rapidapi_temp_gmail',
                 mail_gateway_mode: String(document.getElementById('mail_gateway_mode')?.value || 'plus').trim().toLowerCase() === 'dot' ? 'dot' : 'plus',
+                mail_gateway_count: Math.max(1, Math.min(50, parseInt(document.getElementById('mail_gateway_count')?.value, 10) || 1)),
                 mail_gateway_split_count: Math.max(0, Math.min(999, parseInt(document.getElementById('mail_gateway_split_count')?.value, 10) || 0)),
                 mail_gateway_split_mode: String(document.getElementById('mail_gateway_split_mode')?.value || 'standard'),
                 mail_gateway_split_suffix: readPoolEmailSplitSuffixInput('mail_gateway_split_suffix'),
@@ -11966,19 +12164,26 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         }
 
         let currentGenerateType = '自助';
-        function selectGenerateType(type) {
-            currentGenerateType = type;
+        function selectGenerateType(type, options = {}) {
+            const normalizedType = String(type || '自助').trim() === '成品' ? '成品' : '自助';
+            const changed = currentGenerateType !== normalizedType;
+            currentGenerateType = normalizedType;
             const dropdown = document.querySelector('.filter-dropdown[data-filter="cdk_generate_type"]');
-            dropdown.querySelector('span').innerText = type;
+            dropdown.querySelector('span').innerText = normalizedType;
             dropdown.querySelectorAll('.filter-option').forEach(item => {
-                item.classList.toggle('active', item.innerText === type);
+                item.classList.toggle('active', item.innerText === normalizedType);
             });
             closeFilterMenus();
+            if (changed && !options.silent) {
+                markAdminConfigDirty();
+            }
         }
 
         async function generateCDKs(btn) {
-            const count = parseInt(document.getElementById('cdk_count').value, 10) || 1;
-            const type = currentGenerateType;
+            const countInput = document.getElementById('cdk_count');
+            const count = Math.max(1, Math.min(100, parseInt(countInput?.value, 10) || 1));
+            if (countInput) countInput.value = count;
+            const type = String(currentGenerateType || '自助').trim() === '成品' ? '成品' : '自助';
             const original = btn.innerHTML;
             btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 生成中...';
             lucide.createIcons();
@@ -13407,7 +13612,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         }
 
         async function startProductGeneration(btn) {
-            const count = parseInt(document.getElementById('product_gen_count').value, 10) || 1;
+            const input = document.getElementById('product_gen_count');
+            const count = Math.max(1, Math.min(999, parseInt(input?.value, 10) || 1));
+            if (input) input.value = count;
             await runAdminProductGeneration(btn, '/api/admin/products/generate', { count }, {
                 count,
                 loadingText: '生产中...',
@@ -13417,7 +13624,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         }
 
         async function startProductCandidatePreparation(btn) {
-            const count = parseInt(document.getElementById('product_candidate_prepare_count').value, 10) || 1;
+            const input = document.getElementById('product_candidate_prepare_count');
+            const count = Math.max(1, Math.min(999, parseInt(input?.value, 10) || 1));
+            if (input) input.value = count;
             await runAdminProductGeneration(btn, '/api/admin/products/candidates/prepare', { count }, {
                 count,
                 loadingText: '预热中...',
@@ -13554,7 +13763,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         attachAdminConfigDirtyHandlers();
 
-        switchPoolEmailApiProvider('smsbower');
+        hydratingAdminConfig = true;
+        try {
+            switchPoolEmailApiProvider('smsbower');
+        } finally {
+            hydratingAdminConfig = false;
+        }
         bootAdmin();
     </script>
 </body>

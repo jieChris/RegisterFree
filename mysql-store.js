@@ -20,6 +20,7 @@ const TASK_EVENT_LOG_BATCH_SIZE = Math.max(25, Math.min(1000, Number(process.env
 const TASK_EVENT_LOG_FLUSH_MS = Math.max(100, Math.min(5000, Number(process.env.TASK_EVENT_LOG_FLUSH_MS || 750) || 750));
 const TASK_EVENT_LOG_QUEUE_LIMIT = Math.max(TASK_EVENT_LOG_BATCH_SIZE, Number(process.env.TASK_EVENT_LOG_QUEUE_LIMIT || 50000) || 50000);
 const TASK_EVENT_LOG_RETENTION_DAYS = Math.max(1, Number(process.env.TASK_EVENT_LOG_RETENTION_DAYS || 30) || 30);
+const ADMIN_PRODUCT_GENERATION_MAX_COUNT = Math.max(1, Number(process.env.ADMIN_PRODUCT_GENERATION_MAX_COUNT || 999) || 999);
 const MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE = (() => {
     const raw = process.env.MOTHER_BATCH_REGISTER_MAX_PER_CODE_RESOURCE
         || process.env.MOTHER_BATCH_MAX_PER_CODE_RESOURCE
@@ -2322,6 +2323,18 @@ async function getAdminData() {
         'tiger_sms_service_code',
         'tiger_sms_country',
         'tiger_sms_max_price',
+        'tiger_sms_count',
+        'mother_batch_register_count',
+        'mother_batch_register_concurrency',
+        'mother_batch_auto_request_api',
+        'mother_batch_auto_request_api_provider',
+        'mother_batch_enable_mfa',
+        'mfa_pending_concurrency',
+        'unverified_reverify_concurrency',
+        'pool_email_api_provider',
+        'pool_email_split_count',
+        'pool_email_split_mode',
+        'pool_email_split_suffix',
         'sub2api_base_url',
         'sub2api_admin_token',
         'sub2api_admin_auth_type',
@@ -2331,6 +2344,12 @@ async function getAdminData() {
         'sub2api_openai_concurrency',
         'sub2api_openai_priority',
         'sub2api_openai_name_prefix',
+        'cdk_count',
+        'cdk_generate_type',
+        'product_gen_count',
+        'product_candidate_prepare_count',
+        'product_protocol_repair_workers',
+        'product_select_credential_count',
         'product_candidate_pool_enabled',
         'product_candidate_amount_precheck_enabled',
         'product_stock_controller_mode',
@@ -2352,6 +2371,7 @@ async function getAdminData() {
         'gmailnator_api_key',
         'gmailnator_host',
         'gmailnator_types',
+        'gmailnator_count',
         'gmailnator_split_count',
         'gmailnator_split_mode',
         'gmailnator_split_suffix',
@@ -2359,11 +2379,20 @@ async function getAdminData() {
         'mail_gateway_api_key',
         'mail_gateway_provider',
         'mail_gateway_mode',
+        'mail_gateway_count',
         'mail_gateway_split_count',
         'mail_gateway_split_mode',
         'mail_gateway_split_suffix'
     ];
-    const [configRows, phoneRows, cardRows, logRows, statsRows, cdkStatsRows] = await Promise.all([
+    const poolEmailOverviewQuery = buildPoolEmailListWhere({ status: 'all' });
+    const excludeSub2PoolSql = (alias) => `NOT EXISTS (
+               SELECT 1
+                 FROM sub2_account_pool sub2_filter
+                WHERE sub2_filter.is_active = 1
+                  AND (sub2_filter.source_pool_email_id = ${alias}.source_pool_email_id OR LOWER(sub2_filter.email) = LOWER(${alias}.email))
+                LIMIT 1
+           )`;
+    const [configRows, phoneRows, cardRows, logRows, statsRows, cdkStatsRows, accountPoolStatsRows] = await Promise.all([
         runQuery(
             `SELECT config_key, config_value
              FROM app_config
@@ -2411,11 +2440,42 @@ async function getAdminData() {
                 COALESCE(SUM(used_at IS NULL), 0) AS unused_count
              FROM cdk_codes
              WHERE is_active = 1`
+        ),
+        runQuery(
+            `SELECT
+                (SELECT COUNT(*)
+                   FROM pool_emails pe
+                  WHERE ${poolEmailOverviewQuery.whereSql}) AS pool_email_total,
+                (SELECT COUNT(*)
+                   FROM mother_account_pool ma
+                  WHERE ma.is_active = 1
+                    AND ${excludeSub2PoolSql('ma')}) AS mother_account_total,
+                (SELECT COUNT(*)
+                   FROM sub_account_pool sa
+                  WHERE sa.is_active = 1
+                    AND ${excludeSub2PoolSql('sa')}) AS sub_account_total,
+                (SELECT COUNT(*)
+                   FROM mfa_pending_account_pool mpa
+                  WHERE mpa.is_active = 1
+                    AND ${excludeSub2PoolSql('mpa')}) AS mfa_pending_account_total,
+                (SELECT COUNT(*)
+                   FROM unverified_account_pool ua
+                  WHERE ua.is_active = 1
+                    AND ${excludeSub2PoolSql('ua')}) AS unverified_account_total,
+                (SELECT COUNT(*)
+                   FROM unknown_account_pool uk
+                  WHERE uk.is_active = 1
+                    AND ${excludeSub2PoolSql('uk')}) AS unknown_account_total,
+                (SELECT COUNT(*)
+                   FROM sub2_account_pool s2
+                  WHERE s2.is_active = 1) AS sub2_account_total`,
+            poolEmailOverviewQuery.params
         )
     ]);
 
     const stats = statsRows[0] || {};
     const cdkStats = cdkStatsRows[0] || {};
+    const accountPoolStats = accountPoolStatsRows[0] || {};
     const configMap = Object.fromEntries(configRows.map((row) => [row.config_key, row.config_value]));
     const productPendingRows = await runQuery(
         `SELECT cdk_code, raw_output
@@ -2452,6 +2512,12 @@ async function getAdminData() {
         : 3;
     const stockEffectiveReady = stockStats.ready + stockStats.pendingProtocolCredited;
     const productStockController = productStockControllerRows[0] || null;
+    const accountPoolTotal = Number(accountPoolStats.mother_account_total || 0)
+        + Number(accountPoolStats.sub_account_total || 0)
+        + Number(accountPoolStats.mfa_pending_account_total || 0)
+        + Number(accountPoolStats.unverified_account_total || 0)
+        + Number(accountPoolStats.unknown_account_total || 0)
+        + Number(accountPoolStats.sub2_account_total || 0);
 
     return {
         config: {
@@ -2532,6 +2598,22 @@ async function getAdminData() {
             tiger_sms_service_code: String(configMap.tiger_sms_service_code || process.env.TIGER_SMS_SERVICE_CODE || '').trim(),
             tiger_sms_country: String(configMap.tiger_sms_country || process.env.TIGER_SMS_COUNTRY || '6').trim() || '6',
             tiger_sms_max_price: String(configMap.tiger_sms_max_price || process.env.TIGER_SMS_MAX_PRICE || '').trim(),
+            tiger_sms_count: Math.max(1, Math.min(50, Number(configMap.tiger_sms_count ?? process.env.TIGER_SMS_COUNT ?? 1) || 1)),
+            mother_batch_register_count: Math.max(1, Math.min(999, Number(configMap.mother_batch_register_count ?? 1) || 1)),
+            mother_batch_register_concurrency: Math.max(1, Math.min(20, Number(configMap.mother_batch_register_concurrency ?? process.env.MOTHER_BATCH_REGISTER_DEFAULT_CONCURRENCY ?? 1) || 1)),
+            mother_batch_auto_request_api: String(configMap.mother_batch_auto_request_api || '0') === '1',
+            mother_batch_auto_request_api_provider: ['smsbower', 'gmailnator', 'mail_gateway'].includes(String(configMap.mother_batch_auto_request_api_provider || '').trim().toLowerCase())
+                ? String(configMap.mother_batch_auto_request_api_provider || '').trim().toLowerCase()
+                : 'smsbower',
+            mother_batch_enable_mfa: String(configMap.mother_batch_enable_mfa || '0') === '1',
+            mfa_pending_concurrency: Math.max(1, Math.min(10, Number(configMap.mfa_pending_concurrency ?? 1) || 1)),
+            unverified_reverify_concurrency: Math.max(1, Math.min(10, Number(configMap.unverified_reverify_concurrency ?? 1) || 1)),
+            pool_email_api_provider: ['smsbower', 'gmailnator', 'mail_gateway'].includes(String(configMap.pool_email_api_provider || '').trim().toLowerCase())
+                ? String(configMap.pool_email_api_provider || '').trim().toLowerCase()
+                : 'smsbower',
+            pool_email_split_count: Math.max(1, Math.min(999, Number(configMap.pool_email_split_count ?? 5) || 5)),
+            pool_email_split_mode: normalizePoolEmailSplitMode(configMap.pool_email_split_mode || 'standard'),
+            pool_email_split_suffix: normalizePoolEmailSplitSuffix(configMap.pool_email_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX),
             sub2api_base_url: String(configMap.sub2api_base_url || process.env.SUB2API_BASE_URL || '').trim().replace(/\/+$/, ''),
             sub2api_admin_token_set: String(configMap.sub2api_admin_token || process.env.SUB2API_ADMIN_TOKEN || '').trim().length > 0,
             sub2api_admin_auth_type: ['api_key', 'bearer'].includes(String(configMap.sub2api_admin_auth_type || process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim().toLowerCase())
@@ -2543,6 +2625,12 @@ async function getAdminData() {
             sub2api_openai_concurrency: Math.max(0, Number(configMap.sub2api_openai_concurrency || process.env.SUB2API_OPENAI_CONCURRENCY || 1) || 1),
             sub2api_openai_priority: Math.max(0, Number(configMap.sub2api_openai_priority || process.env.SUB2API_OPENAI_PRIORITY || 50) || 50),
             sub2api_openai_name_prefix: String(configMap.sub2api_openai_name_prefix || process.env.SUB2API_OPENAI_NAME_PREFIX || '').trim(),
+            cdk_count: Math.max(1, Math.min(100, Number(configMap.cdk_count ?? 1) || 1)),
+            cdk_generate_type: String(configMap.cdk_generate_type || '自助').trim() === '成品' ? '成品' : '自助',
+            product_gen_count: Math.max(1, Math.min(ADMIN_PRODUCT_GENERATION_MAX_COUNT, Number(configMap.product_gen_count ?? 1) || 1)),
+            product_candidate_prepare_count: Math.max(1, Math.min(ADMIN_PRODUCT_GENERATION_MAX_COUNT, Number(configMap.product_candidate_prepare_count ?? 1) || 1)),
+            product_protocol_repair_workers: normalizeProductProtocolRepairWorkers(configMap.product_protocol_repair_workers || 1),
+            product_select_credential_count: Math.max(1, Math.min(1000, Number(configMap.product_select_credential_count ?? 1) || 1)),
             product_candidate_pool_enabled: String(configMap.product_candidate_pool_enabled || process.env.PRODUCT_CANDIDATE_POOL_ENABLED || '0') === '1',
             product_candidate_amount_precheck_enabled: String(configMap.product_candidate_amount_precheck_enabled || process.env.PRODUCT_CANDIDATE_AMOUNT_PRECHECK_ENABLED || '1') !== '0',
             product_stock_controller_mode: ['off', 'refill', 'continuous'].includes(String(configMap.product_stock_controller_mode || 'off').trim().toLowerCase())
@@ -2566,6 +2654,7 @@ async function getAdminData() {
             gmailnator_api_key_set: String(configMap.gmailnator_api_key || '').trim().length > 0,
             gmailnator_host: String(configMap.gmailnator_host || 'gmailnator.p.rapidapi.com').trim() || 'gmailnator.p.rapidapi.com',
             gmailnator_types: String(configMap.gmailnator_types || 'public_gmail_dot,public_gmail_plus,public_googlemail').trim() || 'public_gmail_dot,public_gmail_plus,public_googlemail',
+            gmailnator_count: Math.max(1, Math.min(50, Number(configMap.gmailnator_count ?? 1) || 1)),
             gmailnator_split_count: Math.max(0, Math.min(999, Number(configMap.gmailnator_split_count || 5) || 5)),
             gmailnator_split_mode: normalizePoolEmailSplitMode(configMap.gmailnator_split_mode || 'gmail_googlemail'),
             gmailnator_split_suffix: normalizePoolEmailSplitSuffix(configMap.gmailnator_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX),
@@ -2573,6 +2662,7 @@ async function getAdminData() {
             mail_gateway_api_key_set: String(configMap.mail_gateway_api_key || process.env.MAIL_GATEWAY_API_KEY || '').trim().length > 0,
             mail_gateway_provider: String(configMap.mail_gateway_provider || 'rapidapi_temp_gmail').trim() || 'rapidapi_temp_gmail',
             mail_gateway_mode: String(configMap.mail_gateway_mode || 'plus').trim().toLowerCase() === 'dot' ? 'dot' : 'plus',
+            mail_gateway_count: Math.max(1, Math.min(50, Number(configMap.mail_gateway_count ?? 1) || 1)),
             mail_gateway_split_count: Math.max(0, Math.min(999, Number(configMap.mail_gateway_split_count || 0) || 0)),
             mail_gateway_split_mode: normalizePoolEmailSplitMode(configMap.mail_gateway_split_mode || 'standard'),
             mail_gateway_split_suffix: normalizePoolEmailSplitSuffix(configMap.mail_gateway_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX),
@@ -2613,6 +2703,14 @@ async function getAdminData() {
             cdk_total: Number(cdkStats.total || 0),
             cdk_used: Number(cdkStats.used_count || 0),
             cdk_unused: Number(cdkStats.unused_count || 0),
+            pool_email_total: Number(accountPoolStats.pool_email_total || 0),
+            account_pool_total: accountPoolTotal,
+            mother_account_total: Number(accountPoolStats.mother_account_total || 0),
+            sub_account_total: Number(accountPoolStats.sub_account_total || 0),
+            mfa_pending_account_total: Number(accountPoolStats.mfa_pending_account_total || 0),
+            unverified_account_total: Number(accountPoolStats.unverified_account_total || 0),
+            unknown_account_total: Number(accountPoolStats.unknown_account_total || 0),
+            sub2_account_total: Number(accountPoolStats.sub2_account_total || 0),
             product_total: stockStats.total,
             product_plus_confirmed: stockStats.plusConfirmed,
             product_ready: stockStats.ready,
@@ -2786,6 +2884,22 @@ async function saveConfig(config) {
     const tigerSmsServiceCode = String(config?.tiger_sms_service_code || '').trim();
     const tigerSmsCountry = String(config?.tiger_sms_country || process.env.TIGER_SMS_COUNTRY || '6').trim() || '6';
     const tigerSmsMaxPrice = String(config?.tiger_sms_max_price || '').trim();
+    const tigerSmsCount = Math.max(1, Math.min(50, Number(config?.tiger_sms_count ?? 1) || 1));
+    const motherBatchRegisterCount = Math.max(1, Math.min(999, Number(config?.mother_batch_register_count ?? 1) || 1));
+    const motherBatchRegisterConcurrency = Math.max(1, Math.min(20, Number(config?.mother_batch_register_concurrency ?? 1) || 1));
+    const motherBatchAutoRequestApi = config?.mother_batch_auto_request_api ? '1' : '0';
+    const motherBatchAutoRequestApiProvider = ['smsbower', 'gmailnator', 'mail_gateway'].includes(String(config?.mother_batch_auto_request_api_provider || '').trim().toLowerCase())
+        ? String(config.mother_batch_auto_request_api_provider).trim().toLowerCase()
+        : 'smsbower';
+    const motherBatchEnableMfa = config?.mother_batch_enable_mfa ? '1' : '0';
+    const mfaPendingConcurrency = Math.max(1, Math.min(10, Number(config?.mfa_pending_concurrency ?? 1) || 1));
+    const unverifiedReverifyConcurrency = Math.max(1, Math.min(10, Number(config?.unverified_reverify_concurrency ?? 1) || 1));
+    const poolEmailApiProvider = ['smsbower', 'gmailnator', 'mail_gateway'].includes(String(config?.pool_email_api_provider || '').trim().toLowerCase())
+        ? String(config.pool_email_api_provider).trim().toLowerCase()
+        : 'smsbower';
+    const poolEmailSplitCount = Math.max(1, Math.min(999, Number(config?.pool_email_split_count ?? 5) || 5));
+    const poolEmailSplitMode = normalizePoolEmailSplitMode(config?.pool_email_split_mode || 'standard');
+    const poolEmailSplitSuffix = normalizePoolEmailSplitSuffix(config?.pool_email_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX);
     const sub2apiBaseUrl = String(config?.sub2api_base_url || process.env.SUB2API_BASE_URL || '').trim().replace(/\/+$/, '');
     const sub2apiAdminToken = String(config?.sub2api_admin_token || '').trim();
     const sub2apiAdminAuthType = ['api_key', 'bearer'].includes(String(config?.sub2api_admin_auth_type || process.env.SUB2API_ADMIN_AUTH_TYPE || 'api_key').trim().toLowerCase())
@@ -2797,6 +2911,12 @@ async function saveConfig(config) {
     const sub2apiOpenaiConcurrency = Math.max(0, Number(config?.sub2api_openai_concurrency ?? process.env.SUB2API_OPENAI_CONCURRENCY ?? 1) || 1);
     const sub2apiOpenaiPriority = Math.max(0, Number(config?.sub2api_openai_priority ?? process.env.SUB2API_OPENAI_PRIORITY ?? 50) || 50);
     const sub2apiOpenaiNamePrefix = String(config?.sub2api_openai_name_prefix || '').trim();
+    const cdkCount = Math.max(1, Math.min(100, Number(config?.cdk_count ?? 1) || 1));
+    const cdkGenerateType = String(config?.cdk_generate_type || '自助').trim() === '成品' ? '成品' : '自助';
+    const productGenCount = Math.max(1, Math.min(ADMIN_PRODUCT_GENERATION_MAX_COUNT, Number(config?.product_gen_count ?? 1) || 1));
+    const productCandidatePrepareCount = Math.max(1, Math.min(ADMIN_PRODUCT_GENERATION_MAX_COUNT, Number(config?.product_candidate_prepare_count ?? 1) || 1));
+    const productProtocolRepairWorkers = normalizeProductProtocolRepairWorkers(config?.product_protocol_repair_workers || 1);
+    const productSelectCredentialCount = Math.max(1, Math.min(1000, Number(config?.product_select_credential_count ?? 1) || 1));
     const smsbowerApiKey = String(config?.smsbower_api_key || '').trim();
     const smsbowerServiceCode = String(config?.smsbower_service_code || 'chatgpt').trim() || 'chatgpt';
     const smsbowerServiceName = String(config?.smsbower_service_name || '').trim();
@@ -2809,6 +2929,7 @@ async function saveConfig(config) {
     const gmailnatorApiKey = String(config?.gmailnator_api_key || '').trim();
     const gmailnatorHost = String(config?.gmailnator_host || 'gmailnator.p.rapidapi.com').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '') || 'gmailnator.p.rapidapi.com';
     const gmailnatorTypes = String(config?.gmailnator_types || 'public_gmail_dot,public_gmail_plus,public_googlemail').trim() || 'public_gmail_dot,public_gmail_plus,public_googlemail';
+    const gmailnatorCount = Math.max(1, Math.min(50, Number(config?.gmailnator_count ?? 1) || 1));
     const gmailnatorSplitCount = Math.max(0, Math.min(999, Number(config?.gmailnator_split_count ?? 5) || 5));
     const gmailnatorSplitMode = normalizePoolEmailSplitMode(config?.gmailnator_split_mode || 'gmail_googlemail');
     const gmailnatorSplitSuffix = normalizePoolEmailSplitSuffix(config?.gmailnator_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX);
@@ -2816,6 +2937,7 @@ async function saveConfig(config) {
     const mailGatewayApiKey = String(config?.mail_gateway_api_key || '').trim();
     const mailGatewayProvider = String(config?.mail_gateway_provider || 'rapidapi_temp_gmail').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'rapidapi_temp_gmail';
     const mailGatewayMode = String(config?.mail_gateway_mode || 'plus').trim().toLowerCase() === 'dot' ? 'dot' : 'plus';
+    const mailGatewayCount = Math.max(1, Math.min(50, Number(config?.mail_gateway_count ?? 1) || 1));
     const mailGatewaySplitCount = Math.max(0, Math.min(999, Number(config?.mail_gateway_split_count ?? 0) || 0));
     const mailGatewaySplitMode = normalizePoolEmailSplitMode(config?.mail_gateway_split_mode || 'standard');
     const mailGatewaySplitSuffix = normalizePoolEmailSplitSuffix(config?.mail_gateway_split_suffix || DEFAULT_POOL_EMAIL_SPLIT_SUFFIX);
@@ -2878,6 +3000,18 @@ async function saveConfig(config) {
             ['tiger_sms_service_code', tigerSmsServiceCode],
             ['tiger_sms_country', tigerSmsCountry],
             ['tiger_sms_max_price', tigerSmsMaxPrice],
+            ['tiger_sms_count', String(tigerSmsCount)],
+            ['mother_batch_register_count', String(motherBatchRegisterCount)],
+            ['mother_batch_register_concurrency', String(motherBatchRegisterConcurrency)],
+            ['mother_batch_auto_request_api', motherBatchAutoRequestApi],
+            ['mother_batch_auto_request_api_provider', motherBatchAutoRequestApiProvider],
+            ['mother_batch_enable_mfa', motherBatchEnableMfa],
+            ['mfa_pending_concurrency', String(mfaPendingConcurrency)],
+            ['unverified_reverify_concurrency', String(unverifiedReverifyConcurrency)],
+            ['pool_email_api_provider', poolEmailApiProvider],
+            ['pool_email_split_count', String(poolEmailSplitCount)],
+            ['pool_email_split_mode', poolEmailSplitMode],
+            ['pool_email_split_suffix', poolEmailSplitSuffix],
             ['sub2api_base_url', sub2apiBaseUrl],
             ['sub2api_admin_auth_type', sub2apiAdminAuthType],
             ['sub2api_openai_redirect_uri', sub2apiOpenaiRedirectUri],
@@ -2886,6 +3020,12 @@ async function saveConfig(config) {
             ['sub2api_openai_concurrency', String(sub2apiOpenaiConcurrency)],
             ['sub2api_openai_priority', String(sub2apiOpenaiPriority)],
             ['sub2api_openai_name_prefix', sub2apiOpenaiNamePrefix],
+            ['cdk_count', String(cdkCount)],
+            ['cdk_generate_type', cdkGenerateType],
+            ['product_gen_count', String(productGenCount)],
+            ['product_candidate_prepare_count', String(productCandidatePrepareCount)],
+            ['product_protocol_repair_workers', String(productProtocolRepairWorkers)],
+            ['product_select_credential_count', String(productSelectCredentialCount)],
             ['smsbower_service_code', smsbowerServiceCode],
             ['smsbower_service_name', smsbowerServiceName],
             ['smsbower_domain', smsbowerDomain],
@@ -2896,12 +3036,14 @@ async function saveConfig(config) {
             ['smsbower_max_price', smsbowerMaxPrice],
             ['gmailnator_host', gmailnatorHost],
             ['gmailnator_types', gmailnatorTypes],
+            ['gmailnator_count', String(gmailnatorCount)],
             ['gmailnator_split_count', String(gmailnatorSplitCount)],
             ['gmailnator_split_mode', gmailnatorSplitMode],
             ['gmailnator_split_suffix', gmailnatorSplitSuffix],
             ['mail_gateway_base_url', mailGatewayBaseUrl],
             ['mail_gateway_provider', mailGatewayProvider],
             ['mail_gateway_mode', mailGatewayMode],
+            ['mail_gateway_count', String(mailGatewayCount)],
             ['mail_gateway_split_count', String(mailGatewaySplitCount)],
             ['mail_gateway_split_mode', mailGatewaySplitMode],
             ['mail_gateway_split_suffix', mailGatewaySplitSuffix]
@@ -4858,7 +5000,7 @@ async function listPasswordlessRegisteredCandidateExportRows(ids = []) {
     });
 }
 
-async function listMotherBatchCredentialExportRows(ids = []) {
+async function listMotherBatchCredentialExportRows(ids = [], options = {}) {
     const normalizedIds = Array.isArray(ids)
         ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
         : [];
@@ -5780,25 +5922,31 @@ async function listMotherAccounts() {
     }));
 }
 
-async function listMotherAccountCredentialExportRows(ids = []) {
-    const normalizedIds = Array.isArray(ids)
-        ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
-        : [];
-    if (!normalizedIds.length) {
+async function listMotherAccountCredentialExportRows(ids = [], options = {}) {
+    const normalizedIds = normalizeAccountPoolIds(ids);
+    const exportAll = options.all === true || options.scope === 'all' || (!normalizedIds.length && options.allowEmptyAll === true);
+    if (!normalizedIds.length && !exportAll) {
         return [];
     }
+    const where = [
+        'is_active = 1',
+        'COALESCE(login_verified, 0) = 1',
+        "LENGTH(TRIM(COALESCE(password, ''))) > 0",
+        "LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0"
+    ];
+    const params = [];
+    if (normalizedIds.length) {
+        where.push(`id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
+    }
     const rows = await runQuery(
-        `SELECT id, email, password, mfa_link,
+        `SELECT id, source_pool_email_id, email, password, mfa_link,
                 usage_limit_type, usage_limit_marked, login_verified,
                 source_registered_at, exported, exported_at
            FROM mother_account_pool
-          WHERE is_active = 1
-            AND COALESCE(login_verified, 0) = 1
-            AND LENGTH(TRIM(COALESCE(password, ''))) > 0
-            AND LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0
-            AND id IN (${normalizedIds.map(() => '?').join(', ')})
+          WHERE ${where.join(' AND ')}
           ORDER BY id ASC`,
-        normalizedIds
+        params
     );
     return rows.map((row) => ({
         id: row.id,
@@ -6246,24 +6394,32 @@ async function listUnknownAccounts(options = {}) {
     return listAccountPoolRows('unknown_account_pool', 'uk', options);
 }
 
-async function listSubAccountCredentialExportRows(ids = []) {
+async function listSubAccountCredentialExportRows(ids = [], options = {}) {
     const normalizedIds = normalizeAccountPoolIds(ids);
-    if (!normalizedIds.length) {
+    const exportAll = options.all === true || options.scope === 'all' || (!normalizedIds.length && options.allowEmptyAll === true);
+    if (!normalizedIds.length && !exportAll) {
         return [];
     }
+    const where = [
+        'is_active = 1',
+        'COALESCE(login_verified, 0) = 1',
+        "LENGTH(TRIM(COALESCE(password, ''))) > 0",
+        "LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0"
+    ];
+    const params = [];
+    if (normalizedIds.length) {
+        where.push(`id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
+    }
     const rows = await runQuery(
-        `SELECT id, email, password, mfa_link,
+        `SELECT id, source_pool_email_id, email, password, mfa_link,
                 usage_limit_type, usage_limit_marked, login_verified,
                 source_registered_at, exported, exported_at,
                 sub2api_submitted, sub2api_submitted_at, sub2api_account_id
            FROM sub_account_pool
-          WHERE is_active = 1
-            AND COALESCE(login_verified, 0) = 1
-            AND LENGTH(TRIM(COALESCE(password, ''))) > 0
-            AND LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0
-            AND id IN (${normalizedIds.map(() => '?').join(', ')})
+          WHERE ${where.join(' AND ')}
           ORDER BY id ASC`,
-        normalizedIds
+        params
     );
     return rows.map((row) => ({
         id: row.id,
@@ -6383,10 +6539,22 @@ async function listUnverifiedAccounts(options = {}) {
     return listAccountPoolRows('unverified_account_pool', 'ua', options);
 }
 
-async function listUnverifiedAccountCredentialExportRows(ids = []) {
+async function listUnverifiedAccountCredentialExportRows(ids = [], options = {}) {
     const normalizedIds = normalizeAccountPoolIds(ids);
-    if (!normalizedIds.length) {
+    const exportAll = options.all === true || options.scope === 'all' || (!normalizedIds.length && options.allowEmptyAll === true);
+    if (!normalizedIds.length && !exportAll) {
         return [];
+    }
+    const where = [
+        'ua.is_active = 1',
+        'COALESCE(ua.login_verified, 0) = 0',
+        "LENGTH(TRIM(COALESCE(ua.password, ''))) > 0",
+        "LENGTH(TRIM(COALESCE(ua.mfa_link, ''))) > 0"
+    ];
+    const params = [];
+    if (normalizedIds.length) {
+        where.push(`ua.id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
     }
     const rows = await runQuery(
         `SELECT ua.id, ua.source_pool_email_id, ua.email, ua.password, ua.mfa_link,
@@ -6402,13 +6570,9 @@ async function listUnverifiedAccountCredentialExportRows(ids = []) {
                 ), '') AS code_url
            FROM unverified_account_pool ua
            LEFT JOIN pool_emails pe ON pe.id = ua.source_pool_email_id
-          WHERE ua.is_active = 1
-            AND COALESCE(ua.login_verified, 0) = 0
-            AND LENGTH(TRIM(COALESCE(ua.password, ''))) > 0
-            AND LENGTH(TRIM(COALESCE(ua.mfa_link, ''))) > 0
-            AND ua.id IN (${normalizedIds.map(() => '?').join(', ')})
+          WHERE ${where.join(' AND ')}
           ORDER BY ua.id ASC`,
-        normalizedIds
+        params
     );
     return rows.map((row) => ({
         id: row.id,
@@ -6721,10 +6885,22 @@ async function moveUnverifiedAccountToSubPoolAfterVerify(input = {}) {
     });
 }
 
-async function listUnknownAccountCredentialExportRows(ids = []) {
+async function listUnknownAccountCredentialExportRows(ids = [], options = {}) {
     const normalizedIds = normalizeAccountPoolIds(ids);
-    if (!normalizedIds.length) {
+    const exportAll = options.all === true || options.scope === 'all' || (!normalizedIds.length && options.allowEmptyAll === true);
+    if (!normalizedIds.length && !exportAll) {
         return [];
+    }
+    const where = [
+        'is_active = 1',
+        'COALESCE(login_verified, 0) = 1',
+        "LENGTH(TRIM(COALESCE(password, ''))) > 0",
+        "LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0"
+    ];
+    const params = [];
+    if (normalizedIds.length) {
+        where.push(`id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
     }
     const rows = await runQuery(
         `SELECT id, email, password, mfa_link,
@@ -6732,13 +6908,9 @@ async function listUnknownAccountCredentialExportRows(ids = []) {
                 source_registered_at, exported, exported_at,
                 sub2api_submitted, sub2api_submitted_at, sub2api_account_id
            FROM unknown_account_pool
-          WHERE is_active = 1
-            AND COALESCE(login_verified, 0) = 1
-            AND LENGTH(TRIM(COALESCE(password, ''))) > 0
-            AND LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0
-            AND id IN (${normalizedIds.map(() => '?').join(', ')})
+          WHERE ${where.join(' AND ')}
           ORDER BY id ASC`,
-        normalizedIds
+        params
     );
     return rows.map((row) => ({
         id: row.id,

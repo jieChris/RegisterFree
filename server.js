@@ -4742,6 +4742,7 @@ async function getStoredGmailnatorConfig() {
         apiKey,
         host,
         types,
+        count,
         splitCount,
         splitMode,
         splitSuffix
@@ -4749,6 +4750,7 @@ async function getStoredGmailnatorConfig() {
         store.getAppConfigValue('gmailnator_api_key', ''),
         store.getAppConfigValue('gmailnator_host', 'gmailnator.p.rapidapi.com'),
         store.getAppConfigValue('gmailnator_types', 'public_gmail_dot,public_gmail_plus,public_googlemail'),
+        store.getAppConfigValue('gmailnator_count', '1'),
         store.getAppConfigValue('gmailnator_split_count', '5'),
         store.getAppConfigValue('gmailnator_split_mode', 'gmail_googlemail'),
         store.getAppConfigValue('gmailnator_split_suffix', '+gol{NN}')
@@ -4757,6 +4759,7 @@ async function getStoredGmailnatorConfig() {
         apiKey: String(apiKey || '').trim(),
         host: normalizeGmailnatorHost(host),
         types: normalizeGmailnatorTypes(types).join(','),
+        count: normalizeSmsbowerCount(count, 1, 50),
         splitCount: normalizeSmsbowerSplitCount(splitCount, 5),
         splitMode: normalizePoolEmailSplitMode(splitMode || 'gmail_googlemail'),
         splitSuffix: normalizePoolEmailSplitSuffix(splitSuffix || '+gol{NN}')
@@ -4774,6 +4777,9 @@ async function saveGmailnatorConfigValues(config = {}) {
     }
     if (config.types != null) {
         tasks.push(store.setAppConfigValue('gmailnator_types', normalizeGmailnatorTypes(config.types).join(',')));
+    }
+    if (config.count != null) {
+        tasks.push(store.setAppConfigValue('gmailnator_count', String(normalizeSmsbowerCount(config.count, 1, 50))));
     }
     if (config.splitCount != null || config.split_count != null) {
         tasks.push(store.setAppConfigValue('gmailnator_split_count', String(normalizeSmsbowerSplitCount(config.splitCount ?? config.split_count, 5))));
@@ -4911,11 +4917,12 @@ function collectMailGatewayActivationItems(value, out = []) {
 }
 
 async function getStoredMailGatewayConfig() {
-    const [baseUrl, apiKey, provider, mode, splitCount, splitMode, splitSuffix] = await Promise.all([
+    const [baseUrl, apiKey, provider, mode, count, splitCount, splitMode, splitSuffix] = await Promise.all([
         store.getAppConfigValue('mail_gateway_base_url', DEFAULT_MAIL_GATEWAY_BASE_URL),
         store.getAppConfigValue('mail_gateway_api_key', process.env.MAIL_GATEWAY_API_KEY || ''),
         store.getAppConfigValue('mail_gateway_provider', 'rapidapi_temp_gmail'),
         store.getAppConfigValue('mail_gateway_mode', 'plus'),
+        store.getAppConfigValue('mail_gateway_count', '1'),
         store.getAppConfigValue('mail_gateway_split_count', '0'),
         store.getAppConfigValue('mail_gateway_split_mode', 'standard'),
         store.getAppConfigValue('mail_gateway_split_suffix', '+gol{NN}')
@@ -4925,6 +4932,7 @@ async function getStoredMailGatewayConfig() {
         apiKey: String(apiKey || '').trim(),
         provider: normalizeMailGatewayProvider(provider),
         mode: normalizeMailGatewayMode(mode),
+        count: normalizeSmsbowerCount(count, 1, 50),
         splitCount: normalizeSmsbowerSplitCount(splitCount, 0),
         splitMode: normalizePoolEmailSplitMode(splitMode || 'standard'),
         splitSuffix: normalizePoolEmailSplitSuffix(splitSuffix || '+gol{NN}')
@@ -4945,6 +4953,9 @@ async function saveMailGatewayConfigValues(config = {}) {
     }
     if (config.mode != null || config.type != null) {
         tasks.push(store.setAppConfigValue('mail_gateway_mode', normalizeMailGatewayMode(config.mode ?? config.type)));
+    }
+    if (config.count != null) {
+        tasks.push(store.setAppConfigValue('mail_gateway_count', String(normalizeSmsbowerCount(config.count, 1, 50))));
     }
     if (config.splitCount != null || config.split_count != null) {
         tasks.push(store.setAppConfigValue('mail_gateway_split_count', String(normalizeSmsbowerSplitCount(config.splitCount ?? config.split_count, 0))));
@@ -5552,20 +5563,23 @@ async function getStoredTigerSmsConfig() {
         baseUrl,
         serviceCode,
         country,
-        maxPrice
+        maxPrice,
+        count
     ] = await Promise.all([
         store.getAppConfigValue('tiger_sms_api_key', process.env.TIGER_SMS_API_KEY || ''),
         store.getAppConfigValue('tiger_sms_base_url', process.env.TIGER_SMS_BASE_URL || DEFAULT_TIGER_SMS_BASE_URL),
         store.getAppConfigValue('tiger_sms_service_code', process.env.TIGER_SMS_SERVICE_CODE || ''),
         store.getAppConfigValue('tiger_sms_country', process.env.TIGER_SMS_COUNTRY || '6'),
-        store.getAppConfigValue('tiger_sms_max_price', process.env.TIGER_SMS_MAX_PRICE || '')
+        store.getAppConfigValue('tiger_sms_max_price', process.env.TIGER_SMS_MAX_PRICE || ''),
+        store.getAppConfigValue('tiger_sms_count', process.env.TIGER_SMS_COUNT || '1')
     ]);
     return {
         apiKey: normalizeTigerSmsText(apiKey),
         baseUrl: normalizeTigerSmsBaseUrl(baseUrl || DEFAULT_TIGER_SMS_BASE_URL),
         serviceCode: normalizeTigerSmsText(serviceCode),
         country: normalizeTigerSmsText(country, '6'),
-        maxPrice: normalizeTigerSmsMaxPriceInput(maxPrice)
+        maxPrice: normalizeTigerSmsMaxPriceInput(maxPrice),
+        count: normalizeTigerSmsCount(count)
     };
 }
 
@@ -5587,6 +5601,9 @@ async function saveTigerSmsConfigValues(config = {}) {
     if (config.maxPrice != null || config.max_price != null) {
         tasks.push(store.setAppConfigValue('tiger_sms_max_price', normalizeTigerSmsMaxPriceInput(config.maxPrice ?? config.max_price)));
     }
+    if (config.count != null) {
+        tasks.push(store.setAppConfigValue('tiger_sms_count', String(normalizeTigerSmsCount(config.count))));
+    }
     if (tasks.length) {
         await Promise.all(tasks);
     }
@@ -5606,6 +5623,7 @@ function buildTigerSmsConfigResponse(config, extra = {}) {
         serviceCode: config.serviceCode,
         country: config.country,
         maxPrice: config.maxPrice,
+        count: normalizeTigerSmsCount(config.count ?? 1),
         ...extra
     };
 }
@@ -5635,14 +5653,16 @@ app.post('/api/admin/phones/tiger-sms-config', authenticateAdmin, async (req, re
             baseUrl: normalizeTigerSmsBaseUrl(req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl),
             serviceCode: normalizeTigerSmsText(req.body?.serviceCode ?? req.body?.service_code ?? req.body?.service ?? stored.serviceCode),
             country: normalizeTigerSmsText(req.body?.country ?? stored.country, '6'),
-            maxPrice: normalizeTigerSmsMaxPriceInput(req.body?.maxPrice ?? req.body?.max_price ?? stored.maxPrice)
+            maxPrice: normalizeTigerSmsMaxPriceInput(req.body?.maxPrice ?? req.body?.max_price ?? stored.maxPrice),
+            count: normalizeTigerSmsCount(req.body?.count ?? stored.count)
         };
         await saveTigerSmsConfigValues({
             apiKey: apiKeyInput,
             baseUrl: config.baseUrl,
             serviceCode: config.serviceCode,
             country: config.country,
-            maxPrice: config.maxPrice
+            maxPrice: config.maxPrice,
+            count: config.count
         });
         res.json({
             success: true,
@@ -5664,7 +5684,8 @@ app.post('/api/admin/phones/tiger-sms-test', authenticateAdmin, async (req, res)
             baseUrl: normalizeTigerSmsBaseUrl(req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl),
             serviceCode: normalizeTigerSmsText(req.body?.serviceCode ?? req.body?.service_code ?? req.body?.service ?? stored.serviceCode),
             country: normalizeTigerSmsText(req.body?.country ?? stored.country, '6'),
-            maxPrice: normalizeTigerSmsMaxPriceInput(req.body?.maxPrice ?? req.body?.max_price ?? stored.maxPrice)
+            maxPrice: normalizeTigerSmsMaxPriceInput(req.body?.maxPrice ?? req.body?.max_price ?? stored.maxPrice),
+            count: normalizeTigerSmsCount(req.body?.count ?? stored.count)
         };
         if (!config.apiKey) {
             return res.status(400).json({ success: false, message: '请先填写 Tiger SMS API Key' });
@@ -5694,19 +5715,21 @@ app.post('/api/admin/phones/tiger-sms-purchase', authenticateAdmin, async (req, 
             baseUrl: normalizeTigerSmsBaseUrl(req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl),
             serviceCode: normalizeTigerSmsText(req.body?.serviceCode ?? req.body?.service_code ?? req.body?.service ?? stored.serviceCode),
             country: normalizeTigerSmsText(req.body?.country ?? stored.country, '6'),
-            maxPrice: normalizeTigerSmsMaxPriceInput(req.body?.maxPrice ?? req.body?.max_price ?? stored.maxPrice)
+            maxPrice: normalizeTigerSmsMaxPriceInput(req.body?.maxPrice ?? req.body?.max_price ?? stored.maxPrice),
+            count: normalizeTigerSmsCount(req.body?.count ?? stored.count)
         };
         if (!config.apiKey) {
             return res.status(400).json({ success: false, message: '请先填写 Tiger SMS API Key' });
         }
-        const count = normalizeTigerSmsCount(req.body?.count ?? 1);
+        const count = config.count;
         const params = buildTigerSmsGetNumberParams(config);
         await saveTigerSmsConfigValues({
             apiKey: apiKeyInput,
             baseUrl: config.baseUrl,
             serviceCode: config.serviceCode,
             country: config.country,
-            maxPrice: config.maxPrice
+            maxPrice: config.maxPrice,
+            count: config.count
         });
 
         const client = buildTigerSmsClientFromConfig(config);
@@ -6782,6 +6805,7 @@ app.post('/api/admin/pool-emails/gmailnator-config', authenticateAdmin, async (r
         const apiKey = apiKeyInput || stored.apiKey;
         const host = normalizeGmailnatorHost(req.body?.host ?? stored.host);
         const types = normalizeGmailnatorTypes(req.body?.types ?? stored.types).join(',');
+        const count = normalizeSmsbowerCount(req.body?.count ?? stored.count, stored.count || 1, 50);
         const splitCount = normalizeSmsbowerSplitCount(req.body?.splitCount ?? req.body?.split_count ?? stored.splitCount, stored.splitCount);
         const splitMode = normalizePoolEmailSplitMode(req.body?.splitMode ?? req.body?.split_mode ?? stored.splitMode);
         const splitSuffix = normalizePoolEmailSplitSuffix(req.body?.splitSuffix ?? req.body?.split_suffix ?? stored.splitSuffix);
@@ -6789,6 +6813,7 @@ app.post('/api/admin/pool-emails/gmailnator-config', authenticateAdmin, async (r
             apiKey: apiKeyInput,
             host,
             types,
+            count,
             splitCount,
             splitMode,
             splitSuffix
@@ -6799,6 +6824,7 @@ app.post('/api/admin/pool-emails/gmailnator-config', authenticateAdmin, async (r
             apiKeySet: Boolean(apiKey),
             host,
             types,
+            count,
             splitCount,
             splitMode,
             splitSuffix
@@ -6819,7 +6845,7 @@ app.post('/api/admin/pool-emails/gmailnator-purchase', authenticateAdmin, async 
         }
         const host = normalizeGmailnatorHost(req.body?.host ?? stored.host);
         const types = normalizeGmailnatorTypes(req.body?.types ?? stored.types).join(',');
-        const count = normalizeSmsbowerCount(req.body?.count, 1, 50);
+        const count = normalizeSmsbowerCount(req.body?.count ?? stored.count, stored.count || 1, 50);
         const splitCount = normalizeSmsbowerSplitCount(req.body?.splitCount ?? req.body?.split_count, stored.splitCount);
         const splitMode = normalizePoolEmailSplitMode(req.body?.splitMode ?? req.body?.split_mode ?? stored.splitMode);
         const splitSuffix = normalizePoolEmailSplitSuffix(req.body?.splitSuffix ?? req.body?.split_suffix ?? stored.splitSuffix);
@@ -6827,6 +6853,7 @@ app.post('/api/admin/pool-emails/gmailnator-purchase', authenticateAdmin, async 
             apiKey: apiKeyInput,
             host,
             types,
+            count,
             splitCount,
             splitMode,
             splitSuffix
@@ -6888,6 +6915,10 @@ app.post('/api/admin/pool-emails/gmailnator-purchase', authenticateAdmin, async 
             apiKeySet: true,
             host,
             types,
+            count,
+            splitCount,
+            splitMode,
+            splitSuffix,
             ...importResult
         });
     } catch (error) {
@@ -6905,6 +6936,7 @@ app.post('/api/admin/pool-emails/mail-gateway-config', authenticateAdmin, async 
         const baseUrl = validateMailGatewayBaseUrl(req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl);
         const provider = normalizeMailGatewayProvider(req.body?.provider ?? stored.provider);
         const mode = normalizeMailGatewayMode(req.body?.mode ?? req.body?.type ?? stored.mode);
+        const count = normalizeSmsbowerCount(req.body?.count ?? stored.count, stored.count || 1, 50);
         const splitCount = normalizeSmsbowerSplitCount(req.body?.splitCount ?? req.body?.split_count ?? stored.splitCount, stored.splitCount);
         const splitMode = normalizePoolEmailSplitMode(req.body?.splitMode ?? req.body?.split_mode ?? stored.splitMode);
         const splitSuffix = normalizePoolEmailSplitSuffix(req.body?.splitSuffix ?? req.body?.split_suffix ?? stored.splitSuffix);
@@ -6913,6 +6945,7 @@ app.post('/api/admin/pool-emails/mail-gateway-config', authenticateAdmin, async 
             baseUrl,
             provider,
             mode,
+            count,
             splitCount,
             splitMode,
             splitSuffix
@@ -6924,6 +6957,7 @@ app.post('/api/admin/pool-emails/mail-gateway-config', authenticateAdmin, async 
             baseUrl,
             provider,
             mode,
+            count,
             splitCount,
             splitMode,
             splitSuffix
@@ -6942,7 +6976,7 @@ app.post('/api/admin/pool-emails/mail-gateway-purchase', authenticateAdmin, asyn
         const baseUrl = validateMailGatewayBaseUrl(req.body?.baseUrl ?? req.body?.base_url ?? stored.baseUrl);
         const provider = normalizeMailGatewayProvider(req.body?.provider ?? stored.provider);
         const mode = normalizeMailGatewayMode(req.body?.mode ?? req.body?.type ?? stored.mode);
-        const count = normalizeSmsbowerCount(req.body?.count, 1, 50);
+        const count = normalizeSmsbowerCount(req.body?.count ?? stored.count, stored.count || 1, 50);
         const splitCount = normalizeSmsbowerSplitCount(req.body?.splitCount ?? req.body?.split_count, stored.splitCount);
         const splitMode = normalizePoolEmailSplitMode(req.body?.splitMode ?? req.body?.split_mode ?? stored.splitMode);
         const splitSuffix = normalizePoolEmailSplitSuffix(req.body?.splitSuffix ?? req.body?.split_suffix ?? stored.splitSuffix);
@@ -6951,6 +6985,7 @@ app.post('/api/admin/pool-emails/mail-gateway-purchase', authenticateAdmin, asyn
             baseUrl,
             provider,
             mode,
+            count,
             splitCount,
             splitMode,
             splitSuffix
@@ -6996,6 +7031,10 @@ app.post('/api/admin/pool-emails/mail-gateway-purchase', authenticateAdmin, asyn
             baseUrl,
             provider,
             mode,
+            count,
+            splitCount,
+            splitMode,
+            splitSuffix,
             ...importResult
         });
     } catch (error) {
@@ -7049,6 +7088,11 @@ app.post('/api/admin/pool-emails/split', authenticateAdmin, async (req, res) => 
         const splitCount = normalizeSmsbowerSplitCount(req.body?.splitCount ?? req.body?.split_count, 5);
         const splitMode = normalizePoolEmailSplitMode(req.body?.splitMode ?? req.body?.split_mode);
         const splitSuffix = normalizePoolEmailSplitSuffix(req.body?.splitSuffix ?? req.body?.split_suffix);
+        await Promise.all([
+            store.setAppConfigValue('pool_email_split_count', String(splitCount)),
+            store.setAppConfigValue('pool_email_split_mode', splitMode),
+            store.setAppConfigValue('pool_email_split_suffix', splitSuffix)
+        ]);
         if (splitCount <= 0) {
             return res.status(400).json({
                 success: false,
@@ -9688,6 +9732,7 @@ app.post('/api/admin/mfa-pending-accounts/start', authenticateAdmin, async (req,
             return res.status(400).json({ success: false, message: '请先勾选要补全的账号' });
         }
         const concurrency = Math.max(1, Math.min(10, Math.floor(Number(req.body?.concurrency || 1) || 1)));
+        await store.setAppConfigValue('mfa_pending_concurrency', String(concurrency));
         const launched = await startMfaPendingCompletionTask({ ids, concurrency });
         res.json({
             success: true,
@@ -9797,6 +9842,14 @@ app.post('/api/admin/pool-emails/mother-batch-register', authenticateAdmin, asyn
         const autoAcquireEmailApi = mode === 'auto' && (req.body?.autoAcquireEmailApi === true || String(req.body?.autoAcquireEmailApi || '').trim() === '1');
         const autoAcquireEmailApiProvider = normalizeMotherBatchAutoEmailApiProvider(req.body?.autoAcquireEmailApiProvider || req.body?.emailApiProvider || 'smsbower');
         const enableMfa = normalizeMotherBatchEnableMfa(req.body?.enableMfa);
+        await Promise.all([
+            store.setAppConfigValue('mother_batch_register_count', String(count)),
+            store.setAppConfigValue('mother_batch_register_concurrency', String(concurrency)),
+            store.setAppConfigValue('mother_batch_auto_request_api', autoAcquireEmailApi ? '1' : '0'),
+            store.setAppConfigValue('mother_batch_auto_request_api_provider', autoAcquireEmailApiProvider),
+            store.setAppConfigValue('mother_batch_enable_mfa', enableMfa ? '1' : '0'),
+            store.setAppConfigValue('pool_email_api_provider', autoAcquireEmailApiProvider)
+        ]);
         const launched = await startMotherBatchRegisterTask({
             mode,
             count,
@@ -9888,33 +9941,24 @@ app.post('/api/admin/pool-emails/mother-batch-register-stop', authenticateAdmin,
 app.post('/api/admin/pool-emails/mother-batch-export', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
-        const ids = Array.isArray(req.body?.ids)
-            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-            : [];
-        if (!ids.length) {
-            return res.status(400).json({
-                success: false,
-                message: '请先勾选要导出的周限账号'
-            });
-        }
-        const rows = await store.listMotherBatchCredentialExportRows(ids);
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        const exportAll = req.body?.all === true || String(req.body?.scope || '').trim().toLowerCase() === 'all' || !ids.length;
+        const rows = await store.listMotherBatchCredentialExportRows(ids, { all: exportAll, allowEmptyAll: true });
         if (!rows.length) {
             return res.status(400).json({
                 success: false,
-                message: '选中的账号里没有可导出的母号；需要先完成母号批量注册并成功设置 12 位随机密码（MFA 可选，未添加则导出第三列为空）'
+                message: exportAll
+                    ? '邮箱管理里没有可导出的周限账号；需要先完成母号批量注册并成功设置 12 位随机密码（MFA 可选，未添加则导出第三列为空）'
+                    : '选中的账号里没有可导出的母号；需要先完成母号批量注册并成功设置 12 位随机密码（MFA 可选，未添加则导出第三列为空）'
             });
         }
-        const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
         const markedCount = await store.markMotherBatchCredentialsExported(rows.map((row) => row.id));
-        const fileName = `周限账号邮箱-密码-MFA可空_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
-        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
-        res.setHeader('X-PPlus-Exported-Count', String(rows.length));
-        res.setHeader('X-PPlus-Requested-Count', String(ids.length));
-        res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, ids.length - rows.length)));
-        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
-        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.send(fileBuffer);
+        sendCredentialPoolExport(res, rows, {
+            requestedCount: exportAll ? rows.length : ids.length,
+            label: '周限账号',
+            suffix: '邮箱-密码-MFA可空',
+            markedCount
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -9933,33 +9977,23 @@ app.get('/api/admin/mother-accounts', authenticateAdmin, async (req, res) => {
 app.post('/api/admin/mother-accounts/export', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
-        const ids = Array.isArray(req.body?.ids)
-            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-            : [];
-        if (!ids.length) {
-            return res.status(400).json({
-                success: false,
-                message: '请先勾选要导出的周限账号'
-            });
-        }
-        const rows = await store.listMotherAccountCredentialExportRows(ids);
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        const exportAll = req.body?.all === true || String(req.body?.scope || '').trim().toLowerCase() === 'all' || !ids.length;
+        const rows = await store.listMotherAccountCredentialExportRows(ids, { all: exportAll, allowEmptyAll: true });
         if (!rows.length) {
             return res.status(400).json({
                 success: false,
-                message: '选中的账号里没有可导出的母号；需要周限账号已完成随机密码、MFA，并通过全新登录验证'
+                message: exportAll
+                    ? '周限号池里没有可导出的账号；需要周限账号已完成随机密码、MFA，并通过全新登录验证'
+                    : '选中的账号里没有可导出的母号；需要周限账号已完成随机密码、MFA，并通过全新登录验证'
             });
         }
-        const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
         const markedCount = await store.markMotherAccountCredentialsExported(rows.map((row) => row.id));
-        const fileName = `周限账号邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
-        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
-        res.setHeader('X-PPlus-Exported-Count', String(rows.length));
-        res.setHeader('X-PPlus-Requested-Count', String(ids.length));
-        res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, ids.length - rows.length)));
-        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
-        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.send(fileBuffer);
+        sendCredentialPoolExport(res, rows, {
+            requestedCount: exportAll ? rows.length : ids.length,
+            label: '周限账号',
+            markedCount
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -10001,33 +10035,23 @@ app.get('/api/admin/sub-accounts', authenticateAdmin, async (req, res) => {
 app.post('/api/admin/sub-accounts/export', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
-        const ids = Array.isArray(req.body?.ids)
-            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-            : [];
-        if (!ids.length) {
-            return res.status(400).json({
-                success: false,
-                message: '请先勾选要导出的月限账号'
-            });
-        }
-        const rows = await store.listSubAccountCredentialExportRows(ids);
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        const exportAll = req.body?.all === true || String(req.body?.scope || '').trim().toLowerCase() === 'all' || !ids.length;
+        const rows = await store.listSubAccountCredentialExportRows(ids, { all: exportAll, allowEmptyAll: true });
         if (!rows.length) {
             return res.status(400).json({
                 success: false,
-                message: '选中的账号里没有可导出的月限账号；需要月限账号已完成随机密码、MFA，并通过全新登录验证'
+                message: exportAll
+                    ? '月限号池里没有可导出的账号；需要月限账号已完成随机密码、MFA，并通过全新登录验证'
+                    : '选中的账号里没有可导出的月限账号；需要月限账号已完成随机密码、MFA，并通过全新登录验证'
             });
         }
-        const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
         const markedCount = await store.markSubAccountCredentialsExported(rows.map((row) => row.id));
-        const fileName = `月限账号邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
-        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
-        res.setHeader('X-PPlus-Exported-Count', String(rows.length));
-        res.setHeader('X-PPlus-Requested-Count', String(ids.length));
-        res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, ids.length - rows.length)));
-        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
-        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.send(fileBuffer);
+        sendCredentialPoolExport(res, rows, {
+            requestedCount: exportAll ? rows.length : ids.length,
+            label: '月限账号',
+            markedCount
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -10051,6 +10075,21 @@ function sendSub2SubmittedAccountExport(res, rows = [], { requestedCount = 0, la
         formatSub2SubmittedExportDate(row.sub2apiSubmittedAt || row.sub2apiLastAttemptAt)
     ].join('--'));
     const fileName = `${label}已提交Sub2_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
+    const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
+    res.setHeader('X-PPlus-Exported-Count', String(rows.length));
+    res.setHeader('X-PPlus-Requested-Count', String(requestedCount || rows.length));
+    res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, Number(requestedCount || rows.length) - rows.length)));
+    if (markedCount != null) {
+        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
+    }
+    res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(fileBuffer);
+}
+
+function sendCredentialPoolExport(res, rows = [], { requestedCount = 0, label = '账号', suffix = '邮箱-密码-MFA', markedCount = null } = {}) {
+    const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink || ''}`);
+    const fileName = `${label}${suffix}_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
     const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
     res.setHeader('X-PPlus-Exported-Count', String(rows.length));
     res.setHeader('X-PPlus-Requested-Count', String(requestedCount || rows.length));
@@ -10626,6 +10665,7 @@ app.post('/api/admin/unverified-accounts/reverify-start', authenticateAdmin, asy
             return res.status(400).json({ success: false, message: '请先勾选要补验登的未验登账号' });
         }
         const concurrency = Math.max(1, Math.min(10, Math.floor(Number(req.body?.concurrency || 1) || 1)));
+        await store.setAppConfigValue('unverified_reverify_concurrency', String(concurrency));
         const launched = await startUnverifiedReverifyTask({ ids, concurrency });
         res.json({
             success: true,
@@ -10698,33 +10738,23 @@ app.post('/api/admin/unverified-accounts/reverify-stop', authenticateAdmin, asyn
 app.post('/api/admin/unverified-accounts/export', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
-        const ids = Array.isArray(req.body?.ids)
-            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-            : [];
-        if (!ids.length) {
-            return res.status(400).json({
-                success: false,
-                message: '请先勾选要导出的未验登账号'
-            });
-        }
-        const rows = await store.listUnverifiedAccountCredentialExportRows(ids);
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        const exportAll = req.body?.all === true || String(req.body?.scope || '').trim().toLowerCase() === 'all' || !ids.length;
+        const rows = await store.listUnverifiedAccountCredentialExportRows(ids, { all: exportAll, allowEmptyAll: true });
         if (!rows.length) {
             return res.status(400).json({
                 success: false,
-                message: '选中的账号里没有可导出的未验登账号；需要注册/MFA 已完成并保存随机密码和 MFA'
+                message: exportAll
+                    ? '未验登号池里没有可导出的账号；需要注册/MFA 已完成并保存随机密码和 MFA'
+                    : '选中的账号里没有可导出的未验登账号；需要注册/MFA 已完成并保存随机密码和 MFA'
             });
         }
-        const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
         const markedCount = await store.markUnverifiedAccountCredentialsExported(rows.map((row) => row.id));
-        const fileName = `未验登邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
-        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
-        res.setHeader('X-PPlus-Exported-Count', String(rows.length));
-        res.setHeader('X-PPlus-Requested-Count', String(ids.length));
-        res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, ids.length - rows.length)));
-        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
-        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.send(fileBuffer);
+        sendCredentialPoolExport(res, rows, {
+            requestedCount: exportAll ? rows.length : ids.length,
+            label: '未验登',
+            markedCount
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -10985,33 +11015,23 @@ app.get('/api/admin/unknown-accounts', authenticateAdmin, async (req, res) => {
 app.post('/api/admin/unknown-accounts/export', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
-        const ids = Array.isArray(req.body?.ids)
-            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-            : [];
-        if (!ids.length) {
-            return res.status(400).json({
-                success: false,
-                message: '请先勾选要导出的未知号池账号'
-            });
-        }
-        const rows = await store.listUnknownAccountCredentialExportRows(ids);
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        const exportAll = req.body?.all === true || String(req.body?.scope || '').trim().toLowerCase() === 'all' || !ids.length;
+        const rows = await store.listUnknownAccountCredentialExportRows(ids, { all: exportAll, allowEmptyAll: true });
         if (!rows.length) {
             return res.status(400).json({
                 success: false,
-                message: '选中的账号里没有可导出的未知号池账号；需要账号已完成密码、MFA，并通过全新登录验证'
+                message: exportAll
+                    ? '未知号池里没有可导出的账号；需要账号已完成密码、MFA，并通过全新登录验证'
+                    : '选中的账号里没有可导出的未知号池账号；需要账号已完成密码、MFA，并通过全新登录验证'
             });
         }
-        const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
         const markedCount = await store.markUnknownAccountCredentialsExported(rows.map((row) => row.id));
-        const fileName = `未知号池邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
-        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
-        res.setHeader('X-PPlus-Exported-Count', String(rows.length));
-        res.setHeader('X-PPlus-Requested-Count', String(ids.length));
-        res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, ids.length - rows.length)));
-        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
-        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.send(fileBuffer);
+        sendCredentialPoolExport(res, rows, {
+            requestedCount: exportAll ? rows.length : ids.length,
+            label: '未知号池',
+            markedCount
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -11465,8 +11485,12 @@ app.get('/api/admin/cdks', async (req, res) => {
 app.post('/api/admin/cdks/generate', async (req, res) => {
     try {
         await ensureStoreReady();
-        const count = req.body?.count;
-        const type = req.body?.type || '自助';
+        const count = Math.max(1, Math.min(Number(req.body?.count) || 1, 100));
+        const type = String(req.body?.type || '自助').trim() === '成品' ? '成品' : '自助';
+        await Promise.all([
+            store.setAppConfigValue('cdk_count', String(count)),
+            store.setAppConfigValue('cdk_generate_type', type)
+        ]);
         const newCdks = createCdks(count);
         const result = await store.insertCdks(newCdks, { type });
         res.json({
@@ -13271,6 +13295,7 @@ app.post('/api/admin/products/protocol-repair', async (req, res) => {
         await ensureStoreReady();
         const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
         const workerCount = clampProductProtocolRepairWorkerCount(req.body?.workerCount || req.body?.workers || 1, Number.MAX_SAFE_INTEGER);
+        await store.setAppConfigValue('product_protocol_repair_workers', String(workerCount));
         const launched = await startProductProtocolRepairTask(ids, { workerCount });
         if (launched.alreadyRunning) {
             return res.status(409).json({
@@ -13969,6 +13994,7 @@ app.post('/api/admin/products/generate', async (req, res) => {
         if (maintenanceModeState.enabled) {
             return res.status(503).json({ success: false, message: '系统维护中，请稍后再试' });
         }
+        await store.setAppConfigValue('product_gen_count', String(count));
         const launched = await startAdminProductGenerationTask(count);
 
         return res.json({
@@ -13990,8 +14016,11 @@ app.post('/api/admin/products/candidates/prepare', async (req, res) => {
         if (maintenanceModeState.enabled) {
             return res.status(503).json({ success: false, message: '系统维护中，请稍后再试' });
         }
-        await store.setAppConfigValue('product_candidate_pool_enabled', '1');
-        await store.setAppConfigValue('product_candidate_amount_precheck_enabled', '1');
+        await Promise.all([
+            store.setAppConfigValue('product_candidate_pool_enabled', '1'),
+            store.setAppConfigValue('product_candidate_amount_precheck_enabled', '1'),
+            store.setAppConfigValue('product_candidate_prepare_count', String(count))
+        ]);
         const launched = await startProductCandidatePreparationTask(count, {
             amountPrecheck: true
         });
