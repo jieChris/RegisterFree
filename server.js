@@ -348,6 +348,7 @@ const adminGenerationStopHandlers = new Map();
 let activeProductProtocolRepairJob = null;
 let activeProductStockControllerJob = null;
 let activeMotherBatchRegisterJob = null;
+let activeSub2ApiSubmitJob = null;
 const autoProductProtocolRepairQueue = new Map();
 let autoProductProtocolRepairTimer = null;
 let autoProductProtocolRepairDraining = false;
@@ -2819,7 +2820,7 @@ async function sendTaskSnapshot(ws, jobKey) {
     if (task.raw_output) {
         try {
             const parsed = JSON.parse(task.raw_output);
-            if (parsed && typeof parsed === 'object' && parsed.kind === 'mother_batch_register') {
+            if (parsed && typeof parsed === 'object' && ['mother_batch_register', 'sub2api_submit'].includes(parsed.kind)) {
                 summary = parsed;
             }
         } catch (_) {
@@ -9028,8 +9029,9 @@ app.delete('/api/admin/mother-accounts', authenticateAdmin, async (req, res) => 
 app.get('/api/admin/sub-accounts', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
-        const items = await store.listSubAccounts();
-        res.json({ success: true, items });
+        const options = normalizeAdminAccountListOptions(req.query || {});
+        const result = await store.listSubAccounts(options);
+        return sendAccountPoolListResponse(res, result, options);
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -9079,7 +9081,7 @@ function formatSub2SubmittedExportDate(value) {
     return date.toISOString().replace('T', ' ').slice(0, 19);
 }
 
-function sendSub2SubmittedAccountExport(res, rows = [], { requestedCount = 0, label = '账号' } = {}) {
+function sendSub2SubmittedAccountExport(res, rows = [], { requestedCount = 0, label = '账号', markedCount = null } = {}) {
     const lines = rows.map((row) => [
         row.email,
         row.password,
@@ -9092,6 +9094,9 @@ function sendSub2SubmittedAccountExport(res, rows = [], { requestedCount = 0, la
     res.setHeader('X-PPlus-Exported-Count', String(rows.length));
     res.setHeader('X-PPlus-Requested-Count', String(requestedCount || rows.length));
     res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, Number(requestedCount || rows.length) - rows.length)));
+    if (markedCount != null) {
+        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
+    }
     res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.send(fileBuffer);
@@ -9129,184 +9134,31 @@ app.post('/api/admin/sub-accounts/sub2api-export', authenticateAdmin, async (req
 app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
-        const ids = Array.isArray(req.body?.ids)
-            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-            : [];
+        const ids = normalizeAdminNumericIds(req.body?.ids);
         if (!ids.length) {
             return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的子号账号' });
         }
-
-        const storedConfig = await getStoredSub2ApiConfig();
-        if (!storedConfig.baseUrl) {
-            return res.status(400).json({ success: false, message: '请先配置 Sub2API Base URL' });
-        }
-        if (!storedConfig.adminToken) {
-            return res.status(400).json({ success: false, message: '请先配置 Sub2API Admin Token / Admin API Key' });
-        }
-        const tigerConfig = await getStoredTigerSmsConfig();
-        if (!tigerConfig.apiKey) {
-            return res.status(400).json({ success: false, message: '请先配置 Tiger SMS API Key' });
-        }
-        if (!tigerConfig.serviceCode) {
-            return res.status(400).json({ success: false, message: '请先配置 Tiger SMS 服务 code，用于 OAuth 手机验证' });
-        }
-
         const rows = await store.listSubAccountCredentialExportRows(ids);
-        if (!rows.length) {
-            return res.status(400).json({
-                success: false,
-                message: '选中的账号里没有可提交的子号；需要账号已完成密码、MFA，并通过全新登录验证'
-            });
-        }
-        const requestedMap = new Set(rows.map((row) => Number(row.id)));
-        const skipped = ids.filter((id) => !requestedMap.has(Number(id))).length;
-        const client = createSub2ApiClient({
-            baseUrl: storedConfig.baseUrl,
-            adminToken: storedConfig.adminToken,
-            authType: storedConfig.authType
+        const launched = await startSub2ApiSubmitTask({
+            sourceType: 'sub',
+            ids,
+            rows,
+            reqBody: req.body || {}
         });
-        const oauthSubmitMode = normalizeSub2ApiOAuthSubmitMode(req.body?.oauthMode ?? req.body?.oauth_mode ?? process.env.SUB2API_OAUTH_MODE ?? 'auto');
-        const oauthTimeoutMs = Math.max(60000, Number(req.body?.timeoutMs || req.body?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000);
-        const oauthHeadful = String(req.body?.headful || '').trim() === '1' || req.body?.headful === true;
-        const oauthUsedProxyKeys = new Set();
-        const results = [];
-        let successCount = 0;
-        let failedCount = 0;
-        for (const row of rows) {
-            const item = {
-                id: row.id,
-                email: row.email,
-                success: false,
-                message: ''
-            };
-            try {
-                if (row.sub2apiSubmitted && !req.body?.resubmit) {
-                    item.success = true;
-                    item.skipped = true;
-                    item.message = '已提交过，跳过；如需重提请勾选强制重提';
-                    results.push(item);
-                    continue;
-                }
-                const auth = await client.generateOpenAIAuthUrl({
-                    redirectUri: storedConfig.redirectUri,
-                    proxyId: storedConfig.proxyId
-                });
-                const authUrl = String(auth.auth_url || auth.authUrl || '').trim();
-                const sessionId = String(auth.session_id || auth.sessionId || '').trim();
-                if (!authUrl || !sessionId) {
-                    throw new Error('Sub2API 未返回 auth_url/session_id');
-                }
-                const oauthProxy = await getSub2ApiOAuthSubmitProxy(oauthUsedProxyKeys);
-                const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
-                const oauthFlowConfig = {
-                    authUrl,
-                    redirectUri: storedConfig.redirectUri,
-                    email: row.email,
-                    password: row.password,
-                    mfaLink: row.mfaLink,
-                    storageStatePath: getSub2ApiOAuthStorageStatePath(row.email),
-                    stripPromptLogin: true,
-                    proxy: oauthProxy.proxy,
-                    proxySourceKey: oauthProxy.sourceKey,
-                    proxyReusedInBatch: oauthProxy.reused,
-                    fingerprint: oauthFingerprint,
-                    fingerprintFlow: oauthFingerprint.flowName,
-                    tiger: {
-                        apiKey: tigerConfig.apiKey,
-                        baseUrl: tigerConfig.baseUrl,
-                        serviceCode: tigerConfig.serviceCode,
-                        country: tigerConfig.country,
-                        maxPrice: tigerConfig.maxPrice
-                    },
-                    timeoutMs: oauthTimeoutMs,
-                    headful: oauthHeadful
-                };
-                item.proxySource = oauthProxy.proxy ? (oauthProxy.sourceKey || 'proxy') : 'direct';
-                item.proxyReusedInBatch = Boolean(oauthProxy.reused);
-                item.fingerprintId = oauthFingerprint.profileId;
-                const oauthAttempts = [];
-                let childResult = null;
-                let usedOAuthMode = '';
-                if (oauthSubmitMode !== 'browser') {
-                    try {
-                        childResult = await runSub2ApiOAuthHttpChild(oauthFlowConfig);
-                        usedOAuthMode = 'http';
-                    } catch (error) {
-                        const httpMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
-                        oauthAttempts.push({ mode: 'http', success: false, message: httpMessage });
-                        if (oauthSubmitMode === 'http') {
-                            throw new Error(`Sub2API HTTP OAuth 失败: ${httpMessage}`);
-                        }
-                    }
-                }
-                if (!childResult) {
-                    try {
-                        childResult = await runSub2ApiOAuthBrowserChild(oauthFlowConfig);
-                        usedOAuthMode = 'browser';
-                    } catch (error) {
-                        const browserMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
-                        oauthAttempts.push({ mode: 'browser', success: false, message: browserMessage });
-                        if (oauthAttempts.length > 1) {
-                            throw new Error(oauthAttempts.map((attempt) => `${attempt.mode}: ${attempt.message}`).join('；'));
-                        }
-                        throw new Error(browserMessage);
-                    }
-                }
-                const callback = childResult.result || {};
-                if (!String(callback.code || '').trim()) {
-                    throw new Error(`Sub2API OAuth ${usedOAuthMode || oauthSubmitMode} 模式未返回 code`);
-                }
-                item.oauthMode = usedOAuthMode || oauthSubmitMode;
-                if (oauthAttempts.length) {
-                    item.oauthAttempts = oauthAttempts;
-                }
-                const created = await client.createOpenAIAccountFromOAuth({
-                    sessionId,
-                    code: callback.code,
-                    state: callback.state,
-                    redirectUri: storedConfig.redirectUri,
-                    proxyId: storedConfig.proxyId,
-                    name: `${storedConfig.namePrefix || ''}${row.email}`,
-                    groupIds: parseSub2ApiGroupIds(storedConfig.groupIdsText),
-                    concurrency: storedConfig.concurrency,
-                    priority: storedConfig.priority
-                });
-                const accountId = String(created.id || created.account_id || created.accountId || created?.account?.id || '').trim();
-                await store.markSubAccountSub2apiResult(row.id, {
-                    success: true,
-                    accountId
-                });
-                item.success = true;
-                item.accountId = accountId;
-                item.phone = callback.phone || callback.phone_number || null;
-                item.message = accountId ? `已通过 ${item.oauthMode || 'oauth'} 提交到 Sub2API，account_id=${accountId}` : `已通过 ${item.oauthMode || 'oauth'} 提交到 Sub2API`;
-                successCount += 1;
-            } catch (error) {
-                const message = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
-                await store.markSubAccountSub2apiResult(row.id, {
-                    success: false,
-                    error: message
-                }).catch(() => { });
-                item.success = false;
-                item.message = message;
-                failedCount += 1;
-            }
-            results.push(item);
-        }
-
         res.json({
-            success: successCount > 0,
-            message: `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}`,
+            success: true,
+            jobKey: launched.task.jobKey,
+            sourceType: launched.sourceType,
             requested: ids.length,
             matched: rows.length,
-            skipped,
-            successCount,
-            failedCount,
-            oauthMode: oauthSubmitMode,
-            results
+            skipped: launched.skipped,
+            targetCount: launched.targetCount,
+            oauthMode: launched.oauthMode,
+            message: `Sub2API 后台提交任务已启动：子号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
+        const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
+        res.status(statusCode).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
     }
 });
 
@@ -9338,13 +9190,97 @@ function createAdminRouteError(statusCode, message) {
     return error;
 }
 
-async function submitAccountCredentialRowsToSub2Api(req, {
-    ids = [],
-    rows = [],
-    accountLabel = '账号',
-    emptyMessage = '选中的账号里没有可提交的账号',
-    markResult
-} = {}) {
+function normalizeAdminNumericIds(ids = []) {
+    return Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+}
+
+function normalizeAdminAccountListOptions(query = {}) {
+    return {
+        paginated: true,
+        page: Math.max(1, Math.floor(Number(query.page || 1) || 1)),
+        pageSize: Math.max(1, Math.min(500, Math.floor(Number(query.pageSize || query.page_size || query.limit || 50) || 50))),
+        keyword: String(query.keyword || query.search || '').trim().slice(0, 255),
+        status: String(query.status || query.filter || 'all').trim().toLowerCase() || 'all',
+        sourceType: String(query.sourceType || query.source || 'all').trim().toLowerCase() || 'all'
+    };
+}
+
+function sendAccountPoolListResponse(res, result, fallbackOptions = {}) {
+    if (Array.isArray(result)) {
+        const pageSize = Math.max(1, Number(fallbackOptions.pageSize || result.length || 50) || 50);
+        return res.json({
+            success: true,
+            items: result,
+            page: 1,
+            pageSize,
+            total: result.length,
+            totalPages: Math.max(1, Math.ceil(result.length / pageSize)),
+            keyword: String(fallbackOptions.keyword || ''),
+            status: String(fallbackOptions.status || 'all'),
+            source: String(fallbackOptions.sourceType || fallbackOptions.source || 'all')
+        });
+    }
+    return res.json({
+        success: true,
+        items: Array.isArray(result?.items) ? result.items : [],
+        page: Math.max(1, Number(result?.page || fallbackOptions.page || 1) || 1),
+        pageSize: Math.max(1, Number(result?.pageSize || fallbackOptions.pageSize || 50) || 50),
+        total: Math.max(0, Number(result?.total || 0) || 0),
+        totalPages: Math.max(1, Number(result?.totalPages || 1) || 1),
+        keyword: String(result?.keyword ?? fallbackOptions.keyword ?? ''),
+        status: String(result?.status ?? fallbackOptions.status ?? 'all'),
+        source: String(result?.source ?? fallbackOptions.sourceType ?? fallbackOptions.source ?? 'all')
+    });
+}
+
+function normalizeSub2ApiSubmitSourceType(value) {
+    const raw = String(value || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
+    if (['unverified', 'unverified_account', 'unverified_accounts'].includes(raw)) return 'unverified';
+    return 'sub';
+}
+
+function getSub2ApiSubmitSourceLabel(sourceType) {
+    return normalizeSub2ApiSubmitSourceType(sourceType) === 'unverified' ? '未验登账号' : '子号账号';
+}
+
+function getSub2ApiSubmitEmptyMessage(sourceType) {
+    return normalizeSub2ApiSubmitSourceType(sourceType) === 'unverified'
+        ? '选中的账号里没有可提交的未验登账号；需要注册/MFA 已完成并保存随机密码和 MFA'
+        : '选中的账号里没有可提交的子号；需要账号已完成密码、MFA，并通过全新登录验证';
+}
+
+function parseTaskSummaryByKind(task = {}, kind = '') {
+    try {
+        const parsed = task.raw_output ? JSON.parse(task.raw_output) : null;
+        if (parsed && typeof parsed === 'object' && (!kind || parsed.kind === kind)) {
+            return parsed;
+        }
+    } catch (_) { }
+    return null;
+}
+
+function buildSub2ApiSubmitStats({ startedAt = Date.now(), targetCount = 0, attemptCount = 0, successCount = 0, failedCount = 0, skipped = 0, activeCount = 0 } = {}) {
+    const elapsedSeconds = Math.max(0, Math.round((Date.now() - Number(startedAt || Date.now())) / 1000));
+    const completedCount = Math.max(0, Number(successCount || 0) + Number(failedCount || 0) + Number(skipped || 0));
+    const successRate = completedCount > 0 ? Number(((Number(successCount || 0) / completedCount) * 100).toFixed(2)) : 0;
+    const avgPerHour = elapsedSeconds > 0 ? Number(((completedCount / elapsedSeconds) * 3600).toFixed(2)) : 0;
+    return {
+        elapsedSeconds,
+        target: Math.max(0, Number(targetCount || 0) || 0),
+        attempted: Math.max(0, Number(attemptCount || 0) || 0),
+        completed: completedCount,
+        success: Math.max(0, Number(successCount || 0) || 0),
+        failed: Math.max(0, Number(failedCount || 0) || 0),
+        skipped: Math.max(0, Number(skipped || 0) || 0),
+        active: Math.max(0, Number(activeCount || 0) || 0),
+        successRate,
+        avgPerHour
+    };
+}
+
+async function loadSub2ApiSubmitRuntimeConfig(reqBody = {}) {
     const storedConfig = await getStoredSub2ApiConfig();
     if (!storedConfig.baseUrl) {
         throw createAdminRouteError(400, '请先配置 Sub2API Base URL');
@@ -9359,169 +9295,333 @@ async function submitAccountCredentialRowsToSub2Api(req, {
     if (!tigerConfig.serviceCode) {
         throw createAdminRouteError(400, '请先配置 Tiger SMS 服务 code，用于 OAuth 手机验证');
     }
-    if (!rows.length) {
-        throw createAdminRouteError(400, emptyMessage);
-    }
-
-    const requestedMap = new Set(rows.map((row) => Number(row.id)));
-    const skipped = ids.filter((id) => !requestedMap.has(Number(id))).length;
     const client = createSub2ApiClient({
         baseUrl: storedConfig.baseUrl,
         adminToken: storedConfig.adminToken,
         authType: storedConfig.authType
     });
-    const oauthSubmitMode = normalizeSub2ApiOAuthSubmitMode(req.body?.oauthMode ?? req.body?.oauth_mode ?? process.env.SUB2API_OAUTH_MODE ?? 'auto');
-    const oauthTimeoutMs = Math.max(60000, Number(req.body?.timeoutMs || req.body?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000);
-    const oauthHeadful = String(req.body?.headful || '').trim() === '1' || req.body?.headful === true;
-    const oauthUsedProxyKeys = new Set();
-    const results = [];
-    let successCount = 0;
-    let failedCount = 0;
-    for (const row of rows) {
-        const item = {
+    const oauthSubmitMode = normalizeSub2ApiOAuthSubmitMode(reqBody?.oauthMode ?? reqBody?.oauth_mode ?? process.env.SUB2API_OAUTH_MODE ?? 'auto');
+    const oauthTimeoutMs = Math.max(60000, Number(reqBody?.timeoutMs || reqBody?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000);
+    const oauthHeadful = String(reqBody?.headful || '').trim() === '1' || reqBody?.headful === true;
+    const resubmit = reqBody?.resubmit === true || String(reqBody?.resubmit || '').trim() === '1';
+    return { storedConfig, tigerConfig, client, oauthSubmitMode, oauthTimeoutMs, oauthHeadful, resubmit };
+}
+
+async function submitOneAccountCredentialRowToSub2Api(row, context = {}) {
+    const storedConfig = context.storedConfig;
+    const tigerConfig = context.tigerConfig;
+    const client = context.client;
+    if (!row || !row.email) {
+        throw new Error('账号行为空，无法提交 Sub2API');
+    }
+    if (row.sub2apiSubmitted && !context.resubmit) {
+        return {
             id: row.id,
             email: row.email,
-            success: false,
-            message: ''
+            success: true,
+            skipped: true,
+            message: '已提交过，跳过；如需重提请勾选强制重提'
         };
-        try {
-            if (row.sub2apiSubmitted && !req.body?.resubmit) {
-                item.success = true;
-                item.skipped = true;
-                item.message = '已提交过，跳过；如需重提请勾选强制重提';
-                results.push(item);
-                continue;
-            }
-            const auth = await client.generateOpenAIAuthUrl({
-                redirectUri: storedConfig.redirectUri,
-                proxyId: storedConfig.proxyId
-            });
-            const authUrl = String(auth.auth_url || auth.authUrl || '').trim();
-            const sessionId = String(auth.session_id || auth.sessionId || '').trim();
-            if (!authUrl || !sessionId) {
-                throw new Error('Sub2API 未返回 auth_url/session_id');
-            }
-            const oauthProxy = await getSub2ApiOAuthSubmitProxy(oauthUsedProxyKeys);
-            const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
-            const oauthFlowConfig = {
-                authUrl,
-                redirectUri: storedConfig.redirectUri,
-                email: row.email,
-                password: row.password,
-                mfaLink: row.mfaLink,
-                storageStatePath: getSub2ApiOAuthStorageStatePath(row.email),
-                stripPromptLogin: true,
-                proxy: oauthProxy.proxy,
-                proxySourceKey: oauthProxy.sourceKey,
-                proxyReusedInBatch: oauthProxy.reused,
-                fingerprint: oauthFingerprint,
-                fingerprintFlow: oauthFingerprint.flowName,
-                tiger: {
-                    apiKey: tigerConfig.apiKey,
-                    baseUrl: tigerConfig.baseUrl,
-                    serviceCode: tigerConfig.serviceCode,
-                    country: tigerConfig.country,
-                    maxPrice: tigerConfig.maxPrice
-                },
-                timeoutMs: oauthTimeoutMs,
-                headful: oauthHeadful
-            };
-            item.proxySource = oauthProxy.proxy ? (oauthProxy.sourceKey || 'proxy') : 'direct';
-            item.proxyReusedInBatch = Boolean(oauthProxy.reused);
-            item.fingerprintId = oauthFingerprint.profileId;
-            const oauthAttempts = [];
-            let childResult = null;
-            let usedOAuthMode = '';
-            if (oauthSubmitMode !== 'browser') {
-                try {
-                    childResult = await runSub2ApiOAuthHttpChild(oauthFlowConfig);
-                    usedOAuthMode = 'http';
-                } catch (error) {
-                    const httpMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
-                    oauthAttempts.push({ mode: 'http', success: false, message: httpMessage });
-                    if (oauthSubmitMode === 'http') {
-                        throw new Error(`Sub2API HTTP OAuth 失败: ${httpMessage}`);
-                    }
-                }
-            }
-            if (!childResult) {
-                try {
-                    childResult = await runSub2ApiOAuthBrowserChild(oauthFlowConfig);
-                    usedOAuthMode = 'browser';
-                } catch (error) {
-                    const browserMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
-                    oauthAttempts.push({ mode: 'browser', success: false, message: browserMessage });
-                    if (oauthAttempts.length > 1) {
-                        throw new Error(oauthAttempts.map((attempt) => `${attempt.mode}: ${attempt.message}`).join('；'));
-                    }
-                    throw new Error(browserMessage);
-                }
-            }
-            const callback = childResult.result || {};
-            if (!String(callback.code || '').trim()) {
-                throw new Error(`Sub2API OAuth ${usedOAuthMode || oauthSubmitMode} 模式未返回 code`);
-            }
-            item.oauthMode = usedOAuthMode || oauthSubmitMode;
-            if (oauthAttempts.length) {
-                item.oauthAttempts = oauthAttempts;
-            }
-            const created = await client.createOpenAIAccountFromOAuth({
-                sessionId,
-                code: callback.code,
-                state: callback.state,
-                redirectUri: storedConfig.redirectUri,
-                proxyId: storedConfig.proxyId,
-                name: `${storedConfig.namePrefix || ''}${row.email}`,
-                groupIds: parseSub2ApiGroupIds(storedConfig.groupIdsText),
-                concurrency: storedConfig.concurrency,
-                priority: storedConfig.priority
-            });
-            const accountId = String(created.id || created.account_id || created.accountId || created?.account?.id || '').trim();
-            if (typeof markResult === 'function') {
-                await markResult(row.id, {
-                    success: true,
-                    accountId
-                });
-            }
-            item.success = true;
-            item.accountId = accountId;
-            item.phone = callback.phone || callback.phone_number || null;
-            item.message = accountId ? `已通过 ${item.oauthMode || 'oauth'} 提交到 Sub2API，account_id=${accountId}` : `已通过 ${item.oauthMode || 'oauth'} 提交到 Sub2API`;
-            successCount += 1;
-        } catch (error) {
-            const message = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
-            if (typeof markResult === 'function') {
-                await markResult(row.id, {
-                    success: false,
-                    error: message
-                }).catch(() => { });
-            }
-            item.success = false;
-            item.message = message;
-            failedCount += 1;
-        }
-        results.push(item);
     }
+    const auth = await client.generateOpenAIAuthUrl({
+        redirectUri: storedConfig.redirectUri,
+        proxyId: storedConfig.proxyId
+    });
+    const authUrl = String(auth.auth_url || auth.authUrl || '').trim();
+    const sessionId = String(auth.session_id || auth.sessionId || '').trim();
+    if (!authUrl || !sessionId) {
+        throw new Error('Sub2API 未返回 auth_url/session_id');
+    }
+    const oauthProxy = await getSub2ApiOAuthSubmitProxy(context.usedProxyKeys || new Set());
+    const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
+    const oauthFlowConfig = {
+        authUrl,
+        redirectUri: storedConfig.redirectUri,
+        email: row.email,
+        password: row.password,
+        mfaLink: row.mfaLink,
+        storageStatePath: getSub2ApiOAuthStorageStatePath(row.email),
+        stripPromptLogin: true,
+        proxy: oauthProxy.proxy,
+        proxySourceKey: oauthProxy.sourceKey,
+        proxyReusedInBatch: oauthProxy.reused,
+        fingerprint: oauthFingerprint,
+        fingerprintFlow: oauthFingerprint.flowName,
+        tiger: {
+            apiKey: tigerConfig.apiKey,
+            baseUrl: tigerConfig.baseUrl,
+            serviceCode: tigerConfig.serviceCode,
+            country: tigerConfig.country,
+            maxPrice: tigerConfig.maxPrice
+        },
+        timeoutMs: context.oauthTimeoutMs,
+        headful: context.oauthHeadful
+    };
+    const item = {
+        id: row.id,
+        email: row.email,
+        success: false,
+        message: '',
+        proxySource: oauthProxy.proxy ? (oauthProxy.sourceKey || 'proxy') : 'direct',
+        proxyReused: Boolean(oauthProxy.reused),
+        proxyReusedInBatch: Boolean(oauthProxy.reused),
+        fingerprintId: oauthFingerprint.profileId
+    };
+    const oauthAttempts = [];
+    let childResult = null;
+    let usedOAuthMode = '';
+    if (context.oauthSubmitMode !== 'browser') {
+        try {
+            childResult = await runSub2ApiOAuthHttpChild(oauthFlowConfig);
+            usedOAuthMode = 'http';
+        } catch (error) {
+            const httpMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+            oauthAttempts.push({ mode: 'http', success: false, message: httpMessage });
+            if (context.oauthSubmitMode === 'http') {
+                throw new Error(`Sub2API HTTP OAuth 失败: ${httpMessage}`);
+            }
+        }
+    }
+    if (!childResult) {
+        try {
+            childResult = await runSub2ApiOAuthBrowserChild(oauthFlowConfig);
+            usedOAuthMode = 'browser';
+        } catch (error) {
+            const browserMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+            oauthAttempts.push({ mode: 'browser', success: false, message: browserMessage });
+            if (oauthAttempts.length > 1) {
+                throw new Error(oauthAttempts.map((attempt) => `${attempt.mode}: ${attempt.message}`).join('；'));
+            }
+            throw new Error(browserMessage);
+        }
+    }
+    const callback = childResult.result || {};
+    if (!String(callback.code || '').trim()) {
+        throw new Error(`Sub2API OAuth ${usedOAuthMode || context.oauthSubmitMode} 模式未返回 code`);
+    }
+    const oauthMode = usedOAuthMode || context.oauthSubmitMode || 'oauth';
+    const sub2Name = `${storedConfig.namePrefix || ''}${row.email}`;
+    const created = await client.createOpenAIAccountFromOAuth({
+        sessionId,
+        code: callback.code,
+        state: callback.state,
+        redirectUri: storedConfig.redirectUri,
+        proxyId: storedConfig.proxyId,
+        name: sub2Name,
+        groupIds: parseSub2ApiGroupIds(storedConfig.groupIdsText),
+        concurrency: storedConfig.concurrency,
+        priority: storedConfig.priority
+    });
+    const accountId = String(created.id || created.account_id || created.accountId || created?.account?.id || '').trim();
+    const phone = callback.phone || callback.phone_number || null;
+    item.success = true;
+    item.accountId = accountId;
+    item.oauthMode = oauthMode;
+    item.phone = phone;
+    item.message = accountId ? `已通过 ${oauthMode} 提交到 Sub2API，account_id=${accountId}` : `已通过 ${oauthMode} 提交到 Sub2API`;
+    if (oauthAttempts.length) {
+        item.oauthAttempts = oauthAttempts;
+    }
+    item.metadata = {
+        success: true,
+        accountId,
+        groupIdsText: storedConfig.groupIdsText,
+        name: sub2Name,
+        priority: storedConfig.priority,
+        concurrency: storedConfig.concurrency,
+        oauthMode,
+        phone,
+        proxySource: item.proxySource,
+        proxyReused: item.proxyReused,
+        proxyReusedInBatch: item.proxyReusedInBatch,
+        fingerprintId: item.fingerprintId
+    };
+    return item;
+}
 
-    return {
-        success: successCount > 0,
-        message: `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}`,
-        requested: ids.length,
-        matched: rows.length,
-        skipped,
+async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [], reqBody = {} } = {}) {
+    const normalizedSourceType = normalizeSub2ApiSubmitSourceType(sourceType);
+    const accountLabel = getSub2ApiSubmitSourceLabel(normalizedSourceType);
+    if (activeSub2ApiSubmitJob?.jobKey) {
+        throw createAdminRouteError(409, `已有 Sub2API 提交任务正在运行：${activeSub2ApiSubmitJob.jobKey}`);
+    }
+    if (!rows.length) {
+        throw createAdminRouteError(400, getSub2ApiSubmitEmptyMessage(normalizedSourceType));
+    }
+    const runtime = await loadSub2ApiSubmitRuntimeConfig(reqBody);
+    const requestedMap = new Set(rows.map((row) => Number(row.id)));
+    const initialSkipped = ids.filter((id) => !requestedMap.has(Number(id))).length;
+    const targetCount = rows.length;
+    const cdkCode = `SUB2API_SUBMIT:${normalizedSourceType}:${targetCount}`;
+    const task = await store.createTaskLog({
+        tokenPreview: 'SUB2API_SUBMIT',
+        cdkCode,
+        status: 'running',
+        progress: 0
+    });
+    const usedProxyKeys = new Set();
+    const results = [];
+    const startedAt = Date.now();
+    let attemptCount = 0;
+    let successCount = 0;
+    let failedCount = 0;
+    let skipped = initialSkipped;
+    let activeCount = 0;
+    let aborted = false;
+    let lastError = '';
+
+    const buildSummary = () => ({
+        kind: 'sub2api_submit',
+        sourceType: normalizedSourceType,
+        accountLabel,
+        targetCount,
+        requestedCount: ids.length,
+        attemptCount,
         successCount,
         failedCount,
-        oauthMode: oauthSubmitMode,
-        accountLabel,
+        skipped,
+        activeCount,
+        aborted,
+        oauthMode: runtime.oauthSubmitMode,
+        oauthHeadful: runtime.oauthHeadful,
+        usedProxyCount: usedProxyKeys.size,
+        lastError,
+        stats: buildSub2ApiSubmitStats({ startedAt, targetCount, attemptCount, successCount, failedCount, skipped, activeCount }),
         results
+    });
+    const updateProgress = async (message, progress = null, status = 'running') => {
+        const completedCount = Math.max(0, successCount + failedCount + Math.max(0, skipped - initialSkipped));
+        const computed = progress == null
+            ? Math.max(1, Math.min(99, Math.round((completedCount / Math.max(1, targetCount)) * 100)))
+            : Math.max(0, Math.min(100, Number(progress) || 0));
+        const summary = buildSummary();
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
+        await store.updateTaskLog(task.jobKey, {
+            status,
+            message: String(message || '').slice(0, 255),
+            progress: computed,
+            cdkCode,
+            rawOutput: JSON.stringify(summary)
+        }).catch(() => { });
+        broadcastToTask(task.jobKey, {
+            jobKey: task.jobKey,
+            status,
+            message,
+            progress: computed,
+            cdkCode,
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
+        });
+    };
+
+    registerAdminGenerationStop(task.jobKey, () => {
+        aborted = true;
+    });
+    activeSub2ApiSubmitJob = {
+        jobKey: task.jobKey,
+        stop: () => {
+            aborted = true;
+            requestAdminGenerationStop(task.jobKey);
+        }
+    };
+
+    (async () => {
+        try {
+            logTask(task.jobKey, `Sub2API 后台提交任务启动：${accountLabel} ${targetCount} 个，模式 ${runtime.oauthSubmitMode}，每个账号独立指纹/代理会话`);
+            await updateProgress(`Sub2API 后台提交任务已启动：${accountLabel} ${targetCount} 个`, 1, 'running');
+            for (const row of rows) {
+                if (aborted) {
+                    break;
+                }
+                activeCount = 1;
+                attemptCount += 1;
+                await updateProgress(`Sub2API OAuth 提交中 (${attemptCount}/${targetCount})：${row.email}`);
+                const itemBase = { id: row.id, email: row.email, success: false, message: '' };
+                try {
+                    const item = await submitOneAccountCredentialRowToSub2Api(row, {
+                        ...runtime,
+                        usedProxyKeys
+                    });
+                    if (item.skipped) {
+                        skipped += 1;
+                        results.push(item);
+                        logTask(task.jobKey, `[${accountLabel}] ${row.email} 已跳过：${item.message}`);
+                    } else {
+                        const metadata = item.metadata || {
+                            success: true,
+                            accountId: item.accountId,
+                            groupIdsText: runtime.storedConfig.groupIdsText,
+                            name: `${runtime.storedConfig.namePrefix || ''}${row.email}`,
+                            priority: runtime.storedConfig.priority,
+                            concurrency: runtime.storedConfig.concurrency,
+                            oauthMode: item.oauthMode,
+                            phone: item.phone,
+                            proxySource: item.proxySource,
+                            proxyReused: item.proxyReused,
+                            fingerprintId: item.fingerprintId
+                        };
+                        if (normalizedSourceType === 'unverified') {
+                            await store.markUnverifiedAccountSub2apiResult(row.id, metadata);
+                        } else {
+                            await store.markSubAccountSub2apiResult(row.id, metadata);
+                        }
+                        successCount += 1;
+                        results.push(item);
+                        logTask(task.jobKey, `[${accountLabel}] ${row.email} 提交成功${item.accountId ? ` account_id=${item.accountId}` : ''}，proxy=${item.proxySource || 'direct'}，fingerprint=${item.fingerprintId || '-'}`);
+                    }
+                } catch (error) {
+                    const message = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+                    lastError = message;
+                    if (normalizedSourceType === 'unverified') {
+                        await store.markUnverifiedAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
+                    } else {
+                        await store.markSubAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
+                    }
+                    failedCount += 1;
+                    results.push({ ...itemBase, success: false, message });
+                    logTask(task.jobKey, `[${accountLabel}] ${row.email} 提交失败：${message}`, 'warn');
+                } finally {
+                    activeCount = 0;
+                }
+                await updateProgress(`Sub2API OAuth 提交进度：成功 ${successCount}，失败 ${failedCount}，跳过 ${skipped}`);
+            }
+            const finalStatus = aborted ? 'maintenance' : (successCount > 0 ? 'success' : 'failed');
+            const finalMessage = aborted
+                ? `Sub2API 提交任务已停止：成功 ${successCount} 个，失败 ${failedCount} 个，跳过 ${skipped} 个`
+                : `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}`;
+            await updateProgress(finalMessage, 100, finalStatus);
+        } catch (error) {
+            lastError = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+            failedCount = failedCount || targetCount;
+            activeCount = 0;
+            await updateProgress(`Sub2API 提交任务异常：${lastError}`, 100, 'failed');
+            logTask(task.jobKey, `Sub2API 提交任务异常：${lastError}`, 'error');
+        } finally {
+            unregisterAdminGenerationStop(task.jobKey);
+            if (activeSub2ApiSubmitJob?.jobKey === task.jobKey) {
+                activeSub2ApiSubmitJob = null;
+            }
+        }
+    })().catch((error) => {
+        console.error(`[Sub2API Submit ${task.jobKey}] background loop crashed:`, error);
+    });
+
+    return {
+        task,
+        sourceType: normalizedSourceType,
+        targetCount,
+        skipped: initialSkipped,
+        oauthMode: runtime.oauthSubmitMode
     };
 }
+
 
 app.get('/api/admin/unverified-accounts', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
-        const items = await store.listUnverifiedAccounts();
-        res.json({ success: true, items });
+        const options = normalizeAdminAccountListOptions(req.query || {});
+        const result = await store.listUnverifiedAccounts(options);
+        return sendAccountPoolListResponse(res, result, options);
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -9594,24 +9694,159 @@ app.post('/api/admin/unverified-accounts/sub2api-export', authenticateAdmin, asy
 app.post('/api/admin/unverified-accounts/sub2api-submit', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
-        const ids = Array.isArray(req.body?.ids)
-            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-            : [];
+        const ids = normalizeAdminNumericIds(req.body?.ids);
         if (!ids.length) {
             return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的未验登账号' });
         }
         const rows = await store.listUnverifiedAccountCredentialExportRows(ids);
-        const result = await submitAccountCredentialRowsToSub2Api(req, {
+        const launched = await startSub2ApiSubmitTask({
+            sourceType: 'unverified',
             ids,
             rows,
-            accountLabel: '未验登账号',
-            emptyMessage: '选中的账号里没有可提交的未验登账号；需要注册/MFA 已完成并保存随机密码和 MFA',
-            markResult: (id, payload) => store.markUnverifiedAccountSub2apiResult(id, payload)
+            reqBody: req.body || {}
         });
-        res.json(result);
+        res.json({
+            success: true,
+            jobKey: launched.task.jobKey,
+            sourceType: launched.sourceType,
+            requested: ids.length,
+            matched: rows.length,
+            skipped: launched.skipped,
+            targetCount: launched.targetCount,
+            oauthMode: launched.oauthMode,
+            message: `Sub2API 后台提交任务已启动：未验登账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
+        });
     } catch (error) {
         const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
         res.status(statusCode).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
+    }
+});
+
+app.get('/api/admin/sub2api-submit-active', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        let jobKey = String(activeSub2ApiSubmitJob?.jobKey || '').trim();
+        let task = jobKey ? await store.getTaskStatus(jobKey).catch(() => null) : null;
+        if (!task || TERMINAL_TASK_STATUSES.has(String(task.status || ''))) {
+            const latest = await store.getLatestSub2ApiSubmitTask({ runningOnly: true }).catch(() => null);
+            if (latest?.job_key || latest?.jobKey) {
+                jobKey = String(latest.job_key || latest.jobKey || '').trim();
+                task = latest;
+            }
+        }
+        if (!jobKey || !task || String(task.status || '') !== 'running') {
+            return res.json({
+                success: true,
+                active: false,
+                message: '当前没有运行中的 Sub2API 提交任务'
+            });
+        }
+        const summary = parseTaskSummaryByKind(task, 'sub2api_submit');
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
+        return res.json({
+            success: true,
+            active: true,
+            jobKey,
+            canStop: activeSub2ApiSubmitJob?.jobKey === jobKey,
+            status: task.status || 'running',
+            message: task.message || 'Sub2API 提交任务运行中',
+            progress: Number(task.progress || 0),
+            cdkCode: task.cdk_code || null,
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
+    }
+});
+
+app.post('/api/admin/sub2api-submit-stop', authenticateAdmin, async (req, res) => {
+    try {
+        const jobKey = String(req.body?.jobKey || activeSub2ApiSubmitJob?.jobKey || '').trim();
+        if (!jobKey) {
+            return res.json({ success: true, stopped: 0, message: '当前没有运行中的 Sub2API 提交任务' });
+        }
+        const ok = requestAdminGenerationStop(jobKey);
+        if (activeSub2ApiSubmitJob?.jobKey === jobKey && typeof activeSub2ApiSubmitJob.stop === 'function') {
+            activeSub2ApiSubmitJob.stop();
+        }
+        res.json({
+            success: true,
+            stopped: ok ? 1 : 0,
+            jobKey,
+            message: ok ? '已发送停止 Sub2API 提交任务指令；当前账号执行完后会停止后续账号' : '未找到运行中的 Sub2API 提交任务'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
+    }
+});
+
+app.get('/api/admin/sub2-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const options = normalizeAdminAccountListOptions(req.query || {});
+        const result = await store.listSub2Accounts(options);
+        return sendAccountPoolListResponse(res, result, options);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/sub2-accounts/export', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        const scope = String(req.body?.scope || '').trim().toLowerCase();
+        const exportAll = req.body?.all === true || scope === 'all';
+        const exportUnexported = req.body?.unexported === true || scope === 'unexported';
+        if (!ids.length && !exportAll && !exportUnexported) {
+            return res.status(400).json({
+                success: false,
+                message: '请先勾选要导出的 Sub2 账号，或选择导出全部/未导出'
+            });
+        }
+        const options = {
+            all: exportAll || exportUnexported,
+            allowEmptyAll: exportAll || exportUnexported,
+            status: exportUnexported ? 'unexported' : (req.body?.status || 'all'),
+            sourceType: req.body?.sourceType || req.body?.source || 'all',
+            keyword: req.body?.keyword || ''
+        };
+        const rows = await store.listSub2AccountCredentialExportRows(ids, options);
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: '没有可导出的 Sub2 账号'
+            });
+        }
+        const markedCount = await store.markSub2AccountsExported(rows.map((row) => row.id));
+        sendSub2SubmittedAccountExport(res, rows, {
+            requestedCount: exportAll || exportUnexported ? rows.length : ids.length,
+            label: exportUnexported ? 'Sub2号池未导出' : 'Sub2号池',
+            markedCount
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.delete('/api/admin/sub2-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要删除的 Sub2 账号' });
+        }
+        const result = await store.deleteSub2Accounts(ids);
+        res.json({
+            success: true,
+            ...result,
+            message: result.deleted > 0
+                ? `已删除 ${result.deleted} 个 Sub2 账号`
+                : '没有匹配到可删除的 Sub2 账号'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 });
 

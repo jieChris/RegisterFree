@@ -2158,6 +2158,10 @@
                 <i data-lucide="users"></i>
                 <span>子号号池</span>
             </div>
+            <div class="nav-item" onclick="switchPage('sub2_account_pool', this)">
+                <i data-lucide="send"></i>
+                <span>Sub2号池</span>
+            </div>
             <div class="nav-item" onclick="switchPage('cdks', this)">
                 <i data-lucide="key"></i>
                 <span>CDK 管理</span>
@@ -3649,10 +3653,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <h2 class="panel-title">Sub2API OAuth 提交</h2>
                 </div>
                 <div class="batch-actions" style="gap:12px; align-items:center; margin-top: 14px;">
-                    <span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="Base URL、Admin Token、Redirect URI、Group IDs 等读取同一份 Sub2API 配置">共用子号号池的 Sub2API 配置</span>
-                    <button type="button" class="btn btn-secondary" onclick="switchPage('sub_account_pool')">
+                    <span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="Base URL、Admin Token、Redirect URI、Group IDs 等读取同一份 Sub2API 配置">共用 Sub2号池的 Sub2API 配置</span>
+                    <button type="button" class="btn btn-secondary" onclick="switchPage('sub2_account_pool')">
                         <i data-lucide="settings"></i>
-                        打开配置
+                        打开 Sub2号池/配置
                     </button>
                     <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="已成功提交过的账号也重新执行 OAuth 提交流程">
                         <input type="checkbox" id="unverified_sub2api_submit_resubmit" style="width:16px; height:16px;">
@@ -3681,7 +3685,22 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <option value="10" selected>10</option>
                                 <option value="20">20</option>
                                 <option value="50">50</option>
+                                <option value="100">100</option>
                             </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            状态
+                            <select id="unverified_accounts_status_filter" class="asset-input" style="width:132px; padding:8px 10px;" onchange="applyUnverifiedAccountStatusFilter()">
+                                <option value="all" selected>全部</option>
+                                <option value="ready">可提交</option>
+                                <option value="submit_failed">提交失败</option>
+                                <option value="exported">已导出</option>
+                                <option value="unexported">未导出</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            搜索
+                            <input type="search" id="unverified_accounts_search" class="asset-input" placeholder="邮箱 / ID / Sub2 ID" style="width:190px; padding:8px 10px;" oninput="scheduleAccountPoolSearch('unverified_accounts')">
                         </label>
                         <button type="button" class="btn btn-success" onclick="loadUnverifiedAccounts(true)">
                             <i data-lucide="refresh-cw"></i>
@@ -3694,14 +3713,6 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         <button type="button" class="btn btn-success" onclick="exportUnverifiedAccountCredentials(this)">
                             <i data-lucide="download"></i>
                             导出选中邮箱--密码--MFA
-                        </button>
-                        <button type="button" class="btn btn-success" onclick="exportSelectedUnverifiedSub2Submitted(this)" title="只导出选中项里已成功提交 Sub2API 的账号，格式：邮箱--密码--MFA--sub2_account_id--提交时间">
-                            <i data-lucide="file-down"></i>
-                            导出选中已提交Sub2
-                        </button>
-                        <button type="button" class="btn btn-success" onclick="exportAllUnverifiedSub2Submitted(this)" title="导出未验登号池里全部已成功提交 Sub2API 的账号">
-                            <i data-lucide="archive"></i>
-                            导出全部已提交Sub2
                         </button>
                         <button type="button" class="btn btn-delete" onclick="deleteSelectedUnverifiedAccounts(this)">
                             <i data-lucide="trash-2"></i>
@@ -3736,11 +3747,112 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         <div id="sub_account_pool" class="page-view">
             <div class="page-header">
                 <h1>子号号池</h1>
-                <p>这里独立存放母号批量注册链路里判定为「月额度」的账号；这是账号下放池，和邮箱分裂的母/子邮箱标记无关。</p>
+                <p>这里独立存放母号批量注册链路里判定为「月额度」的账号；提交 Sub2API 成功后会移入独立 Sub2号池，本页不再保留。</p>
             </div>
             <div class="panel" style="margin-bottom: 24px;">
                 <div class="panel-header">
                     <h2 class="panel-title">Sub2API OAuth 提交</h2>
+                </div>
+                <div class="batch-actions" style="gap:12px; align-items:center; margin-top: 14px;">
+                    <span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="Base URL、Admin Token、Redirect URI、Group IDs 等读取同一份 Sub2API 配置">共用 Sub2号池的 Sub2API 配置</span>
+                    <button type="button" class="btn btn-secondary" onclick="switchPage('sub2_account_pool')">
+                        <i data-lucide="settings"></i>
+                        打开 Sub2号池/配置
+                    </button>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="已成功提交过的账号也重新执行 OAuth 提交流程">
+                        <input type="checkbox" id="sub2api_submit_resubmit" style="width:16px; height:16px;">
+                        强制重提
+                    </label>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="调试 OAuth 流程时打开可见浏览器">
+                        <input type="checkbox" id="sub2api_submit_headful" style="width:16px; height:16px;">
+                        有头模式
+                    </label>
+                    <button type="button" class="btn btn-primary" onclick="submitSelectedSubAccountsToSub2api(this)">
+                        <i data-lucide="send"></i>
+                        提交选中到 Sub2API
+                    </button>
+                </div>
+                <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
+                    流程：Sub2API 生成 OpenAI OAuth 授权链接 → 用子号邮箱/密码/MFA 登录 → 如要求手机号验证则自动调用 Tiger SMS 取号、发短信、取码 → 授权回调后写入 Sub2API 账号。每个账号提交都会独立指纹和代理会话。
+                </p>
+            </div>
+            <div class="panel">
+                <div class="panel-header">
+                    <h2 class="panel-title">子号列表</h2>
+                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            每页
+                            <select id="sub_accounts_page_size" class="asset-input" style="width:76px; padding:8px 10px;" onchange="changeSubAccountPageSize(this.value)">
+                                <option value="10" selected>10</option>
+                                <option value="20">20</option>
+                                <option value="50">50</option>
+                                <option value="100">100</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            状态
+                            <select id="sub_accounts_status_filter" class="asset-input" style="width:132px; padding:8px 10px;" onchange="applySubAccountStatusFilter()">
+                                <option value="all" selected>全部</option>
+                                <option value="ready">可提交</option>
+                                <option value="submit_failed">提交失败</option>
+                                <option value="exported">已导出</option>
+                                <option value="unexported">未导出</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            搜索
+                            <input type="search" id="sub_accounts_search" class="asset-input" placeholder="邮箱 / ID / Sub2 ID" style="width:190px; padding:8px 10px;" oninput="scheduleAccountPoolSearch('sub_accounts')">
+                        </label>
+                        <button type="button" class="btn btn-success" onclick="loadSubAccounts(true)">
+                            <i data-lucide="refresh-cw"></i>
+                            刷新列表
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="togglePageSelection('sub_accounts')">
+                            <i data-lucide="check-square"></i>
+                            全选本页
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportSubAccountCredentials(this)">
+                            <i data-lucide="download"></i>
+                            导出选中邮箱--密码--MFA
+                        </button>
+                        <button type="button" class="btn btn-delete" onclick="deleteSelectedSubAccounts(this)">
+                            <i data-lucide="trash-2"></i>
+                            删除选中
+                        </button>
+                    </div>
+                </div>
+                <div class="table-wrapper" style="margin-top: 20px;">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th width="54" style="text-align:center">选择</th>
+                                <th style="min-width:220px;">账号</th>
+                                <th width="130px" style="text-align:center">凭证</th>
+                                <th width="140px" style="text-align:center">额度</th>
+                                <th width="130px" style="text-align:center">登录验证</th>
+                                <th width="130px" style="text-align:center">导出状态</th>
+                                <th width="180px" style="text-align:center">Sub2API</th>
+                                <th width="220px">来源</th>
+                                <th width="200px">下放时间</th>
+                            </tr>
+                        </thead>
+                        <tbody id="sub_accounts_body"></tbody>
+                    </table>
+                </div>
+                <div id="sub_accounts_pagination" class="table-footer"></div>
+                <p id="sub_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无子号；母号批量注册成功且 Codex analytics 判定为月额度后会自动下放。</p>
+            </div>
+        </div>
+
+        <!-- Sub2号池 -->
+        <div id="sub2_account_pool" class="page-view">
+            <div class="page-header">
+                <h1>Sub2号池</h1>
+                <p>这里集中管理已成功提交到 Sub2API 的账号；账号进入本池后会从子号/未验登号池移出，便于按 Sub2 状态统一导出和删除。</p>
+            </div>
+            <div class="panel" style="margin-bottom: 24px;">
+                <div class="panel-header">
+                    <h2 class="panel-title">Sub2API OAuth 配置（全局共用）</h2>
                 </div>
                 <div class="batch-actions" style="gap:10px; align-items:flex-end; margin-top: 16px;">
                     <label style="display:inline-flex; flex-direction:column; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
@@ -3790,58 +3902,88 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         <i data-lucide="save"></i>
                         保存配置
                     </button>
-                </div>
-                <div class="batch-actions" style="gap:12px; align-items:center; margin-top: 14px;">
-                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="已成功提交过的账号也重新执行 OAuth 提交流程">
-                        <input type="checkbox" id="sub2api_submit_resubmit" style="width:16px; height:16px;">
-                        强制重提
-                    </label>
-                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="调试 OAuth 流程时打开可见浏览器">
-                        <input type="checkbox" id="sub2api_submit_headful" style="width:16px; height:16px;">
-                        有头模式
-                    </label>
-                    <button type="button" class="btn btn-primary" onclick="submitSelectedSubAccountsToSub2api(this)">
-                        <i data-lucide="send"></i>
-                        提交选中到 Sub2API
+                    <button type="button" class="btn btn-secondary" onclick="switchPage('phones')" title="Tiger SMS API Key、服务 code、国家和最高价在手机号池里维护，本页提交时共用同一份配置">
+                        <i data-lucide="smartphone"></i>
+                        Tiger SMS 配置
                     </button>
                 </div>
-                <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
-                    流程：Sub2API 生成 OpenAI OAuth 授权链接 → 用子号邮箱/密码/MFA 登录 → 如要求手机号验证则自动调用 Tiger SMS 取号、发短信、取码 → 授权回调后写入 Sub2API 账号。
+                <p style="font-size:13px; color:var(--text-dim); margin-top:10px;">
+                    子号号池和未验登号池提交 Sub2API 时都会读取这里的 Sub2API 配置，并共用手机号池中的 Tiger SMS 配置；每个账号提交都会单独生成指纹并单独获取代理会话。
                 </p>
+            </div>
+            <div id="sub2api_submit_progress" class="panel" style="display:none; margin-bottom: 24px; background: rgba(255, 255, 255, 0.02); border: 1px dashed rgba(255, 255, 255, 0.1);">
+                <div style="display:flex; justify-content:space-between; gap:12px; align-items:center; flex-wrap:wrap;">
+                    <span id="sub2api_submit_status" style="font-size:14px; color:var(--text-main); font-weight:600;">Sub2API 提交准备中...</span>
+                    <div style="display:flex; gap:10px; align-items:center;">
+                        <button type="button" class="btn btn-delete" id="sub2api_submit_stop_btn" style="display:none; padding:7px 10px;" onclick="stopSub2ApiSubmit()">
+                            <i data-lucide="square"></i>
+                            停止
+                        </button>
+                        <span id="sub2api_submit_percent" style="font-size:14px; color:var(--accent); font-weight:700;">0%</span>
+                    </div>
+                </div>
+                <div style="height:8px; background:rgba(255,255,255,0.08); border-radius:999px; overflow:hidden; margin-top:10px;">
+                    <div id="sub2api_submit_bar" style="width:0%; height:100%; background:linear-gradient(90deg, var(--accent), #14b8a6); transition:width .3s ease;"></div>
+                </div>
+                <div id="sub2api_submit_stats_detail" style="margin-top:10px;font-size:12px;color:var(--text-dim);line-height:1.6;word-break:break-word;"></div>
             </div>
             <div class="panel">
                 <div class="panel-header">
-                    <h2 class="panel-title">子号列表</h2>
+                    <h2 class="panel-title">Sub2账号列表</h2>
                     <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                         <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
                             每页
-                            <select id="sub_accounts_page_size" class="asset-input" style="width:76px; padding:8px 10px;" onchange="changeSubAccountPageSize(this.value)">
+                            <select id="sub2_accounts_page_size" class="asset-input" style="width:76px; padding:8px 10px;" onchange="changeSub2AccountPageSize(this.value)">
                                 <option value="10" selected>10</option>
                                 <option value="20">20</option>
                                 <option value="50">50</option>
+                                <option value="100">100</option>
+                                <option value="200">200</option>
                             </select>
                         </label>
-                        <button type="button" class="btn btn-success" onclick="loadSubAccounts(true)">
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            状态
+                            <select id="sub2_accounts_status_filter" class="asset-input" style="width:132px; padding:8px 10px;" onchange="applySub2AccountStatusFilter()">
+                                <option value="all" selected>全部</option>
+                                <option value="submitted">已提交</option>
+                                <option value="exported">已导出</option>
+                                <option value="unexported">未导出</option>
+                                <option value="ready">凭证完整</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            来源
+                            <select id="sub2_accounts_source_filter" class="asset-input" style="width:120px; padding:8px 10px;" onchange="applySub2AccountSourceFilter()">
+                                <option value="all" selected>全部</option>
+                                <option value="sub">子号</option>
+                                <option value="unverified">未验登</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            搜索
+                            <input type="search" id="sub2_accounts_search" class="asset-input" placeholder="邮箱 / ID / Sub2 ID" style="width:190px; padding:8px 10px;" oninput="scheduleAccountPoolSearch('sub2_accounts')">
+                        </label>
+                        <button type="button" class="btn btn-success" onclick="loadSub2Accounts(true)">
                             <i data-lucide="refresh-cw"></i>
                             刷新列表
                         </button>
-                        <button type="button" class="btn btn-success" onclick="togglePageSelection('sub_accounts')">
+                        <button type="button" class="btn btn-success" onclick="togglePageSelection('sub2_accounts')">
                             <i data-lucide="check-square"></i>
                             全选本页
                         </button>
-                        <button type="button" class="btn btn-success" onclick="exportSubAccountCredentials(this)">
-                            <i data-lucide="download"></i>
-                            导出选中邮箱--密码--MFA
-                        </button>
-                        <button type="button" class="btn btn-success" onclick="exportSelectedSub2SubmittedSubAccounts(this)" title="只导出选中项里已成功提交 Sub2API 的账号，格式：邮箱--密码--MFA--sub2_account_id--提交时间">
+                        <button type="button" class="btn btn-success" onclick="exportSelectedSub2Accounts(this)">
                             <i data-lucide="file-down"></i>
-                            导出选中已提交Sub2
+                            导出选中
                         </button>
-                        <button type="button" class="btn btn-success" onclick="exportAllSub2SubmittedSubAccounts(this)" title="导出子号号池里全部已成功提交 Sub2API 的账号">
+                        <button type="button" class="btn btn-success" onclick="exportUnexportedSub2Accounts(this)">
                             <i data-lucide="archive"></i>
-                            导出全部已提交Sub2
+                            导出未导出
                         </button>
-                        <button type="button" class="btn btn-delete" onclick="deleteSelectedSubAccounts(this)">
+                        <button type="button" class="btn btn-success" onclick="exportAllSub2Accounts(this)">
+                            <i data-lucide="download"></i>
+                            导出全部
+                        </button>
+                        <button type="button" class="btn btn-delete" onclick="deleteSelectedSub2Accounts(this)">
                             <i data-lucide="trash-2"></i>
                             删除选中
                         </button>
@@ -3853,20 +3995,21 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                             <tr>
                                 <th width="54" style="text-align:center">选择</th>
                                 <th style="min-width:220px;">账号</th>
+                                <th width="120px" style="text-align:center">来源池</th>
                                 <th width="130px" style="text-align:center">凭证</th>
-                                <th width="140px" style="text-align:center">额度</th>
                                 <th width="130px" style="text-align:center">登录验证</th>
+                                <th width="170px" style="text-align:center">Sub2 Account</th>
+                                <th width="130px" style="text-align:center">手机号</th>
+                                <th width="190px" style="text-align:center">OAuth/代理</th>
                                 <th width="130px" style="text-align:center">导出状态</th>
-                                <th width="180px" style="text-align:center">Sub2API</th>
-                                <th width="220px">来源</th>
-                                <th width="200px">下放时间</th>
+                                <th width="200px">提交时间</th>
                             </tr>
                         </thead>
-                        <tbody id="sub_accounts_body"></tbody>
+                        <tbody id="sub2_accounts_body"></tbody>
                     </table>
                 </div>
-                <div id="sub_accounts_pagination" class="table-footer"></div>
-                <p id="sub_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无子号；母号批量注册成功且 Codex analytics 判定为月额度后会自动下放。</p>
+                <div id="sub2_accounts_pagination" class="table-footer"></div>
+                <p id="sub2_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无 Sub2 账号；从子号号池或未验登号池成功提交后会自动进入这里。</p>
             </div>
         </div>
 
@@ -4293,6 +4436,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         let motherAccountsList = [];
         let unverifiedAccountsList = [];
         let subAccountsList = [];
+        let sub2AccountsList = [];
+        const accountPoolPageMeta = {
+            unverified_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
+            sub_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
+            sub2_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all', source: 'all' }
+        };
+        let accountPoolSearchTimer = null;
         let smsbowerApiKeySaved = false;
         let gmailnatorApiKeySaved = false;
         let mailGatewayApiKeySaved = false;
@@ -4314,6 +4464,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             mother_accounts: new Set(),
             unverified_accounts: new Set(),
             sub_accounts: new Set(),
+            sub2_accounts: new Set(),
             cdk: new Set(),
             product: new Set()
         };
@@ -4343,6 +4494,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             mother_accounts: { page: 1, pageSize: 10 },
             unverified_accounts: { page: 1, pageSize: 10 },
             sub_accounts: { page: 1, pageSize: 10 },
+            sub2_accounts: { page: 1, pageSize: 10 },
             cdk: { page: 1, pageSize: 12 },
             product: { page: 1, pageSize: 12 },
             log: { page: 1, pageSize: 12 },
@@ -4878,11 +5030,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 ? unverifiedAccountsList
                                 : type === 'sub_accounts'
                                     ? subAccountsList
-                                    : type === 'cdk'
-                                        ? cdkPool
-                                        : productPool;
+                                    : type === 'sub2_accounts'
+                                        ? sub2AccountsList
+                                        : type === 'cdk'
+                                            ? cdkPool
+                                            : productPool;
             let result = source;
-            if (type === 'pool_emails' || type === 'mother_accounts' || type === 'unverified_accounts' || type === 'sub_accounts') {
+            if (type === 'pool_emails' || type === 'mother_accounts' || type === 'unverified_accounts' || type === 'sub_accounts' || type === 'sub2_accounts') {
                 return result;
             }
             if (type === 'phone_pool' || type === 'card_pool') {
@@ -5004,6 +5158,18 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 loadPoolEmails(false).catch(() => { });
                 return;
             }
+            if (stateKey === 'unverified_accounts') {
+                loadUnverifiedAccounts(false).catch(() => { });
+                return;
+            }
+            if (stateKey === 'sub_accounts') {
+                loadSubAccounts(false).catch(() => { });
+                return;
+            }
+            if (stateKey === 'sub2_accounts') {
+                loadSub2Accounts(false).catch(() => { });
+                return;
+            }
             if (stateKey === 'phone_pool') renderPhoneTable();
             if (stateKey === 'card_pool') renderCardTable();
             if (stateKey === 'mother_accounts') renderMotherAccountsTable();
@@ -5030,16 +5196,109 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         function changeUnverifiedAccountPageSize(value) {
             const nextSize = Number(value);
-            paginationState.unverified_accounts.pageSize = [10, 20, 50].includes(nextSize) ? nextSize : 10;
+            paginationState.unverified_accounts.pageSize = [10, 20, 50, 100].includes(nextSize) ? nextSize : 10;
             paginationState.unverified_accounts.page = 1;
-            renderUnverifiedAccountsTable();
+            loadUnverifiedAccounts(false).catch(() => { });
         }
 
         function changeSubAccountPageSize(value) {
             const nextSize = Number(value);
-            paginationState.sub_accounts.pageSize = [10, 20, 50].includes(nextSize) ? nextSize : 10;
+            paginationState.sub_accounts.pageSize = [10, 20, 50, 100].includes(nextSize) ? nextSize : 10;
             paginationState.sub_accounts.page = 1;
-            renderSubAccountsTable();
+            loadSubAccounts(false).catch(() => { });
+        }
+
+        function changeSub2AccountPageSize(value) {
+            const nextSize = Number(value);
+            paginationState.sub2_accounts.pageSize = [10, 20, 50, 100, 200].includes(nextSize) ? nextSize : 10;
+            paginationState.sub2_accounts.page = 1;
+            loadSub2Accounts(false).catch(() => { });
+        }
+
+        function readAccountPoolListQuery(type) {
+            const state = paginationState[type] || { page: 1, pageSize: 10 };
+            const meta = accountPoolPageMeta[type] || {};
+            const statusEl = document.getElementById(`${type}_status_filter`);
+            const sourceEl = document.getElementById(`${type}_source_filter`);
+            const searchEl = document.getElementById(`${type}_search`);
+            const status = String(statusEl?.value || meta.status || 'all').trim().toLowerCase() || 'all';
+            const source = String(sourceEl?.value || meta.source || 'all').trim().toLowerCase() || 'all';
+            const keyword = String(searchEl?.value || meta.keyword || '').trim();
+            return {
+                page: Math.max(1, Number(state.page || 1) || 1),
+                pageSize: Math.max(1, Number(state.pageSize || 10) || 10),
+                status,
+                source,
+                keyword
+            };
+        }
+
+
+
+        function updateAccountPoolListMeta(type, data = {}) {
+            const meta = accountPoolPageMeta[type];
+            const state = paginationState[type];
+            if (!meta || !state) return;
+            const pageSize = Math.max(1, Number(data.pageSize || data.page_size || state.pageSize || 10) || 10);
+            const total = Math.max(0, Number(data.total || 0) || 0);
+            const totalPages = Math.max(1, Number(data.totalPages || data.total_pages || Math.ceil(total / pageSize) || 1) || 1);
+            const page = Math.max(1, Math.min(totalPages, Number(data.page || state.page || 1) || 1));
+            state.page = page;
+            state.pageSize = pageSize;
+            meta.total = total;
+            meta.totalPages = totalPages;
+            meta.keyword = String(data.keyword ?? meta.keyword ?? '');
+            meta.status = String(data.status ?? meta.status ?? 'all') || 'all';
+            if (Object.prototype.hasOwnProperty.call(meta, 'source')) {
+                meta.source = String(data.source ?? data.sourceType ?? meta.source ?? 'all') || 'all';
+            }
+        }
+
+        function buildAccountPoolListUrl(endpoint, type) {
+            const q = readAccountPoolListQuery(type);
+            const params = new URLSearchParams({
+                page: String(q.page),
+                pageSize: String(q.pageSize),
+                status: q.status || 'all',
+                keyword: q.keyword || ''
+            });
+            if (type === 'sub2_accounts') {
+                params.set('source', q.source || 'all');
+            }
+            return `${endpoint}?${params.toString()}`;
+        }
+
+        function scheduleAccountPoolSearch(type) {
+            if (accountPoolSearchTimer) {
+                clearTimeout(accountPoolSearchTimer);
+            }
+            accountPoolSearchTimer = setTimeout(() => {
+                accountPoolSearchTimer = null;
+                if (paginationState[type]) paginationState[type].page = 1;
+                if (type === 'unverified_accounts') loadUnverifiedAccounts(false).catch(() => { });
+                if (type === 'sub_accounts') loadSubAccounts(false).catch(() => { });
+                if (type === 'sub2_accounts') loadSub2Accounts(false).catch(() => { });
+            }, 300);
+        }
+
+        function applyUnverifiedAccountStatusFilter() {
+            paginationState.unverified_accounts.page = 1;
+            loadUnverifiedAccounts(false).catch(() => { });
+        }
+
+        function applySubAccountStatusFilter() {
+            paginationState.sub_accounts.page = 1;
+            loadSubAccounts(false).catch(() => { });
+        }
+
+        function applySub2AccountStatusFilter() {
+            paginationState.sub2_accounts.page = 1;
+            loadSub2Accounts(false).catch(() => { });
+        }
+
+        function applySub2AccountSourceFilter() {
+            paginationState.sub2_accounts.page = 1;
+            loadSub2Accounts(false).catch(() => { });
         }
 
         function getItemKey(type, item) {
@@ -5049,6 +5308,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (type === 'mother_accounts') return String(item.id || '');
             if (type === 'unverified_accounts') return String(item.id || '');
             if (type === 'sub_accounts') return String(item.id || '');
+            if (type === 'sub2_accounts') return String(item.id || '');
             if (type === 'cdk') return typeof item === 'string' ? item : (item.code || '');
             if (type === 'product') return String(item.id || '');
             return '';
@@ -5064,8 +5324,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         }
 
         function togglePageSelection(type) {
-            if (type === 'pool_emails') {
-                const keys = poolEmailsList.map((item) => getItemKey(type, item)).filter(Boolean);
+            const backendPageTypes = ['pool_emails', 'unverified_accounts', 'sub_accounts', 'sub2_accounts'];
+            if (backendPageTypes.includes(type)) {
+                const keys = getFilteredItems(type).map((item) => getItemKey(type, item)).filter(Boolean);
                 const shouldSelect = keys.some((key) => !selectedItems[type].has(key));
                 keys.forEach((key) => {
                     if (shouldSelect) {
@@ -5074,7 +5335,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         selectedItems[type].delete(key);
                     }
                 });
-                renderPoolEmailsTable();
+                if (type === 'pool_emails') renderPoolEmailsTable();
+                if (type === 'unverified_accounts') renderUnverifiedAccountsTable();
+                if (type === 'sub_accounts') renderSubAccountsTable();
+                if (type === 'sub2_accounts') renderSub2AccountsTable();
                 return;
             }
             const pageData = getPageItems(getFilteredItems(type), type);
@@ -5089,10 +5353,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             });
             if (type === 'phone_pool') renderPhoneTable();
             if (type === 'card_pool') renderCardTable();
-            if (type === 'pool_emails') renderPoolEmailsTable();
             if (type === 'mother_accounts') renderMotherAccountsTable();
-            if (type === 'unverified_accounts') renderUnverifiedAccountsTable();
-            if (type === 'sub_accounts') renderSubAccountsTable();
             if (type === 'cdk') renderCDKTable();
             if (type === 'product') renderProductTable();
         }
@@ -5193,12 +5454,15 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         }
 
         function renderPagination(containerId, stateKey, total) {
+            const container = document.getElementById(containerId);
+            if (!container) return;
             const state = paginationState[stateKey];
-            const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+            const meta = accountPoolPageMeta[stateKey] || null;
+            const totalPages = meta ? Math.max(1, Number(meta.totalPages || Math.ceil(total / state.pageSize) || 1)) : Math.max(1, Math.ceil(total / state.pageSize));
             const start = total === 0 ? 0 : ((state.page - 1) * state.pageSize) + 1;
             const end = Math.min(state.page * state.pageSize, total);
             const pageItems = getPaginationItems(state.page, totalPages);
-            document.getElementById(containerId).innerHTML = `
+            container.innerHTML = `
                 <div class="pagination-meta">共 ${total} 条，当前显示 ${start}-${end}</div>
                 <div class="pagination">
                     <button class="pagination-nav" onclick="changePage('${stateKey}', ${state.page - 1})" ${state.page <= 1 ? 'disabled' : ''}>上一页</button>
@@ -5234,9 +5498,15 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
             if (pId === 'unverified_account_pool') {
                 loadUnverifiedAccounts(false).catch(() => { });
+                restoreSub2ApiSubmitMonitor().catch(() => { });
             }
             if (pId === 'sub_account_pool') {
                 loadSubAccounts(false).catch(() => { });
+                restoreSub2ApiSubmitMonitor().catch(() => { });
+            }
+            if (pId === 'sub2_account_pool') {
+                loadSub2Accounts(false).catch(() => { });
+                restoreSub2ApiSubmitMonitor().catch(() => { });
             }
             if (pId === 'error_screenshots') {
                 loadErrorScreenshots(false).catch(() => { });
@@ -7889,6 +8159,175 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
         }
 
+
+        function setSub2ApiSubmitStopVisible(visible) {
+            const btn = document.getElementById('sub2api_submit_stop_btn');
+            if (btn) btn.style.display = visible ? 'inline-flex' : 'none';
+        }
+
+        function updateSub2ApiSubmitStats(message = {}) {
+            const detail = document.getElementById('sub2api_submit_stats_detail');
+            if (!detail) return;
+            const summary = message && typeof message.summary === 'object' && message.summary ? message.summary : {};
+            const stats = message && typeof message.stats === 'object' && message.stats ? message.stats : (summary.stats || {});
+            const target = Number(stats.target ?? summary.targetCount ?? message.targetCount ?? 0) || 0;
+            const attempted = Number(stats.attempted ?? summary.attemptCount ?? 0) || 0;
+            const completed = Number(stats.completed ?? (Number(summary.successCount || 0) + Number(summary.failedCount || 0) + Number(summary.skipped || 0))) || 0;
+            const success = Number(stats.success ?? summary.successCount ?? 0) || 0;
+            const failed = Number(stats.failed ?? summary.failedCount ?? 0) || 0;
+            const skipped = Number(stats.skipped ?? summary.skipped ?? message.skipped ?? 0) || 0;
+            const active = Number(stats.active ?? summary.activeCount ?? 0) || 0;
+            const elapsedSeconds = Number(stats.elapsedSeconds || 0) || 0;
+            const sourceLabel = summary.accountLabel || (summary.sourceType === 'unverified' || message.sourceType === 'unverified' ? '未验登账号' : '子号账号');
+            const parts = [
+                `来源 ${sourceLabel}`,
+                target ? `进度 ${formatMotherBatchStatInteger(completed)}/${formatMotherBatchStatInteger(target)}` : `已完成 ${formatMotherBatchStatInteger(completed)}`,
+                `已尝试 ${formatMotherBatchStatInteger(attempted)}`,
+                `成功 ${formatMotherBatchStatInteger(success)}`,
+                `失败 ${formatMotherBatchStatInteger(failed)}`,
+                skipped ? `跳过 ${formatMotherBatchStatInteger(skipped)}` : '',
+                `当前 ${formatMotherBatchStatInteger(active)}`,
+                summary.oauthMode ? `模式 ${summary.oauthMode}` : (message.oauthMode ? `模式 ${message.oauthMode}` : ''),
+                summary.usedProxyCount != null ? `已用代理 ${formatMotherBatchStatInteger(summary.usedProxyCount)}` : '',
+                elapsedSeconds ? `运行 ${formatMotherBatchElapsed(elapsedSeconds)}` : '',
+                stats.successRate != null ? `成功率 ${formatMotherBatchStatRate(stats.successRate)}` : '',
+                stats.avgPerHour ? `速度 ${formatMotherBatchStatSpeed(stats.avgPerHour)}` : '',
+                summary.lastError ? `最近错误：${summary.lastError}` : ''
+            ].filter(Boolean);
+            detail.innerHTML = parts.map((item) => `<span class="status-badge" style="margin:2px 4px 2px 0;">${escapeHtml(item)}</span>`).join('');
+        }
+
+        function cleanupSub2ApiSubmitMonitor() {
+            const monitor = window.__sub2ApiSubmitMonitor || {};
+            if (monitor.reconnectTimer) {
+                clearTimeout(monitor.reconnectTimer);
+            }
+            if (monitor.socket) {
+                try { monitor.socket.close(); } catch (_) { }
+            }
+            window.__sub2ApiSubmitMonitor = null;
+        }
+
+        async function finishSub2ApiSubmitMonitor(message, isSuccess) {
+            cleanupSub2ApiSubmitMonitor();
+            window.__sub2ApiSubmitJobKey = '';
+            setSub2ApiSubmitStopVisible(false);
+            const statusText = document.getElementById('sub2api_submit_status');
+            const percentText = document.getElementById('sub2api_submit_percent');
+            const bar = document.getElementById('sub2api_submit_bar');
+            if (statusText) statusText.textContent = message || (isSuccess ? 'Sub2API 提交任务完成' : 'Sub2API 提交任务已停止或失败');
+            if (percentText) percentText.textContent = isSuccess ? '已完成' : '已停止';
+            if (bar) {
+                bar.style.width = '100%';
+                bar.style.background = isSuccess ? 'var(--success)' : 'var(--error)';
+            }
+            await loadSubAccounts(false).catch(() => { });
+            await loadUnverifiedAccounts(false).catch(() => { });
+            await loadSub2Accounts(false).catch(() => { });
+        }
+
+        function connectSub2ApiSubmitMonitor(jobKey, initial = {}) {
+            const activeJobKey = String(jobKey || '').trim();
+            if (!activeJobKey) return;
+            const existing = window.__sub2ApiSubmitMonitor;
+            if (existing?.jobKey === activeJobKey && existing?.socket && existing.socket.readyState <= 1) {
+                updateSub2ApiSubmitStats(initial);
+                return;
+            }
+            cleanupSub2ApiSubmitMonitor();
+            const progressBox = document.getElementById('sub2api_submit_progress');
+            const statusText = document.getElementById('sub2api_submit_status');
+            const percentText = document.getElementById('sub2api_submit_percent');
+            const bar = document.getElementById('sub2api_submit_bar');
+            const progress = Math.max(0, Math.min(100, Math.round(Number(initial.progress || 0) || 0)));
+            window.__sub2ApiSubmitJobKey = activeJobKey;
+            setSub2ApiSubmitStopVisible(initial.canStop !== false);
+            if (progressBox) progressBox.style.display = 'block';
+            if (bar) {
+                bar.style.width = `${progress}%`;
+                bar.style.background = 'linear-gradient(90deg, var(--accent), #14b8a6)';
+            }
+            if (percentText) percentText.textContent = `${progress}%`;
+            if (statusText) statusText.textContent = initial.message || 'Sub2API 提交任务运行中...';
+            updateSub2ApiSubmitStats(initial);
+
+            const monitor = { jobKey: activeJobKey, socket: null, reconnectTimer: null, settled: false };
+            window.__sub2ApiSubmitMonitor = monitor;
+            const connectSocket = () => {
+                if (monitor.settled) return;
+                const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                const socket = new WebSocket(`${protocol}//${window.location.host}`);
+                monitor.socket = socket;
+                socket.onopen = () => {
+                    if (monitor.reconnectTimer) clearTimeout(monitor.reconnectTimer);
+                    monitor.reconnectTimer = null;
+                    socket.send(JSON.stringify({ type: 'subscribe', jobKey: activeJobKey }));
+                };
+                socket.onmessage = async (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg.jobKey !== activeJobKey) return;
+                        updateSub2ApiSubmitStats(msg);
+                        const nextProgress = Math.max(0, Math.min(100, Math.round(Number(msg.progress) || 0)));
+                        if (bar) bar.style.width = `${nextProgress}%`;
+                        if (percentText) percentText.textContent = `${nextProgress}%`;
+                        if (msg.message && statusText) statusText.textContent = msg.message;
+                        if (msg.status === 'success') {
+                            monitor.settled = true;
+                            await finishSub2ApiSubmitMonitor(msg.message || 'Sub2API 提交任务完成', true);
+                        } else if (msg.status === 'failed' || msg.status === 'maintenance') {
+                            monitor.settled = true;
+                            await finishSub2ApiSubmitMonitor(msg.message || 'Sub2API 提交任务已停止或失败', false);
+                        }
+                    } catch (error) {
+                        console.error('Sub2API submit ws parse failed', error);
+                    }
+                };
+                socket.onclose = () => {
+                    if (monitor.socket === socket) monitor.socket = null;
+                    if (!monitor.settled) {
+                        if (statusText) statusText.textContent = 'Sub2API 提交仍在运行，监控连接中断，正在重连...';
+                        monitor.reconnectTimer = setTimeout(connectSocket, 3000);
+                    }
+                };
+            };
+            connectSocket();
+        }
+
+        async function restoreSub2ApiSubmitMonitor() {
+            if (String(window.__sub2ApiSubmitJobKey || '').trim()) {
+                return;
+            }
+            try {
+                const res = await authFetch('/api/admin/sub2api-submit-active');
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false || !data.active || !data.jobKey) {
+                    return;
+                }
+                connectSub2ApiSubmitMonitor(data.jobKey, data);
+            } catch (error) {
+                console.warn('恢复 Sub2API 提交监控失败', error);
+            }
+        }
+
+        async function stopSub2ApiSubmit() {
+            const jobKey = String(window.__sub2ApiSubmitJobKey || '').trim();
+            try {
+                const res = await authFetch('/api/admin/sub2api-submit-stop', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(jobKey ? { jobKey } : {})
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || '停止 Sub2API 提交任务失败');
+                }
+                showMessage(data.message || '已发送停止指令', Number(data.stopped || 0) > 0 ? 'success' : 'warning');
+            } catch (error) {
+                showMessage(error.message || '停止 Sub2API 提交任务失败', 'error');
+            }
+        }
+
         async function exportMotherBatchCredentials(btn = null) {
             const selectedIds = Array.from(selectedItems.pool_emails || []);
             if (!selectedIds.length) {
@@ -8188,101 +8627,134 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
         }
 
+        function renderAccountPoolCredentialBadge(row = {}) {
+            const hasPassword = Boolean(row.has_password);
+            const hasMfa = Boolean(row.has_mfa);
+            return hasPassword && hasMfa
+                ? '<span class="status-badge status-success">密码+MFA</span>'
+                : `<span class="status-badge" style="background:rgba(239,68,68,0.12);color:#f87171;">${hasPassword ? '缺 MFA' : hasMfa ? '缺密码' : '缺失'}</span>`;
+        }
+
+        function renderAccountPoolExportBadge(row = {}) {
+            const exportedAt = row.exported_at ? String(row.exported_at).replace('T', ' ').slice(0, 19) : '-';
+            return row.exported
+                ? `<span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="导出时间：${escapeHtml(exportedAt)}">已导出</span>`
+                : '<span class="status-badge" style="opacity:.78;">未导出</span>';
+        }
+
+        function renderAccountPoolSub2Badge(row = {}) {
+            const sub2apiAttemptAt = row.sub2api_last_attempt_at ? String(row.sub2api_last_attempt_at).replace('T', ' ').slice(0, 19) : '-';
+            const sub2apiSubmittedAt = row.sub2api_submitted_at ? String(row.sub2api_submitted_at).replace('T', ' ').slice(0, 19) : '-';
+            const sub2apiAccountId = String(row.sub2api_account_id || '').trim();
+            const sub2apiError = String(row.sub2api_last_error || '').trim();
+            const badge = row.sub2api_submitted
+                ? `<span class="status-badge status-success" title="提交时间：${escapeHtml(sub2apiSubmittedAt)}${sub2apiAccountId ? ` · account_id=${escapeHtml(sub2apiAccountId)}` : ''}">已提交</span>`
+                : (sub2apiError
+                    ? `<span class="status-badge status-failed" title="${escapeHtml(sub2apiError)}">提交失败</span>`
+                    : '<span class="status-badge" style="opacity:.78;">未提交</span>');
+            const detail = sub2apiError
+                ? `<div style="margin-top:4px; font-size:12px; color:#fca5a5; line-height:1.35;" title="${escapeHtml(sub2apiError)}">${escapeHtml(sub2apiError.slice(0, 80))}${sub2apiError.length > 80 ? '…' : ''}</div>`
+                : (sub2apiAccountId ? `<div style="margin-top:4px; font-size:12px; color:#93c5fd;">${escapeHtml(sub2apiAccountId)}</div>` : '');
+            return `${badge}<div style="margin-top:4px; font-size:12px; color:var(--text-dim);">最近尝试：${escapeHtml(sub2apiAttemptAt)}</div>${detail}`;
+        }
+
+        function renderAccountPoolSourceText(row = {}) {
+            return row.source_email ? row.source_email : (row.source_pool_email_id ? `#${row.source_pool_email_id}` : '-');
+        }
+
+        function syncAccountPoolControls(type) {
+            const state = paginationState[type] || {};
+            const meta = accountPoolPageMeta[type] || {};
+            const pageSizeSelect = document.getElementById(`${type}_page_size`);
+            if (pageSizeSelect) pageSizeSelect.value = String(state.pageSize || 10);
+            const statusSelect = document.getElementById(`${type}_status_filter`);
+            if (statusSelect) statusSelect.value = meta.status || 'all';
+            const sourceSelect = document.getElementById(`${type}_source_filter`);
+            if (sourceSelect) sourceSelect.value = meta.source || 'all';
+            const searchInput = document.getElementById(`${type}_search`);
+            if (searchInput && document.activeElement !== searchInput) searchInput.value = meta.keyword || '';
+        }
+
+        async function loadAccountPoolPage({ type, endpoint, label, assignItems, renderTable, showToast = false }) {
+            if (showToast && paginationState[type]) {
+                paginationState[type].page = 1;
+            }
+            try {
+                const res = await authFetch(buildAccountPoolListUrl(endpoint, type));
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || `加载${label}失败`);
+                }
+                updateAccountPoolListMeta(type, data);
+                const items = Array.isArray(data.items) ? data.items : [];
+                assignItems(items);
+                const meta = accountPoolPageMeta[type] || {};
+                if (!items.length && Number(meta.total || 0) > 0 && paginationState[type].page > Number(meta.totalPages || 1)) {
+                    paginationState[type].page = Math.max(1, Number(meta.totalPages || 1));
+                    return loadAccountPoolPage({ type, endpoint, label, assignItems, renderTable, showToast: false });
+                }
+                pruneSelection(type, items);
+                renderTable();
+                if (showToast) {
+                    showMessage(`${label}已刷新，共 ${Number(meta.total || items.length) || 0} 条`, 'success');
+                }
+            } catch (error) {
+                showMessage(error.message || `加载${label}失败`, 'error');
+            }
+        }
+
         function renderUnverifiedAccountsTable() {
             const tbody = document.getElementById('unverified_accounts_body');
             const hint = document.getElementById('unverified_accounts_empty_hint');
-            if (!tbody) {
-                return;
-            }
+            if (!tbody) return;
+            syncAccountPoolControls('unverified_accounts');
+            const meta = accountPoolPageMeta.unverified_accounts;
             if (!unverifiedAccountsList.length) {
                 tbody.innerHTML = '';
                 if (hint) hint.style.display = 'block';
-                renderPagination('unverified_accounts_pagination', 'unverified_accounts', 0);
+                renderPagination('unverified_accounts_pagination', 'unverified_accounts', Number(meta.total || 0));
                 lucide.createIcons();
                 return;
             }
             if (hint) hint.style.display = 'none';
-            const pageSizeSelect = document.getElementById('unverified_accounts_page_size');
-            if (pageSizeSelect) {
-                pageSizeSelect.value = String(paginationState.unverified_accounts.pageSize);
-            }
-            const pageData = getPageItems(unverifiedAccountsList, 'unverified_accounts');
-            tbody.innerHTML = pageData.items.map((row) => {
+            tbody.innerHTML = unverifiedAccountsList.map((row) => {
                 const id = Number(row.id);
                 const key = String(id || '');
                 const checked = selectedItems.unverified_accounts.has(key) ? 'checked' : '';
                 const safeEmail = escapeHtml(row.email || '');
-                const hasPassword = Boolean(row.has_password);
-                const hasMfa = Boolean(row.has_mfa);
-                const credentialBadge = hasPassword && hasMfa
-                    ? '<span class="status-badge status-success">密码+MFA</span>'
-                    : `<span class="status-badge" style="background:rgba(239,68,68,0.12);color:#f87171;">${hasPassword ? '缺 MFA' : hasMfa ? '缺密码' : '缺失'}</span>`;
                 const limitType = String(row.usage_limit_type || '').toLowerCase();
                 const limitBadge = `<span class="status-badge status-warning" title="注册/MFA 已完成，但全新登录验登未通过">${escapeHtml(limitType && limitType !== 'unverified' ? limitType : '未验登')}</span>`;
                 const verifyBadge = row.login_verified
                     ? '<span class="status-badge status-success">已验登</span>'
                     : '<span class="status-badge status-running">未验登</span>';
-                const exportedAt = row.exported_at ? String(row.exported_at).replace('T', ' ').slice(0, 19) : '-';
-                const exportBadge = row.exported
-                    ? `<span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="导出时间：${escapeHtml(exportedAt)}">已导出</span>`
-                    : '<span class="status-badge" style="opacity:.78;">未导出</span>';
-                const sub2apiAttemptAt = row.sub2api_last_attempt_at ? String(row.sub2api_last_attempt_at).replace('T', ' ').slice(0, 19) : '-';
-                const sub2apiSubmittedAt = row.sub2api_submitted_at ? String(row.sub2api_submitted_at).replace('T', ' ').slice(0, 19) : '-';
-                const sub2apiAccountId = String(row.sub2api_account_id || '').trim();
-                const sub2apiError = String(row.sub2api_last_error || '').trim();
-                const sub2apiBadge = row.sub2api_submitted
-                    ? `<span class="status-badge status-success" title="提交时间：${escapeHtml(sub2apiSubmittedAt)}${sub2apiAccountId ? ` · account_id=${escapeHtml(sub2apiAccountId)}` : ''}">已提交</span>`
-                    : (sub2apiError
-                        ? `<span class="status-badge status-failed" title="${escapeHtml(sub2apiError)}">提交失败</span>`
-                        : '<span class="status-badge" style="opacity:.78;">未提交</span>');
-                const sub2apiDetail = sub2apiError
-                    ? `<div style="margin-top:4px; font-size:12px; color:#fca5a5; line-height:1.35;" title="${escapeHtml(sub2apiError)}">${escapeHtml(sub2apiError.slice(0, 80))}${sub2apiError.length > 80 ? '…' : ''}</div>`
-                    : (sub2apiAccountId ? `<div style="margin-top:4px; font-size:12px; color:#93c5fd;">${escapeHtml(sub2apiAccountId)}</div>` : '');
-                const sourceText = row.source_email
-                    ? row.source_email
-                    : (row.source_pool_email_id ? `#${row.source_pool_email_id}` : '-');
                 const downAt = row.source_registered_at || row.created_at;
                 const downAtText = downAt ? String(downAt).replace('T', ' ').slice(0, 19) : '-';
                 return `
                 <tr>
                     <td class="select-cell" style="text-align:center"><input type="checkbox" ${checked} onchange="toggleSelection('unverified_accounts', '${key}', this.checked)"></td>
                     <td><code>${safeEmail}</code></td>
-                    <td style="text-align:center">${credentialBadge}</td>
+                    <td style="text-align:center">${renderAccountPoolCredentialBadge(row)}</td>
                     <td style="text-align:center">${limitBadge}</td>
                     <td style="text-align:center">${verifyBadge}</td>
-                    <td style="text-align:center">${exportBadge}</td>
-                    <td style="text-align:center">
-                        ${sub2apiBadge}
-                        <div style="margin-top:4px; font-size:12px; color:var(--text-dim);">最近尝试：${escapeHtml(sub2apiAttemptAt)}</div>
-                        ${sub2apiDetail}
-                    </td>
-                    <td>${escapeHtml(sourceText)}</td>
+                    <td style="text-align:center">${renderAccountPoolExportBadge(row)}</td>
+                    <td style="text-align:center">${renderAccountPoolSub2Badge(row)}</td>
+                    <td>${escapeHtml(renderAccountPoolSourceText(row))}</td>
                     <td>${escapeHtml(downAtText)}</td>
                 </tr>`;
             }).join('');
-            renderPagination('unverified_accounts_pagination', 'unverified_accounts', pageData.total);
+            renderPagination('unverified_accounts_pagination', 'unverified_accounts', Number(meta.total || unverifiedAccountsList.length));
             lucide.createIcons();
         }
 
         async function loadUnverifiedAccounts(showToast = false) {
-            try {
-                const res = await authFetch('/api/admin/unverified-accounts');
-                const data = await res.json();
-                if (!res.ok || data.success === false) {
-                    throw new Error(data.message || '加载未验登号池失败');
-                }
-                unverifiedAccountsList = Array.isArray(data.items) ? data.items : [];
-                pruneSelection('unverified_accounts', unverifiedAccountsList);
-                if (showToast) {
-                    paginationState.unverified_accounts.page = 1;
-                }
-                renderUnverifiedAccountsTable();
-                if (showToast) {
-                    showMessage('未验登号池已刷新', 'success');
-                }
-            } catch (error) {
-                showMessage(error.message || '加载未验登号池失败', 'error');
-            }
+            return loadAccountPoolPage({
+                type: 'unverified_accounts',
+                endpoint: '/api/admin/unverified-accounts',
+                label: '未验登号池',
+                assignItems: (items) => { unverifiedAccountsList = items; },
+                renderTable: renderUnverifiedAccountsTable,
+                showToast
+            });
         }
 
         async function exportUnverifiedAccountCredentials(btn = null) {
@@ -8305,10 +8777,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 });
                 if (!res.ok) {
                     let message = '导出未验登账号失败';
-                    try {
-                        const data = await res.json();
-                        message = data.message || message;
-                    } catch (_) { }
+                    try { const data = await res.json(); message = data.message || message; } catch (_) { }
                     throw new Error(message);
                 }
                 const blob = await res.blob();
@@ -8339,26 +8808,6 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
         }
 
-        async function exportSelectedUnverifiedSub2Submitted(btn = null) {
-            return exportSub2SubmittedAccountRows({
-                endpoint: '/api/admin/unverified-accounts/sub2api-export',
-                selectedKey: 'unverified_accounts',
-                scope: 'selected',
-                label: '未验登账号',
-                reload: loadUnverifiedAccounts
-            }, btn);
-        }
-
-        async function exportAllUnverifiedSub2Submitted(btn = null) {
-            return exportSub2SubmittedAccountRows({
-                endpoint: '/api/admin/unverified-accounts/sub2api-export',
-                selectedKey: 'unverified_accounts',
-                scope: 'all',
-                label: '未验登账号',
-                reload: loadUnverifiedAccounts
-            }, btn);
-        }
-
         async function deleteSelectedUnverifiedAccounts(btn = null) {
             const selectedIds = Array.from(selectedItems.unverified_accounts || []);
             if (!selectedIds.length) {
@@ -8369,9 +8818,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 `确定删除选中的 ${selectedIds.length} 个未验登账号吗？删除后会从未验登号池移除，并停用对应来源邮箱，避免刷新后自动回到号池。`,
                 '删除未验登账号'
             );
-            if (!ok) {
-                return;
-            }
+            if (!ok) return;
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
                 btn.disabled = true;
@@ -8412,7 +8859,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
                 btn.disabled = true;
-                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 提交中';
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 启动中';
                 lucide.createIcons();
             }
             try {
@@ -8426,24 +8873,17 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     })
                 });
                 const data = await res.json().catch(() => ({}));
-                if (!res.ok || data.success === false) {
-                    throw new Error(data.message || 'Sub2API 提交失败');
+                if (!res.ok || data.success === false || !data.jobKey) {
+                    throw new Error(data.message || 'Sub2API 提交任务启动失败');
                 }
                 selectedIds.forEach((id) => selectedItems.unverified_accounts.delete(String(id)));
-                await loadUnverifiedAccounts(false);
-                const successCount = Number(data.successCount || 0);
-                const failedCount = Number(data.failedCount || 0);
-                const skipped = Number(data.skipped || 0);
-                const failedItems = Array.isArray(data.results) ? data.results.filter((item) => item && item.success === false).slice(0, 3) : [];
-                const detail = failedItems.length
-                    ? `；失败示例：${failedItems.map((item) => `${item.email || item.id}: ${item.message || '未知错误'}`).join(' / ')}`
-                    : '';
-                showMessage(
-                    `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}${detail}`,
-                    failedCount > 0 ? 'warning' : 'success'
-                );
+                await loadUnverifiedAccounts(false).catch(() => { });
+                await loadSub2Accounts(false).catch(() => { });
+                switchPage('sub2_account_pool');
+                connectSub2ApiSubmitMonitor(data.jobKey, data);
+                showMessage(data.message || 'Sub2API 后台提交任务已启动', 'success');
             } catch (error) {
-                showMessage(error.message || 'Sub2API 提交失败', 'error');
+                showMessage(error.message || 'Sub2API 提交任务启动失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -8456,32 +8896,22 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         function renderSubAccountsTable() {
             const tbody = document.getElementById('sub_accounts_body');
             const hint = document.getElementById('sub_accounts_empty_hint');
-            if (!tbody) {
-                return;
-            }
+            if (!tbody) return;
+            syncAccountPoolControls('sub_accounts');
+            const meta = accountPoolPageMeta.sub_accounts;
             if (!subAccountsList.length) {
                 tbody.innerHTML = '';
                 if (hint) hint.style.display = 'block';
-                renderPagination('sub_accounts_pagination', 'sub_accounts', 0);
+                renderPagination('sub_accounts_pagination', 'sub_accounts', Number(meta.total || 0));
                 lucide.createIcons();
                 return;
             }
             if (hint) hint.style.display = 'none';
-            const pageSizeSelect = document.getElementById('sub_accounts_page_size');
-            if (pageSizeSelect) {
-                pageSizeSelect.value = String(paginationState.sub_accounts.pageSize);
-            }
-            const pageData = getPageItems(subAccountsList, 'sub_accounts');
-            tbody.innerHTML = pageData.items.map((row) => {
+            tbody.innerHTML = subAccountsList.map((row) => {
                 const id = Number(row.id);
                 const key = String(id || '');
                 const checked = selectedItems.sub_accounts.has(key) ? 'checked' : '';
                 const safeEmail = escapeHtml(row.email || '');
-                const hasPassword = Boolean(row.has_password);
-                const hasMfa = Boolean(row.has_mfa);
-                const credentialBadge = hasPassword && hasMfa
-                    ? '<span class="status-badge status-success">密码+MFA</span>'
-                    : `<span class="status-badge" style="background:rgba(239,68,68,0.12);color:#f87171;">${hasPassword ? '缺 MFA' : hasMfa ? '缺密码' : '缺失'}</span>`;
                 const limitType = String(row.usage_limit_type || '').toLowerCase();
                 const limitBadge = limitType === 'monthly'
                     ? '<span class="status-badge status-success" title="月额度账号，已下放子号号池">月额度</span>'
@@ -8489,67 +8919,34 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 const verifyBadge = row.login_verified
                     ? '<span class="status-badge status-success">已验登</span>'
                     : '<span class="status-badge status-running">未验登</span>';
-                const exportedAt = row.exported_at ? String(row.exported_at).replace('T', ' ').slice(0, 19) : '-';
-                const exportBadge = row.exported
-                    ? `<span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="导出时间：${escapeHtml(exportedAt)}">已导出</span>`
-                    : '<span class="status-badge" style="opacity:.78;">未导出</span>';
-                const sub2apiAttemptAt = row.sub2api_last_attempt_at ? String(row.sub2api_last_attempt_at).replace('T', ' ').slice(0, 19) : '-';
-                const sub2apiSubmittedAt = row.sub2api_submitted_at ? String(row.sub2api_submitted_at).replace('T', ' ').slice(0, 19) : '-';
-                const sub2apiAccountId = String(row.sub2api_account_id || '').trim();
-                const sub2apiError = String(row.sub2api_last_error || '').trim();
-                const sub2apiBadge = row.sub2api_submitted
-                    ? `<span class="status-badge status-success" title="提交时间：${escapeHtml(sub2apiSubmittedAt)}${sub2apiAccountId ? ` · account_id=${escapeHtml(sub2apiAccountId)}` : ''}">已提交</span>`
-                    : (sub2apiError
-                        ? `<span class="status-badge status-failed" title="${escapeHtml(sub2apiError)}">提交失败</span>`
-                        : '<span class="status-badge" style="opacity:.78;">未提交</span>');
-                const sub2apiDetail = sub2apiError
-                    ? `<div style="margin-top:4px; font-size:12px; color:#fca5a5; line-height:1.35;" title="${escapeHtml(sub2apiError)}">${escapeHtml(sub2apiError.slice(0, 80))}${sub2apiError.length > 80 ? '…' : ''}</div>`
-                    : (sub2apiAccountId ? `<div style="margin-top:4px; font-size:12px; color:#93c5fd;">${escapeHtml(sub2apiAccountId)}</div>` : '');
-                const sourceText = row.source_email
-                    ? row.source_email
-                    : (row.source_pool_email_id ? `#${row.source_pool_email_id}` : '-');
                 const downAt = row.source_registered_at || row.created_at;
                 const downAtText = downAt ? String(downAt).replace('T', ' ').slice(0, 19) : '-';
                 return `
                 <tr>
                     <td class="select-cell" style="text-align:center"><input type="checkbox" ${checked} onchange="toggleSelection('sub_accounts', '${key}', this.checked)"></td>
                     <td><code>${safeEmail}</code></td>
-                    <td style="text-align:center">${credentialBadge}</td>
+                    <td style="text-align:center">${renderAccountPoolCredentialBadge(row)}</td>
                     <td style="text-align:center">${limitBadge}</td>
                     <td style="text-align:center">${verifyBadge}</td>
-                    <td style="text-align:center">${exportBadge}</td>
-                    <td style="text-align:center">
-                        ${sub2apiBadge}
-                        <div style="margin-top:4px; font-size:12px; color:var(--text-dim);">最近尝试：${escapeHtml(sub2apiAttemptAt)}</div>
-                        ${sub2apiDetail}
-                    </td>
-                    <td>${escapeHtml(sourceText)}</td>
+                    <td style="text-align:center">${renderAccountPoolExportBadge(row)}</td>
+                    <td style="text-align:center">${renderAccountPoolSub2Badge(row)}</td>
+                    <td>${escapeHtml(renderAccountPoolSourceText(row))}</td>
                     <td>${escapeHtml(downAtText)}</td>
                 </tr>`;
             }).join('');
-            renderPagination('sub_accounts_pagination', 'sub_accounts', pageData.total);
+            renderPagination('sub_accounts_pagination', 'sub_accounts', Number(meta.total || subAccountsList.length));
             lucide.createIcons();
         }
 
         async function loadSubAccounts(showToast = false) {
-            try {
-                const res = await authFetch('/api/admin/sub-accounts');
-                const data = await res.json();
-                if (!res.ok || data.success === false) {
-                    throw new Error(data.message || '加载子号号池失败');
-                }
-                subAccountsList = Array.isArray(data.items) ? data.items : [];
-                pruneSelection('sub_accounts', subAccountsList);
-                if (showToast) {
-                    paginationState.sub_accounts.page = 1;
-                }
-                renderSubAccountsTable();
-                if (showToast) {
-                    showMessage('子号号池已刷新', 'success');
-                }
-            } catch (error) {
-                showMessage(error.message || '加载子号号池失败', 'error');
-            }
+            return loadAccountPoolPage({
+                type: 'sub_accounts',
+                endpoint: '/api/admin/sub-accounts',
+                label: '子号号池',
+                assignItems: (items) => { subAccountsList = items; },
+                renderTable: renderSubAccountsTable,
+                showToast
+            });
         }
 
         async function exportSubAccountCredentials(btn = null) {
@@ -8572,10 +8969,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 });
                 if (!res.ok) {
                     let message = '导出子号失败';
-                    try {
-                        const data = await res.json();
-                        message = data.message || message;
-                    } catch (_) { }
+                    try { const data = await res.json(); message = data.message || message; } catch (_) { }
                     throw new Error(message);
                 }
                 const blob = await res.blob();
@@ -8606,26 +9000,6 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
         }
 
-        async function exportSelectedSub2SubmittedSubAccounts(btn = null) {
-            return exportSub2SubmittedAccountRows({
-                endpoint: '/api/admin/sub-accounts/sub2api-export',
-                selectedKey: 'sub_accounts',
-                scope: 'selected',
-                label: '子号',
-                reload: loadSubAccounts
-            }, btn);
-        }
-
-        async function exportAllSub2SubmittedSubAccounts(btn = null) {
-            return exportSub2SubmittedAccountRows({
-                endpoint: '/api/admin/sub-accounts/sub2api-export',
-                selectedKey: 'sub_accounts',
-                scope: 'all',
-                label: '子号',
-                reload: loadSubAccounts
-            }, btn);
-        }
-
         async function deleteSelectedSubAccounts(btn = null) {
             const selectedIds = Array.from(selectedItems.sub_accounts || []);
             if (!selectedIds.length) {
@@ -8636,9 +9010,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 `确定删除选中的 ${selectedIds.length} 个子号账号吗？删除后会从子号号池移除，并停用对应来源邮箱，避免刷新后自动回到号池。`,
                 '删除子号账号'
             );
-            if (!ok) {
-                return;
-            }
+            if (!ok) return;
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
                 btn.disabled = true;
@@ -8679,7 +9051,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {
                 btn.disabled = true;
-                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 提交中';
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 启动中';
                 lucide.createIcons();
             }
             try {
@@ -8693,24 +9065,186 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     })
                 });
                 const data = await res.json().catch(() => ({}));
-                if (!res.ok || data.success === false) {
-                    throw new Error(data.message || 'Sub2API 提交失败');
+                if (!res.ok || data.success === false || !data.jobKey) {
+                    throw new Error(data.message || 'Sub2API 提交任务启动失败');
                 }
                 selectedIds.forEach((id) => selectedItems.sub_accounts.delete(String(id)));
-                await loadSubAccounts(false);
-                const successCount = Number(data.successCount || 0);
-                const failedCount = Number(data.failedCount || 0);
-                const skipped = Number(data.skipped || 0);
-                const failedItems = Array.isArray(data.results) ? data.results.filter((item) => item && item.success === false).slice(0, 3) : [];
-                const detail = failedItems.length
-                    ? `；失败示例：${failedItems.map((item) => `${item.email || item.id}: ${item.message || '未知错误'}`).join(' / ')}`
-                    : '';
-                showMessage(
-                    `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}${detail}`,
-                    failedCount > 0 ? 'warning' : 'success'
-                );
+                await loadSubAccounts(false).catch(() => { });
+                await loadSub2Accounts(false).catch(() => { });
+                switchPage('sub2_account_pool');
+                connectSub2ApiSubmitMonitor(data.jobKey, data);
+                showMessage(data.message || 'Sub2API 后台提交任务已启动', 'success');
             } catch (error) {
-                showMessage(error.message || 'Sub2API 提交失败', 'error');
+                showMessage(error.message || 'Sub2API 提交任务启动失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        function renderSub2AccountsTable() {
+            const tbody = document.getElementById('sub2_accounts_body');
+            const hint = document.getElementById('sub2_accounts_empty_hint');
+            if (!tbody) return;
+            syncAccountPoolControls('sub2_accounts');
+            const meta = accountPoolPageMeta.sub2_accounts;
+            if (!sub2AccountsList.length) {
+                tbody.innerHTML = '';
+                if (hint) hint.style.display = 'block';
+                renderPagination('sub2_accounts_pagination', 'sub2_accounts', Number(meta.total || 0));
+                lucide.createIcons();
+                return;
+            }
+            if (hint) hint.style.display = 'none';
+            tbody.innerHTML = sub2AccountsList.map((row) => {
+                const id = Number(row.id);
+                const key = String(id || '');
+                const checked = selectedItems.sub2_accounts.has(key) ? 'checked' : '';
+                const safeEmail = escapeHtml(row.email || '');
+                const sourceType = String(row.source_pool_type || '').toLowerCase();
+                const sourceLabel = sourceType === 'unverified' ? '未验登' : '子号';
+                const sourceBadge = `<span class="status-badge ${sourceType === 'unverified' ? 'status-warning' : 'status-success'}" title="来源行 ID：${escapeHtml(row.source_account_id || '-')}">${sourceLabel}</span>`;
+                const verifyBadge = row.login_verified
+                    ? '<span class="status-badge status-success">已验登</span>'
+                    : '<span class="status-badge status-running">未验登</span>';
+                const accountId = String(row.sub2api_account_id || '').trim();
+                const groupIds = String(row.sub2api_group_ids || '').trim();
+                const sub2Name = String(row.sub2api_name || '').trim();
+                const phoneNumber = String(row.phone_number || '').trim();
+                const oauthMode = String(row.oauth_mode || '').trim();
+                const proxySource = String(row.proxy_source || '').trim() || 'direct';
+                const fingerprintId = String(row.fingerprint_id || '').trim();
+                const submittedAt = row.sub2api_submitted_at ? String(row.sub2api_submitted_at).replace('T', ' ').slice(0, 19) : '-';
+                const sourceText = renderAccountPoolSourceText(row);
+                return `
+                <tr>
+                    <td class="select-cell" style="text-align:center"><input type="checkbox" ${checked} onchange="toggleSelection('sub2_accounts', '${key}', this.checked)"></td>
+                    <td><code>${safeEmail}</code><div style="margin-top:4px;font-size:12px;color:var(--text-dim);">来源邮箱：${escapeHtml(sourceText)}</div></td>
+                    <td style="text-align:center">${sourceBadge}</td>
+                    <td style="text-align:center">${renderAccountPoolCredentialBadge(row)}</td>
+                    <td style="text-align:center">${verifyBadge}</td>
+                    <td style="text-align:center"><code>${escapeHtml(accountId || '-')}</code>${sub2Name ? `<div style="margin-top:4px;font-size:12px;color:var(--text-dim);">${escapeHtml(sub2Name)}</div>` : ''}${groupIds ? `<div style="margin-top:4px;font-size:12px;color:#93c5fd;">group ${escapeHtml(groupIds)}</div>` : ''}</td>
+                    <td style="text-align:center">${phoneNumber ? `<code>${escapeHtml(phoneNumber)}</code>` : '<span style="color:var(--text-dim);">-</span>'}</td>
+                    <td style="text-align:center"><span class="status-badge">${escapeHtml(oauthMode || 'oauth')}</span><div style="margin-top:4px;font-size:12px;color:var(--text-dim);">${escapeHtml(proxySource)}</div>${fingerprintId ? `<div style="margin-top:4px;font-size:11px;color:var(--text-muted);">fp ${escapeHtml(fingerprintId)}</div>` : ''}</td>
+                    <td style="text-align:center">${renderAccountPoolExportBadge(row)}</td>
+                    <td>${escapeHtml(submittedAt)}</td>
+                </tr>`;
+            }).join('');
+            renderPagination('sub2_accounts_pagination', 'sub2_accounts', Number(meta.total || sub2AccountsList.length));
+            lucide.createIcons();
+        }
+
+        async function loadSub2Accounts(showToast = false) {
+            return loadAccountPoolPage({
+                type: 'sub2_accounts',
+                endpoint: '/api/admin/sub2-accounts',
+                label: 'Sub2号池',
+                assignItems: (items) => { sub2AccountsList = items; },
+                renderTable: renderSub2AccountsTable,
+                showToast
+            });
+        }
+
+        async function downloadSub2AccountsExport(payload, btn = null, label = 'Sub2账号') {
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 导出中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/sub2-accounts/export', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!res.ok) {
+                    let message = `导出${label}失败`;
+                    try { const data = await res.json(); message = data.message || message; } catch (_) { }
+                    throw new Error(message);
+                }
+                const blob = await res.blob();
+                const disposition = res.headers.get('Content-Disposition') || '';
+                const match = disposition.match(/filename=([^;]+)/i);
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `${label}_${Date.now()}.txt`;
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
+                const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
+                const markedCount = Number(res.headers.get('X-PPlus-Marked-Exported') || 0);
+                if (Array.isArray(payload.ids)) {
+                    payload.ids.forEach((id) => selectedItems.sub2_accounts.delete(String(id)));
+                }
+                await loadSub2Accounts(false);
+                showMessage(`已导出 ${exportedCount || 0} 个${label}${markedCount ? `，标记已导出 ${markedCount} 个` : ''}${skippedCount ? `，跳过 ${skippedCount} 个不可导出账号` : ''}`, 'success');
+            } catch (error) {
+                showMessage(error.message || `导出${label}失败`, 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function exportSelectedSub2Accounts(btn = null) {
+            const selectedIds = Array.from(selectedItems.sub2_accounts || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要导出的 Sub2 账号', 'warning');
+                return;
+            }
+            return downloadSub2AccountsExport({ ids: selectedIds }, btn, 'Sub2账号');
+        }
+
+        async function exportAllSub2Accounts(btn = null) {
+            const q = readAccountPoolListQuery('sub2_accounts');
+            return downloadSub2AccountsExport({ all: true, status: q.status, source: q.source, keyword: q.keyword }, btn, 'Sub2号池全部账号');
+        }
+
+        async function exportUnexportedSub2Accounts(btn = null) {
+            const q = readAccountPoolListQuery('sub2_accounts');
+            return downloadSub2AccountsExport({ unexported: true, source: q.source, keyword: q.keyword }, btn, 'Sub2号池未导出账号');
+        }
+
+        async function deleteSelectedSub2Accounts(btn = null) {
+            const selectedIds = Array.from(selectedItems.sub2_accounts || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要删除的 Sub2 账号', 'warning');
+                return;
+            }
+            const ok = await showAdminConfirm(`确定删除选中的 ${selectedIds.length} 个 Sub2 账号吗？删除后只会从 Sub2号池移除，不会回到子号/未验登号池。`, '删除 Sub2 账号');
+            if (!ok) return;
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 删除中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/sub2-accounts', {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids: selectedIds })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || '删除 Sub2 账号失败');
+                }
+                selectedIds.forEach((id) => selectedItems.sub2_accounts.delete(String(id)));
+                await loadSub2Accounts(false);
+                showMessage(data.message || `已删除 ${data.deleted || 0} 个 Sub2 账号`, 'success');
+            } catch (error) {
+                showMessage(error.message || '删除 Sub2 账号失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -11916,6 +12450,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 await ensureAdminSession();
                 await loadData(true);
                 await restoreMotherBatchRegisterMonitor();
+                await restoreSub2ApiSubmitMonitor();
                 if (adminDataRefreshTimer) {
                     clearInterval(adminDataRefreshTimer);
                 }

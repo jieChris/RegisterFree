@@ -1315,6 +1315,77 @@ async function ensureLegacyColumns() {
     await ensureIndex('unverified_account_pool', 'idx_unverified_account_pool_sub2api', ['is_active', 'sub2api_submitted', 'id']);
 
     await runExecute(
+        `CREATE TABLE IF NOT EXISTS sub2_account_pool (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            source_pool_type VARCHAR(32) NOT NULL DEFAULT '',
+            source_account_id BIGINT UNSIGNED NULL DEFAULT NULL,
+            source_pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
+            email VARCHAR(255) NOT NULL,
+            password VARCHAR(255) NOT NULL DEFAULT '',
+            mfa_link TEXT NULL,
+            usage_limit_type VARCHAR(16) NOT NULL DEFAULT '',
+            usage_limit_marked TINYINT(1) NOT NULL DEFAULT 0,
+            login_verified TINYINT(1) NOT NULL DEFAULT 0,
+            source_registered_at TIMESTAMP NULL DEFAULT NULL,
+            sub2api_account_id VARCHAR(128) NULL,
+            sub2api_submitted_at TIMESTAMP NULL DEFAULT NULL,
+            sub2api_last_attempt_at TIMESTAMP NULL DEFAULT NULL,
+            sub2api_group_ids VARCHAR(255) NOT NULL DEFAULT '',
+            sub2api_name VARCHAR(255) NOT NULL DEFAULT '',
+            sub2api_priority INT NOT NULL DEFAULT 0,
+            sub2api_concurrency INT NOT NULL DEFAULT 0,
+            oauth_mode VARCHAR(32) NOT NULL DEFAULT '',
+            phone_number VARCHAR(64) NOT NULL DEFAULT '',
+            proxy_source VARCHAR(128) NOT NULL DEFAULT '',
+            proxy_reused TINYINT(1) NOT NULL DEFAULT 0,
+            fingerprint_id VARCHAR(128) NOT NULL DEFAULT '',
+            exported TINYINT(1) NOT NULL DEFAULT 0,
+            exported_at TIMESTAMP NULL DEFAULT NULL,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uniq_sub2_account_pool_email (email),
+            KEY idx_sub2_account_pool_source (source_pool_type, source_account_id),
+            KEY idx_sub2_account_pool_source_email (source_pool_email_id),
+            KEY idx_sub2_account_pool_active (is_active, id),
+            KEY idx_sub2_account_pool_export (is_active, exported, id),
+            KEY idx_sub2_account_pool_submitted (is_active, sub2api_submitted_at, id)
+         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+    );
+    await ensureColumn('sub2_account_pool', 'source_pool_type', "VARCHAR(32) NOT NULL DEFAULT ''");
+    await ensureColumn('sub2_account_pool', 'source_account_id', 'BIGINT UNSIGNED NULL DEFAULT NULL');
+    await ensureColumn('sub2_account_pool', 'source_pool_email_id', 'BIGINT UNSIGNED NULL DEFAULT NULL');
+    await ensureColumn('sub2_account_pool', 'email', 'VARCHAR(255) NOT NULL');
+    await ensureColumn('sub2_account_pool', 'password', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('sub2_account_pool', 'mfa_link', 'TEXT NULL');
+    await ensureColumn('sub2_account_pool', 'usage_limit_type', "VARCHAR(16) NOT NULL DEFAULT ''");
+    await ensureColumn('sub2_account_pool', 'usage_limit_marked', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('sub2_account_pool', 'login_verified', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('sub2_account_pool', 'source_registered_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('sub2_account_pool', 'sub2api_account_id', 'VARCHAR(128) NULL');
+    await ensureColumn('sub2_account_pool', 'sub2api_submitted_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('sub2_account_pool', 'sub2api_last_attempt_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('sub2_account_pool', 'sub2api_group_ids', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('sub2_account_pool', 'sub2api_name', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('sub2_account_pool', 'sub2api_priority', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('sub2_account_pool', 'sub2api_concurrency', 'INT NOT NULL DEFAULT 0');
+    await ensureColumn('sub2_account_pool', 'oauth_mode', "VARCHAR(32) NOT NULL DEFAULT ''");
+    await ensureColumn('sub2_account_pool', 'phone_number', "VARCHAR(64) NOT NULL DEFAULT ''");
+    await ensureColumn('sub2_account_pool', 'proxy_source', "VARCHAR(128) NOT NULL DEFAULT ''");
+    await ensureColumn('sub2_account_pool', 'proxy_reused', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('sub2_account_pool', 'fingerprint_id', "VARCHAR(128) NOT NULL DEFAULT ''");
+    await ensureColumn('sub2_account_pool', 'exported', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('sub2_account_pool', 'exported_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('sub2_account_pool', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('sub2_account_pool', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('sub2_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+    await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_source', ['source_pool_type', 'source_account_id']);
+    await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_source_email', ['source_pool_email_id']);
+    await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_active', ['is_active', 'id']);
+    await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_export', ['is_active', 'exported', 'id']);
+    await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_submitted', ['is_active', 'sub2api_submitted_at', 'id']);
+
+    await runExecute(
         `CREATE TABLE IF NOT EXISTS mother_account_pool (
             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
             source_pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
@@ -1885,6 +1956,7 @@ async function ensureReady() {
     await syncWeeklyMotherAccountsToMotherPool();
     await syncMonthlyMotherAccountsToSubPool();
     await syncUnverifiedMotherAccountsToUnverifiedPool();
+    await migrateExistingSub2apiSubmittedAccountsToSub2Pool();
     await syncProductPlusConfirmedFlags();
     await initializeBaseData();
 }
@@ -4217,6 +4289,20 @@ function buildPoolEmailListWhere(options = {}) {
                 WHERE mapool_email.is_active = 1
                   AND mapool_email.email = pe.email
                 LIMIT 1
+           )`,
+        `NOT EXISTS (
+               SELECT 1
+                 FROM unverified_account_pool uap
+                WHERE uap.is_active = 1
+                  AND (uap.source_pool_email_id = pe.id OR uap.email = pe.email)
+                LIMIT 1
+           )`,
+        `NOT EXISTS (
+               SELECT 1
+                 FROM sub2_account_pool sub2ap
+                WHERE sub2ap.is_active = 1
+                  AND (sub2ap.source_pool_email_id = pe.id OR sub2ap.email = pe.email)
+                LIMIT 1
            )`
     ];
     const params = [];
@@ -4734,7 +4820,14 @@ async function syncWeeklyMotherAccountsToMotherPool(filter = {}) {
         'COALESCE(pe.mother_login_verified, 0) = 1',
         "(LOWER(TRIM(COALESCE(pe.codex_usage_limit_type, ''))) = 'weekly' OR COALESCE(pe.codex_usage_limit_marked, 0) = 1)",
         "LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0",
-        "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0"
+        "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0",
+        `NOT EXISTS (
+             SELECT 1
+               FROM sub2_account_pool sub2_sync
+              WHERE sub2_sync.is_active = 1
+                AND (sub2_sync.source_pool_email_id = pe.id OR sub2_sync.email = pe.email)
+              LIMIT 1
+         )`
     ];
     const params = [];
     if (id > 0) {
@@ -4791,7 +4884,14 @@ async function syncMonthlyMotherAccountsToSubPool(filter = {}) {
         'COALESCE(pe.mother_login_verified, 0) = 1',
         "(LOWER(TRIM(COALESCE(pe.codex_usage_limit_type, ''))) = 'monthly' OR (LOWER(TRIM(COALESCE(pe.codex_usage_limit_type, ''))) = '' AND COALESCE(pe.codex_usage_limit_marked, 0) = 0))",
         "LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0",
-        "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0"
+        "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0",
+        `NOT EXISTS (
+             SELECT 1
+               FROM sub2_account_pool sub2_sync
+              WHERE sub2_sync.is_active = 1
+                AND (sub2_sync.source_pool_email_id = pe.id OR sub2_sync.email = pe.email)
+              LIMIT 1
+         )`
     ];
     const params = [];
     if (id > 0) {
@@ -4847,7 +4947,14 @@ async function syncUnverifiedMotherAccountsToUnverifiedPool(filter = {}) {
         'COALESCE(pe.mother_registered, 0) = 1',
         'COALESCE(pe.mother_login_verified, 0) = 0',
         "LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0",
-        "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0"
+        "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0",
+        `NOT EXISTS (
+             SELECT 1
+               FROM sub2_account_pool sub2_sync
+              WHERE sub2_sync.is_active = 1
+                AND (sub2_sync.source_pool_email_id = pe.id OR sub2_sync.email = pe.email)
+              LIMIT 1
+         )`
     ];
     const params = [];
     if (id > 0) {
@@ -5101,36 +5208,96 @@ async function deleteUnverifiedAccounts(ids = []) {
     return deactivateAccountPoolRows('unverified_account_pool', ids);
 }
 
-async function listSubAccounts() {
-    await syncMonthlyMotherAccountsToSubPool();
-    const rows = await runQuery(
-        `SELECT sa.id,
-                sa.source_pool_email_id,
-                sa.email,
-                CASE WHEN LENGTH(TRIM(COALESCE(sa.password, ''))) > 0 THEN 1 ELSE 0 END AS has_password,
-                CASE WHEN LENGTH(TRIM(COALESCE(sa.mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mfa,
-                COALESCE(sa.usage_limit_type, '') AS usage_limit_type,
-                COALESCE(sa.usage_limit_marked, 0) AS usage_limit_marked,
-                COALESCE(sa.login_verified, 0) AS login_verified,
-                sa.source_registered_at,
-                COALESCE(sa.exported, 0) AS exported,
-                sa.exported_at,
-                COALESCE(sa.sub2api_submitted, 0) AS sub2api_submitted,
-                sa.sub2api_submitted_at,
-                COALESCE(sa.sub2api_account_id, '') AS sub2api_account_id,
-                COALESCE(sa.sub2api_last_error, '') AS sub2api_last_error,
-                sa.sub2api_last_attempt_at,
-                COALESCE(sa.is_active, 0) AS is_active,
-                sa.created_at,
-                sa.updated_at,
-                pe.email AS source_email
-           FROM sub_account_pool sa
-           LEFT JOIN pool_emails pe ON pe.id = sa.source_pool_email_id
-          WHERE sa.is_active = 1
-          ORDER BY sa.id ASC`
-    );
-    return rows.map((row) => ({
+
+function normalizeAccountPoolListOptions(options = {}) {
+    const page = Math.max(1, Math.floor(Number(options.page || 1) || 1));
+    const pageSize = Math.max(1, Math.min(500, Math.floor(Number(options.pageSize || options.limit || 50) || 50)));
+    const keyword = String(options.keyword || options.search || '').trim().slice(0, 255);
+    const status = String(options.status || options.filter || 'all').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'all';
+    const sourceType = String(options.sourceType || options.source || 'all').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'all';
+    const paginated = Boolean(options.paginated
+        || Object.prototype.hasOwnProperty.call(options, 'page')
+        || Object.prototype.hasOwnProperty.call(options, 'pageSize')
+        || Object.prototype.hasOwnProperty.call(options, 'limit')
+        || Object.prototype.hasOwnProperty.call(options, 'keyword')
+        || Object.prototype.hasOwnProperty.call(options, 'search')
+        || Object.prototype.hasOwnProperty.call(options, 'status')
+        || Object.prototype.hasOwnProperty.call(options, 'filter')
+        || Object.prototype.hasOwnProperty.call(options, 'source')
+        || Object.prototype.hasOwnProperty.call(options, 'sourceType'));
+    return { page, pageSize, keyword, status, sourceType, offset: (page - 1) * pageSize, paginated };
+}
+
+function normalizeAccountPoolIds(ids = []) {
+    return Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+}
+
+function buildAccountPoolListWhere(alias, options = {}) {
+    const normalized = normalizeAccountPoolListOptions(options);
+    const a = String(alias || 'ap').trim() || 'ap';
+    const isSub2Pool = options.isSub2Pool === true;
+    const hasSourceAccountId = options.hasSourceAccountId === true;
+    const hasSourcePoolType = options.hasSourcePoolType === true;
+    const hasSubmitColumns = options.hasSubmitColumns !== false;
+    const where = [`${a}.is_active = 1`];
+    const params = [];
+    if (normalized.keyword) {
+        const like = `%${escapeSqlLike(normalized.keyword)}%`;
+        const parts = [`${a}.email LIKE ?`, `CAST(${a}.id AS CHAR) = ?`, `CAST(${a}.source_pool_email_id AS CHAR) = ?`, `COALESCE(${a}.sub2api_account_id, '') LIKE ?`];
+        params.push(like, normalized.keyword, normalized.keyword, like);
+        if (hasSourceAccountId) {
+            parts.push(`CAST(${a}.source_account_id AS CHAR) = ?`);
+            params.push(normalized.keyword);
+        }
+        where.push(`(${parts.join(' OR ')})`);
+    }
+    switch (normalized.status) {
+        case 'exported':
+            where.push(`COALESCE(${a}.exported, 0) = 1`);
+            break;
+        case 'unexported':
+        case 'not_exported':
+            where.push(`COALESCE(${a}.exported, 0) = 0`);
+            break;
+        case 'submit_failed':
+        case 'failed':
+            if (hasSubmitColumns && !isSub2Pool) {
+                where.push(`LENGTH(TRIM(COALESCE(${a}.sub2api_last_error, ''))) > 0`);
+                where.push(`COALESCE(${a}.sub2api_submitted, 0) = 0`);
+            } else if (isSub2Pool) {
+                where.push('1 = 0');
+            }
+            break;
+        case 'submitted':
+            if (isSub2Pool) {
+                where.push(`${a}.sub2api_submitted_at IS NOT NULL`);
+            } else if (hasSubmitColumns) {
+                where.push(`COALESCE(${a}.sub2api_submitted, 0) = 1`);
+            }
+            break;
+        case 'ready':
+            where.push(`LENGTH(TRIM(COALESCE(${a}.password, ''))) > 0`);
+            where.push(`LENGTH(TRIM(COALESCE(${a}.mfa_link, ''))) > 0`);
+            break;
+        case 'all':
+        default:
+            break;
+    }
+    if (hasSourcePoolType && ['sub', 'sub_account', 'sub_accounts'].includes(normalized.sourceType)) {
+        where.push(`LOWER(COALESCE(${a}.source_pool_type, '')) = 'sub'`);
+    } else if (hasSourcePoolType && ['unverified', 'unverified_account', 'unverified_accounts'].includes(normalized.sourceType)) {
+        where.push(`LOWER(COALESCE(${a}.source_pool_type, '')) = 'unverified'`);
+    }
+    return { ...normalized, whereSql: where.join('\n           AND '), params };
+}
+
+function mapAccountPoolListRow(row = {}) {
+    return {
         id: row.id,
+        source_pool_type: row.source_pool_type || '',
+        source_account_id: row.source_account_id || null,
         source_pool_email_id: row.source_pool_email_id || null,
         source_email: row.source_email || '',
         email: row.email || '',
@@ -5147,16 +5314,166 @@ async function listSubAccounts() {
         sub2api_account_id: row.sub2api_account_id || '',
         sub2api_last_error: row.sub2api_last_error || '',
         sub2api_last_attempt_at: row.sub2api_last_attempt_at,
+        sub2api_group_ids: row.sub2api_group_ids || '',
+        sub2api_name: row.sub2api_name || '',
+        sub2api_priority: Number(row.sub2api_priority || 0),
+        sub2api_concurrency: Number(row.sub2api_concurrency || 0),
+        oauth_mode: row.oauth_mode || '',
+        phone_number: row.phone_number || '',
+        proxy_source: row.proxy_source || '',
+        proxy_reused: Number(row.proxy_reused || 0) === 1,
+        fingerprint_id: row.fingerprint_id || '',
         is_active: Number(row.is_active || 0) === 1,
         created_at: row.created_at,
         updated_at: row.updated_at
-    }));
+    };
+}
+
+async function listAccountPoolRows(tableName, alias, options = {}) {
+    if (!['sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
+        throw new Error('invalid account pool table');
+    }
+    const query = buildAccountPoolListWhere(alias, { ...options, hasSourceAccountId: false, hasSourcePoolType: false, hasSubmitColumns: true });
+    const excludeSub2 = `NOT EXISTS (
+               SELECT 1
+                 FROM sub2_account_pool sub2_filter
+                WHERE sub2_filter.is_active = 1
+                  AND (sub2_filter.source_pool_email_id = ${alias}.source_pool_email_id OR sub2_filter.email = ${alias}.email)
+                LIMIT 1
+           )`;
+    const whereSql = `${query.whereSql}\n           AND ${excludeSub2}`;
+    const rows = await runQuery(
+        `SELECT ${alias}.id,
+                '' AS source_pool_type,
+                NULL AS source_account_id,
+                ${alias}.source_pool_email_id,
+                ${alias}.email,
+                CASE WHEN LENGTH(TRIM(COALESCE(${alias}.password, ''))) > 0 THEN 1 ELSE 0 END AS has_password,
+                CASE WHEN LENGTH(TRIM(COALESCE(${alias}.mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mfa,
+                COALESCE(${alias}.usage_limit_type, '') AS usage_limit_type,
+                COALESCE(${alias}.usage_limit_marked, 0) AS usage_limit_marked,
+                COALESCE(${alias}.login_verified, 0) AS login_verified,
+                ${alias}.source_registered_at,
+                COALESCE(${alias}.exported, 0) AS exported,
+                ${alias}.exported_at,
+                COALESCE(${alias}.sub2api_submitted, 0) AS sub2api_submitted,
+                ${alias}.sub2api_submitted_at,
+                COALESCE(${alias}.sub2api_account_id, '') AS sub2api_account_id,
+                COALESCE(${alias}.sub2api_last_error, '') AS sub2api_last_error,
+                ${alias}.sub2api_last_attempt_at,
+                '' AS sub2api_group_ids,
+                '' AS sub2api_name,
+                0 AS sub2api_priority,
+                0 AS sub2api_concurrency,
+                '' AS oauth_mode,
+                '' AS phone_number,
+                '' AS proxy_source,
+                0 AS proxy_reused,
+                '' AS fingerprint_id,
+                COALESCE(${alias}.is_active, 0) AS is_active,
+                ${alias}.created_at,
+                ${alias}.updated_at,
+                pe.email AS source_email
+           FROM ${tableName} ${alias}
+           LEFT JOIN pool_emails pe ON pe.id = ${alias}.source_pool_email_id
+          WHERE ${whereSql}
+          ORDER BY ${alias}.id ASC
+          LIMIT ? OFFSET ?`,
+        [...query.params, query.pageSize, query.offset]
+    );
+    const countRows = await runQuery(
+        `SELECT COUNT(*) AS total
+           FROM ${tableName} ${alias}
+          WHERE ${whereSql}`,
+        query.params
+    );
+    const total = Number(countRows[0]?.total || 0);
+    const items = rows.map(mapAccountPoolListRow);
+    if (query.paginated) {
+        return {
+            items,
+            page: query.page,
+            pageSize: query.pageSize,
+            total,
+            totalPages: Math.max(1, Math.ceil(total / query.pageSize)),
+            status: query.status,
+            keyword: query.keyword
+        };
+    }
+    return items;
+}
+
+async function migrateExistingSub2apiSubmittedAccountsToSub2Pool() {
+    const sources = [
+        { table: 'sub_account_pool', type: 'sub' },
+        { table: 'unverified_account_pool', type: 'unverified' }
+    ];
+    let migrated = 0;
+    let deactivated = 0;
+    for (const source of sources) {
+        const insertResult = await runExecute(
+            `INSERT INTO sub2_account_pool (
+                 source_pool_type, source_account_id, source_pool_email_id,
+                 email, password, mfa_link, usage_limit_type, usage_limit_marked,
+                 login_verified, source_registered_at, sub2api_account_id,
+                 sub2api_submitted_at, sub2api_last_attempt_at,
+                 exported, exported_at, is_active
+             )
+             SELECT ?, src.id, src.source_pool_email_id,
+                    src.email, LEFT(COALESCE(src.password, ''), 255), src.mfa_link,
+                    COALESCE(src.usage_limit_type, ''), COALESCE(src.usage_limit_marked, 0),
+                    COALESCE(src.login_verified, 0), src.source_registered_at,
+                    COALESCE(src.sub2api_account_id, ''),
+                    COALESCE(src.sub2api_submitted_at, src.sub2api_last_attempt_at, CURRENT_TIMESTAMP),
+                    COALESCE(src.sub2api_last_attempt_at, src.sub2api_submitted_at, CURRENT_TIMESTAMP),
+                    COALESCE(src.exported, 0), src.exported_at, 1
+               FROM ${source.table} src
+              WHERE src.is_active = 1
+                AND COALESCE(src.sub2api_submitted, 0) = 1
+                AND LENGTH(TRIM(COALESCE(src.password, ''))) > 0
+                AND LENGTH(TRIM(COALESCE(src.mfa_link, ''))) > 0
+             ON DUPLICATE KEY UPDATE
+                 source_pool_type = VALUES(source_pool_type),
+                 source_account_id = VALUES(source_account_id),
+                 source_pool_email_id = VALUES(source_pool_email_id),
+                 password = VALUES(password),
+                 mfa_link = VALUES(mfa_link),
+                 usage_limit_type = VALUES(usage_limit_type),
+                 usage_limit_marked = VALUES(usage_limit_marked),
+                 login_verified = VALUES(login_verified),
+                 source_registered_at = COALESCE(VALUES(source_registered_at), sub2_account_pool.source_registered_at),
+                 sub2api_account_id = COALESCE(NULLIF(VALUES(sub2api_account_id), ''), sub2_account_pool.sub2api_account_id),
+                 sub2api_submitted_at = COALESCE(VALUES(sub2api_submitted_at), sub2_account_pool.sub2api_submitted_at),
+                 sub2api_last_attempt_at = COALESCE(VALUES(sub2api_last_attempt_at), sub2_account_pool.sub2api_last_attempt_at),
+                 exported = GREATEST(COALESCE(sub2_account_pool.exported, 0), VALUES(exported)),
+                 exported_at = COALESCE(sub2_account_pool.exported_at, VALUES(exported_at)),
+                 is_active = 1,
+                 updated_at = CURRENT_TIMESTAMP`,
+            [source.type]
+        );
+        migrated += Number(insertResult?.affectedRows || 0);
+        const updateResult = await runExecute(
+            `UPDATE ${source.table} src
+                JOIN sub2_account_pool dst
+                  ON dst.is_active = 1
+                 AND dst.email = src.email
+               SET src.is_active = 0,
+                   src.updated_at = CURRENT_TIMESTAMP
+             WHERE src.is_active = 1
+               AND COALESCE(src.sub2api_submitted, 0) = 1`
+        );
+        deactivated += Number(updateResult?.affectedRows || 0);
+    }
+    return { migrated, deactivated };
+}
+
+async function listSubAccounts(options = {}) {
+    await syncMonthlyMotherAccountsToSubPool();
+    return listAccountPoolRows('sub_account_pool', 'sa', options);
 }
 
 async function listSubAccountCredentialExportRows(ids = []) {
-    const normalizedIds = Array.isArray(ids)
-        ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
-        : [];
+    const normalizedIds = normalizeAccountPoolIds(ids);
     if (!normalizedIds.length) {
         return [];
     }
@@ -5192,9 +5509,7 @@ async function listSubAccountCredentialExportRows(ids = []) {
 }
 
 async function markSubAccountCredentialsExported(ids = []) {
-    const normalizedIds = Array.isArray(ids)
-        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-        : [];
+    const normalizedIds = normalizeAccountPoolIds(ids);
     if (!normalizedIds.length) {
         return 0;
     }
@@ -5208,40 +5523,38 @@ async function markSubAccountCredentialsExported(ids = []) {
     return Number(result?.affectedRows || 0);
 }
 
-async function markSubAccountSub2apiResult(id, result = {}) {
+async function markAccountPoolSub2apiFailure(tableName, id, result = {}) {
+    if (!['sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
+        throw new Error('invalid account pool table');
+    }
     const normalizedId = Number(id);
     if (!Number.isInteger(normalizedId) || normalizedId <= 0) {
         return 0;
     }
-    const success = Boolean(result.success);
-    const accountId = String(result.accountId || result.account_id || '').trim().slice(0, 128);
     const message = String(result.message || result.error || '').trim().slice(0, 4000);
     const updateResult = await runExecute(
-        success
-            ? `UPDATE sub_account_pool
-                  SET sub2api_submitted = 1,
-                      sub2api_submitted_at = CURRENT_TIMESTAMP,
-                      sub2api_account_id = ?,
-                      sub2api_last_error = '',
-                      sub2api_last_attempt_at = CURRENT_TIMESTAMP
-                WHERE id = ?`
-            : `UPDATE sub_account_pool
-                  SET sub2api_submitted = 0,
-                      sub2api_last_error = ?,
-                      sub2api_last_attempt_at = CURRENT_TIMESTAMP
-                WHERE id = ?`,
-        [success ? accountId : message, normalizedId]
+        `UPDATE ${tableName}
+            SET sub2api_submitted = 0,
+                sub2api_last_error = ?,
+                sub2api_last_attempt_at = CURRENT_TIMESTAMP
+          WHERE id = ?`,
+        [message, normalizedId]
     );
     return Number(updateResult?.affectedRows || 0);
+}
+
+async function markSubAccountSub2apiResult(id, result = {}) {
+    if (!result?.success) {
+        return markAccountPoolSub2apiFailure('sub_account_pool', id, result);
+    }
+    return moveSubAccountToSub2Pool(id, result);
 }
 
 async function listSub2apiSubmittedAccountExportRows(tableName, ids = [], options = {}) {
     if (!['sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
         throw new Error('invalid sub2api export account pool table');
     }
-    const normalizedIds = Array.isArray(ids)
-        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-        : [];
+    const normalizedIds = normalizeAccountPoolIds(ids);
     if (!normalizedIds.length && !options.all) {
         return [];
     }
@@ -5289,62 +5602,13 @@ async function listSubAccountSub2apiSubmittedExportRows(ids = [], options = {}) 
     return listSub2apiSubmittedAccountExportRows('sub_account_pool', ids, options);
 }
 
-async function listUnverifiedAccounts() {
+async function listUnverifiedAccounts(options = {}) {
     await syncUnverifiedMotherAccountsToUnverifiedPool();
-    const rows = await runQuery(
-        `SELECT ua.id,
-                ua.source_pool_email_id,
-                ua.email,
-                CASE WHEN LENGTH(TRIM(COALESCE(ua.password, ''))) > 0 THEN 1 ELSE 0 END AS has_password,
-                CASE WHEN LENGTH(TRIM(COALESCE(ua.mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mfa,
-                COALESCE(ua.usage_limit_type, '') AS usage_limit_type,
-                COALESCE(ua.usage_limit_marked, 0) AS usage_limit_marked,
-                COALESCE(ua.login_verified, 0) AS login_verified,
-                ua.source_registered_at,
-                COALESCE(ua.exported, 0) AS exported,
-                ua.exported_at,
-                COALESCE(ua.sub2api_submitted, 0) AS sub2api_submitted,
-                ua.sub2api_submitted_at,
-                COALESCE(ua.sub2api_account_id, '') AS sub2api_account_id,
-                COALESCE(ua.sub2api_last_error, '') AS sub2api_last_error,
-                ua.sub2api_last_attempt_at,
-                COALESCE(ua.is_active, 0) AS is_active,
-                ua.created_at,
-                ua.updated_at,
-                pe.email AS source_email
-           FROM unverified_account_pool ua
-           LEFT JOIN pool_emails pe ON pe.id = ua.source_pool_email_id
-          WHERE ua.is_active = 1
-          ORDER BY ua.id ASC`
-    );
-    return rows.map((row) => ({
-        id: row.id,
-        source_pool_email_id: row.source_pool_email_id || null,
-        source_email: row.source_email || '',
-        email: row.email || '',
-        has_password: Number(row.has_password || 0) === 1,
-        has_mfa: Number(row.has_mfa || 0) === 1,
-        usage_limit_type: row.usage_limit_type || '',
-        usage_limit_marked: Number(row.usage_limit_marked || 0) === 1,
-        login_verified: Number(row.login_verified || 0) === 1,
-        source_registered_at: row.source_registered_at,
-        exported: Number(row.exported || 0) === 1,
-        exported_at: row.exported_at,
-        sub2api_submitted: Number(row.sub2api_submitted || 0) === 1,
-        sub2api_submitted_at: row.sub2api_submitted_at,
-        sub2api_account_id: row.sub2api_account_id || '',
-        sub2api_last_error: row.sub2api_last_error || '',
-        sub2api_last_attempt_at: row.sub2api_last_attempt_at,
-        is_active: Number(row.is_active || 0) === 1,
-        created_at: row.created_at,
-        updated_at: row.updated_at
-    }));
+    return listAccountPoolRows('unverified_account_pool', 'ua', options);
 }
 
 async function listUnverifiedAccountCredentialExportRows(ids = []) {
-    const normalizedIds = Array.isArray(ids)
-        ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
-        : [];
+    const normalizedIds = normalizeAccountPoolIds(ids);
     if (!normalizedIds.length) {
         return [];
     }
@@ -5380,9 +5644,7 @@ async function listUnverifiedAccountCredentialExportRows(ids = []) {
 }
 
 async function markUnverifiedAccountCredentialsExported(ids = []) {
-    const normalizedIds = Array.isArray(ids)
-        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
-        : [];
+    const normalizedIds = normalizeAccountPoolIds(ids);
     if (!normalizedIds.length) {
         return 0;
     }
@@ -5397,34 +5659,296 @@ async function markUnverifiedAccountCredentialsExported(ids = []) {
 }
 
 async function markUnverifiedAccountSub2apiResult(id, result = {}) {
-    const normalizedId = Number(id);
-    if (!Number.isInteger(normalizedId) || normalizedId <= 0) {
-        return 0;
+    if (!result?.success) {
+        return markAccountPoolSub2apiFailure('unverified_account_pool', id, result);
     }
-    const success = Boolean(result.success);
-    const accountId = String(result.accountId || result.account_id || '').trim().slice(0, 128);
-    const message = String(result.message || result.error || '').trim().slice(0, 4000);
-    const updateResult = await runExecute(
-        success
-            ? `UPDATE unverified_account_pool
-                  SET sub2api_submitted = 1,
-                      sub2api_submitted_at = CURRENT_TIMESTAMP,
-                      sub2api_account_id = ?,
-                      sub2api_last_error = '',
-                      sub2api_last_attempt_at = CURRENT_TIMESTAMP
-                WHERE id = ?`
-            : `UPDATE unverified_account_pool
-                  SET sub2api_submitted = 0,
-                      sub2api_last_error = ?,
-                      sub2api_last_attempt_at = CURRENT_TIMESTAMP
-                WHERE id = ?`,
-        [success ? accountId : message, normalizedId]
-    );
-    return Number(updateResult?.affectedRows || 0);
+    return moveUnverifiedAccountToSub2Pool(id, result);
 }
 
 async function listUnverifiedAccountSub2apiSubmittedExportRows(ids = [], options = {}) {
     return listSub2apiSubmittedAccountExportRows('unverified_account_pool', ids, options);
+}
+
+function normalizeSub2AccountMoveMetadata(input = {}) {
+    return {
+        accountId: String(input.accountId || input.account_id || '').trim().slice(0, 128),
+        groupIds: String(input.groupIds || input.group_ids || input.groupIdsText || input.group_ids_text || '').trim().slice(0, 255),
+        name: String(input.name || input.sub2apiName || input.sub2api_name || '').trim().slice(0, 255),
+        priority: Math.max(0, Math.min(1000000, Number(input.priority || input.sub2apiPriority || input.sub2api_priority || 0) || 0)),
+        concurrency: Math.max(0, Math.min(1000000, Number(input.concurrency || input.sub2apiConcurrency || input.sub2api_concurrency || 0) || 0)),
+        oauthMode: String(input.oauthMode || input.oauth_mode || '').trim().slice(0, 32),
+        phoneNumber: String(input.phone || input.phoneNumber || input.phone_number || '').trim().slice(0, 64),
+        proxySource: String(input.proxySource || input.proxy_source || '').trim().slice(0, 128),
+        proxyReused: input.proxyReused === true || input.proxyReusedInBatch === true || input.proxy_reused === true ? 1 : 0,
+        fingerprintId: String(input.fingerprintId || input.fingerprint_id || '').trim().slice(0, 128)
+    };
+}
+
+async function moveAccountPoolRowToSub2Pool(tableName, sourceType, id, metadata = {}) {
+    if (!['sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
+        throw new Error('invalid account pool table');
+    }
+    const normalizedId = Number(id);
+    if (!Number.isInteger(normalizedId) || normalizedId <= 0) {
+        return 0;
+    }
+    const meta = normalizeSub2AccountMoveMetadata(metadata);
+    return withTransaction(async (connection) => {
+        const rows = await runQuery(
+            `SELECT id, source_pool_email_id, email, password, mfa_link,
+                    usage_limit_type, usage_limit_marked, login_verified,
+                    source_registered_at, exported, exported_at
+               FROM ${tableName}
+              WHERE id = ?
+                AND is_active = 1
+              LIMIT 1
+              FOR UPDATE`,
+            [normalizedId],
+            { connection }
+        );
+        const row = rows[0] || null;
+        if (!row) {
+            return 0;
+        }
+        await runExecute(
+            `INSERT INTO sub2_account_pool (
+                 source_pool_type, source_account_id, source_pool_email_id,
+                 email, password, mfa_link, usage_limit_type, usage_limit_marked,
+                 login_verified, source_registered_at, sub2api_account_id,
+                 sub2api_submitted_at, sub2api_last_attempt_at,
+                 sub2api_group_ids, sub2api_name, sub2api_priority, sub2api_concurrency,
+                 oauth_mode, phone_number, proxy_source, proxy_reused, fingerprint_id,
+                 exported, exported_at, is_active
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+             ON DUPLICATE KEY UPDATE
+                 source_pool_type = VALUES(source_pool_type),
+                 source_account_id = VALUES(source_account_id),
+                 source_pool_email_id = VALUES(source_pool_email_id),
+                 password = VALUES(password),
+                 mfa_link = VALUES(mfa_link),
+                 usage_limit_type = VALUES(usage_limit_type),
+                 usage_limit_marked = VALUES(usage_limit_marked),
+                 login_verified = VALUES(login_verified),
+                 source_registered_at = COALESCE(VALUES(source_registered_at), sub2_account_pool.source_registered_at),
+                 sub2api_account_id = COALESCE(NULLIF(VALUES(sub2api_account_id), ''), sub2_account_pool.sub2api_account_id),
+                 sub2api_submitted_at = CURRENT_TIMESTAMP,
+                 sub2api_last_attempt_at = CURRENT_TIMESTAMP,
+                 sub2api_group_ids = VALUES(sub2api_group_ids),
+                 sub2api_name = VALUES(sub2api_name),
+                 sub2api_priority = VALUES(sub2api_priority),
+                 sub2api_concurrency = VALUES(sub2api_concurrency),
+                 oauth_mode = VALUES(oauth_mode),
+                 phone_number = VALUES(phone_number),
+                 proxy_source = VALUES(proxy_source),
+                 proxy_reused = VALUES(proxy_reused),
+                 fingerprint_id = VALUES(fingerprint_id),
+                 exported = COALESCE(sub2_account_pool.exported, VALUES(exported)),
+                 exported_at = COALESCE(sub2_account_pool.exported_at, VALUES(exported_at)),
+                 is_active = 1,
+                 updated_at = CURRENT_TIMESTAMP`,
+            [
+                sourceType,
+                row.id,
+                row.source_pool_email_id || null,
+                row.email || '',
+                String(row.password || '').slice(0, 255),
+                row.mfa_link || '',
+                row.usage_limit_type || '',
+                Number(row.usage_limit_marked || 0) === 1 ? 1 : 0,
+                Number(row.login_verified || 0) === 1 ? 1 : 0,
+                row.source_registered_at || null,
+                meta.accountId,
+                meta.groupIds,
+                meta.name,
+                meta.priority,
+                meta.concurrency,
+                meta.oauthMode,
+                meta.phoneNumber,
+                meta.proxySource,
+                meta.proxyReused,
+                meta.fingerprintId,
+                Number(row.exported || 0) === 1 ? 1 : 0,
+                row.exported_at || null
+            ],
+            { connection }
+        );
+        const updateResult = await runExecute(
+            `UPDATE ${tableName}
+                SET is_active = 0,
+                    sub2api_submitted = 1,
+                    sub2api_submitted_at = CURRENT_TIMESTAMP,
+                    sub2api_account_id = ?,
+                    sub2api_last_error = '',
+                    sub2api_last_attempt_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?`,
+            [meta.accountId, normalizedId],
+            { connection }
+        );
+        return Number(updateResult?.affectedRows || 0);
+    });
+}
+
+async function moveSubAccountToSub2Pool(id, metadata = {}) {
+    return moveAccountPoolRowToSub2Pool('sub_account_pool', 'sub', id, metadata);
+}
+
+async function moveUnverifiedAccountToSub2Pool(id, metadata = {}) {
+    return moveAccountPoolRowToSub2Pool('unverified_account_pool', 'unverified', id, metadata);
+}
+
+async function listSub2Accounts(options = {}) {
+    const query = buildAccountPoolListWhere('sap', { ...options, paginated: options.paginated !== false, isSub2Pool: true, hasSourceAccountId: true, hasSourcePoolType: true, hasSubmitColumns: false });
+    const rows = await runQuery(
+        `SELECT sap.id,
+                sap.source_pool_type,
+                sap.source_account_id,
+                sap.source_pool_email_id,
+                sap.email,
+                CASE WHEN LENGTH(TRIM(COALESCE(sap.password, ''))) > 0 THEN 1 ELSE 0 END AS has_password,
+                CASE WHEN LENGTH(TRIM(COALESCE(sap.mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mfa,
+                COALESCE(sap.usage_limit_type, '') AS usage_limit_type,
+                COALESCE(sap.usage_limit_marked, 0) AS usage_limit_marked,
+                COALESCE(sap.login_verified, 0) AS login_verified,
+                sap.source_registered_at,
+                COALESCE(sap.exported, 0) AS exported,
+                sap.exported_at,
+                1 AS sub2api_submitted,
+                sap.sub2api_submitted_at,
+                COALESCE(sap.sub2api_account_id, '') AS sub2api_account_id,
+                '' AS sub2api_last_error,
+                sap.sub2api_last_attempt_at,
+                COALESCE(sap.sub2api_group_ids, '') AS sub2api_group_ids,
+                COALESCE(sap.sub2api_name, '') AS sub2api_name,
+                COALESCE(sap.sub2api_priority, 0) AS sub2api_priority,
+                COALESCE(sap.sub2api_concurrency, 0) AS sub2api_concurrency,
+                COALESCE(sap.oauth_mode, '') AS oauth_mode,
+                COALESCE(sap.phone_number, '') AS phone_number,
+                COALESCE(sap.proxy_source, '') AS proxy_source,
+                COALESCE(sap.proxy_reused, 0) AS proxy_reused,
+                COALESCE(sap.fingerprint_id, '') AS fingerprint_id,
+                COALESCE(sap.is_active, 0) AS is_active,
+                sap.created_at,
+                sap.updated_at,
+                pe.email AS source_email
+           FROM sub2_account_pool sap
+           LEFT JOIN pool_emails pe ON pe.id = sap.source_pool_email_id
+          WHERE ${query.whereSql}
+          ORDER BY sap.sub2api_submitted_at DESC, sap.id ASC
+          LIMIT ? OFFSET ?`,
+        [...query.params, query.pageSize, query.offset]
+    );
+    const countRows = await runQuery(
+        `SELECT COUNT(*) AS total
+           FROM sub2_account_pool sap
+          WHERE ${query.whereSql}`,
+        query.params
+    );
+    const total = Number(countRows[0]?.total || 0);
+    const items = rows.map(mapAccountPoolListRow);
+    return {
+        items,
+        page: query.page,
+        pageSize: query.pageSize,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / query.pageSize)),
+        status: query.status,
+        keyword: query.keyword,
+        source: query.sourceType
+    };
+}
+
+async function listSub2AccountCredentialExportRows(ids = [], options = {}) {
+    const normalizedIds = normalizeAccountPoolIds(ids);
+    const exportAll = options.all === true || options.scope === 'all' || !normalizedIds.length && options.allowEmptyAll === true;
+    if (!normalizedIds.length && !exportAll) {
+        return [];
+    }
+    const query = buildAccountPoolListWhere('sap', {
+        ...options,
+        isSub2Pool: true,
+        hasSourceAccountId: true,
+        hasSourcePoolType: true,
+        hasSubmitColumns: false,
+        paginated: false,
+        page: 1,
+        pageSize: Math.max(1, Math.min(100000, Number(options.limit || 100000) || 100000))
+    });
+    const where = [query.whereSql, "LENGTH(TRIM(COALESCE(sap.password, ''))) > 0", "LENGTH(TRIM(COALESCE(sap.mfa_link, ''))) > 0"];
+    const params = [...query.params];
+    if (normalizedIds.length) {
+        where.push(`sap.id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
+    }
+    const rows = await runQuery(
+        `SELECT sap.id, sap.email, sap.password, sap.mfa_link,
+                sap.usage_limit_type, sap.usage_limit_marked, sap.login_verified,
+                sap.source_registered_at, sap.exported, sap.exported_at,
+                sap.sub2api_submitted_at, sap.sub2api_account_id,
+                sap.sub2api_last_attempt_at, sap.source_pool_type
+           FROM sub2_account_pool sap
+          WHERE ${where.join(' AND ')}
+          ORDER BY sap.sub2api_submitted_at DESC, sap.id ASC`,
+        params
+    );
+    return rows.map((row) => ({
+        id: row.id,
+        email: row.email || '',
+        password: row.password || '',
+        mfaLink: row.mfa_link || '',
+        usageLimitType: row.usage_limit_type || '',
+        usageLimitMarked: Number(row.usage_limit_marked || 0) === 1,
+        loginVerified: Number(row.login_verified || 0) === 1,
+        sourceRegisteredAt: row.source_registered_at,
+        exported: Number(row.exported || 0) === 1,
+        exportedAt: row.exported_at,
+        sub2apiSubmitted: true,
+        sub2apiSubmittedAt: row.sub2api_submitted_at,
+        sub2apiAccountId: row.sub2api_account_id || '',
+        sub2apiLastAttemptAt: row.sub2api_last_attempt_at,
+        sourcePoolType: row.source_pool_type || ''
+    }));
+}
+
+async function markSub2AccountsExported(ids = []) {
+    const normalizedIds = normalizeAccountPoolIds(ids);
+    if (!normalizedIds.length) {
+        return 0;
+    }
+    const result = await runExecute(
+        `UPDATE sub2_account_pool
+            SET exported = 1,
+                exported_at = CURRENT_TIMESTAMP
+          WHERE id IN (${normalizedIds.map(() => '?').join(', ')})`,
+        normalizedIds
+    );
+    return Number(result?.affectedRows || 0);
+}
+
+async function deleteSub2Accounts(ids = []) {
+    const normalizedIds = normalizeAccountPoolIds(ids);
+    if (!normalizedIds.length) {
+        return { requested: 0, matched: 0, deleted: 0 };
+    }
+    const rows = await runQuery(
+        `SELECT id
+           FROM sub2_account_pool
+          WHERE is_active = 1
+            AND id IN (${normalizedIds.map(() => '?').join(', ')})`,
+        normalizedIds
+    );
+    const rowIds = rows.map((row) => Number(row.id)).filter((id) => Number.isInteger(id) && id > 0);
+    if (!rowIds.length) {
+        return { requested: normalizedIds.length, matched: 0, deleted: 0 };
+    }
+    const result = await runExecute(
+        `UPDATE sub2_account_pool
+            SET is_active = 0,
+                updated_at = CURRENT_TIMESTAMP
+          WHERE id IN (${rowIds.map(() => '?').join(', ')})`,
+        rowIds
+    );
+    return { requested: normalizedIds.length, matched: rowIds.length, deleted: Number(result?.affectedRows || 0) };
 }
 
 
@@ -7116,6 +7640,19 @@ async function getLatestMotherBatchRegisterTask({ runningOnly = false } = {}) {
     return rows[0] || null;
 }
 
+
+async function getLatestSub2ApiSubmitTask({ runningOnly = false } = {}) {
+    const rows = await runQuery(
+        `SELECT job_key, status, message, progress, raw_output, cdk_code, phone, card_last4, updated_at
+         FROM task_logs
+         WHERE (token_preview = 'SUB2API_SUBMIT' OR cdk_code LIKE 'SUB2API_SUBMIT:%')
+           ${runningOnly ? "AND status = 'running'" : ''}
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 1`
+    );
+    return rows[0] || null;
+}
+
 async function listUpdateBlockingTasks(limit = 20) {
     const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
     const rows = await runQuery(
@@ -7295,6 +7832,7 @@ async function updateTaskLog(jobKey, { status, message, rawOutput, cdkCode, phon
         || normalizedCdkCode.startsWith('PRODUCT_STOCK_CTL:')
         || normalizedCdkCode.startsWith('PRODUCT_PROTOCOL:')
         || normalizedCdkCode.startsWith('PRODUCT_PROTOCOL_AUTO:')
+        || normalizedCdkCode.startsWith('SUB2API_SUBMIT:')
     ) ? 1 : 0;
     await runExecute(
         `UPDATE task_logs
@@ -8037,6 +8575,7 @@ module.exports = {
     markSubAccountCredentialsExported,
     markSubAccountSub2apiResult,
     listSubAccountSub2apiSubmittedExportRows,
+    moveSubAccountToSub2Pool,
     deleteSubAccounts,
     syncUnverifiedMotherAccountsToUnverifiedPool,
     listUnverifiedAccounts,
@@ -8044,6 +8583,11 @@ module.exports = {
     markUnverifiedAccountCredentialsExported,
     markUnverifiedAccountSub2apiResult,
     listUnverifiedAccountSub2apiSubmittedExportRows,
+    moveUnverifiedAccountToSub2Pool,
+    listSub2Accounts,
+    listSub2AccountCredentialExportRows,
+    markSub2AccountsExported,
+    deleteSub2Accounts,
     deleteUnverifiedAccounts,
     splitPoolEmails,
     deletePoolEmail,
@@ -8098,6 +8642,7 @@ module.exports = {
     flushTaskEventLogs,
     getTaskStatus,
     getLatestMotherBatchRegisterTask,
+    getLatestSub2ApiSubmitTask,
     listUpdateBlockingTasks,
     mutateTaskLogRawOutput,
     getRunningTaskByCdk,
