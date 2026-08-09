@@ -4174,112 +4174,141 @@ async function classifyPoolEmailText(text) {
     };
 }
 
-async function listPoolEmails() {
-    const rows = await runQuery(
-        `SELECT pe.id, pe.email,
-                CASE WHEN LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%' THEN 1 ELSE 0 END AS has_api_url,
-                CASE WHEN LENGTH(TRIM(pe.password)) > 0
-                       AND LOWER(TRIM(pe.password)) NOT LIKE 'http://%'
-                       AND LOWER(TRIM(pe.password)) NOT LIKE 'https://%'
-                     THEN 1 ELSE 0 END AS has_password,
-                CASE WHEN pe.refresh_token IS NOT NULL AND LENGTH(TRIM(pe.refresh_token)) > 0 THEN 1 ELSE 0 END AS has_oauth,
-                pe.registered, pe.registered_at, pe.product_success, pe.product_success_at,
-                COALESCE(pe.mother_registered, 0) AS mother_registered,
-                pe.mother_registered_at,
-                CASE WHEN LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0 THEN 1 ELSE 0 END AS has_mother_password,
-                CASE WHEN LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mother_mfa,
-                COALESCE(pe.mother_exported, 0) AS mother_exported,
-                pe.mother_exported_at,
-                COALESCE(pe.mother_login_verified, 0) AS mother_login_verified,
-                pe.mother_login_verified_at,
-                COALESCE(pe.codex_usage_limit_type, '') AS codex_usage_limit_type,
-                COALESCE(pe.codex_usage_limit_marked, 0) AS codex_usage_limit_marked,
-                pe.codex_usage_limit_checked_at,
-                COALESCE(pe.split_mother, 0) AS split_mother,
-                COALESCE(pe.split_child, 0) AS split_child,
-                pe.split_parent_id,
-                pe.split_parent_email,
-                COALESCE(pe.split_index, 0) AS split_index,
-                pe.split_created_at,
-                pe.in_use, pe.locked_at, pe.is_active, pe.created_at,
-                COALESCE(pe.pool_email_source, '') AS pool_email_source,
-                pe.pool_email_requested_at, pe.pool_email_expires_at,
-                COALESCE(pe.mother_register_fail_count, 0) AS mother_register_fail_count,
-                COALESCE(pe.mother_register_last_error, '') AS mother_register_last_error,
-                COALESCE(pe.mother_register_failure_code, '') AS mother_register_failure_code,
-                COALESCE(pe.mother_register_failure_en, '') AS mother_register_failure_en,
-                COALESCE(pe.mother_register_failure_zh, '') AS mother_register_failure_zh,
-                pe.mother_register_failed_at,
-                pe.mother_register_cooldown_until,
-                CASE WHEN pe.mother_register_cooldown_until IS NOT NULL
-                       AND pe.mother_register_cooldown_until > CURRENT_TIMESTAMP
-                     THEN 1 ELSE 0 END AS mother_register_cooling,
-                COALESCE(pe.no_promo, 0) AS no_promo,
-                pe.no_promo_at,
-                CASE WHEN pa.id IS NOT NULL THEN 1 ELSE 0 END AS has_plus
-         FROM pool_emails pe
-         LEFT JOIN product_assets pa
-           ON pa.email = pe.email
-          AND COALESCE(pa.plus_confirmed, 0) = 1
-         WHERE pe.is_active = 1
-           AND NOT EXISTS (
+function normalizePoolEmailListOptions(options = {}) {
+    const page = Math.max(1, Math.floor(Number(options.page || 1) || 1));
+    const pageSize = Math.max(1, Math.min(500, Math.floor(Number(options.pageSize || options.limit || 50) || 50)));
+    const keyword = String(options.keyword || options.search || '').trim().slice(0, 255);
+    const status = String(options.status || options.filter || 'all').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'all';
+    return { page, pageSize, keyword, status, offset: (page - 1) * pageSize };
+}
+
+function escapeSqlLike(value = '') {
+    return String(value || '').replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
+function buildPoolEmailListWhere(options = {}) {
+    const normalized = normalizePoolEmailListOptions(options);
+    const where = [
+        'pe.is_active = 1',
+        `NOT EXISTS (
                SELECT 1
                  FROM sub_account_pool sap
                 WHERE sap.is_active = 1
                   AND sap.source_pool_email_id = pe.id
                 LIMIT 1
-           )
-           AND NOT EXISTS (
+           )`,
+        `NOT EXISTS (
                SELECT 1
                  FROM sub_account_pool sap_email
                 WHERE sap_email.is_active = 1
                   AND sap_email.email = pe.email
                 LIMIT 1
-           )
-           AND NOT EXISTS (
+           )`,
+        `NOT EXISTS (
                SELECT 1
                  FROM mother_account_pool mapool
                 WHERE mapool.is_active = 1
                   AND mapool.source_pool_email_id = pe.id
                 LIMIT 1
-           )
-           AND NOT EXISTS (
+           )`,
+        `NOT EXISTS (
                SELECT 1
                  FROM mother_account_pool mapool_email
                 WHERE mapool_email.is_active = 1
                   AND mapool_email.email = pe.email
                 LIMIT 1
-           )
-         ORDER BY pe.id ASC`
-    );
-    const splitRows = await runQuery(
-        `SELECT parent_id, COUNT(DISTINCT child_id) AS child_count
-           FROM (
-                SELECT child.id AS child_id,
-                       child.split_parent_id AS parent_id
-                  FROM pool_emails child
-                 WHERE child.is_active = 1
-                   AND child.split_child = 1
-                   AND child.split_parent_id IS NOT NULL
-                UNION ALL
-                SELECT child.id AS child_id,
-                       parent.id AS parent_id
-                  FROM pool_emails child
-                  JOIN pool_emails parent
-                    ON parent.email = child.split_parent_email
-                 WHERE child.is_active = 1
-                   AND child.split_child = 1
-                   AND child.split_parent_email IS NOT NULL
-                   AND child.split_parent_email <> ''
-           ) split_map
-          WHERE parent_id IS NOT NULL
-          GROUP BY parent_id`
-    );
-    const splitChildCountByParentId = new Map(splitRows.map((row) => [
-        Number(row.parent_id),
-        Number(row.child_count || 0)
-    ]));
+           )`
+    ];
+    const params = [];
+    if (normalized.keyword) {
+        const like = `%${escapeSqlLike(normalized.keyword)}%`;
+        where.push('(pe.email LIKE ? OR CAST(pe.id AS CHAR) = ?)');
+        params.push(like, normalized.keyword);
+    }
 
+    const apiUrlSql = "(LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%')";
+    const passwordSql = `(LENGTH(TRIM(pe.password)) > 0
+                       AND LOWER(TRIM(pe.password)) NOT LIKE 'http://%'
+                       AND LOWER(TRIM(pe.password)) NOT LIKE 'https://%')`;
+    const oauthSql = '(pe.refresh_token IS NOT NULL AND LENGTH(TRIM(pe.refresh_token)) > 0)';
+    const coolingSql = '(pe.mother_register_cooldown_until IS NOT NULL AND pe.mother_register_cooldown_until > CURRENT_TIMESTAMP)';
+    const failureSql = poolEmailRegistrationFailedSql('pe');
+    switch (normalized.status) {
+        case 'available':
+        case 'fresh':
+            where.push(poolEmailFreshRegistrationSql('pe'));
+            break;
+        case 'unregistered':
+            where.push('COALESCE(pe.registered, 0) = 0');
+            where.push('COALESCE(pe.mother_registered, 0) = 0');
+            where.push('COALESCE(pe.product_success, 0) = 0');
+            break;
+        case 'registered':
+            where.push('(COALESCE(pe.registered, 0) = 1 OR COALESCE(pe.mother_registered, 0) = 1)');
+            break;
+        case 'mother_registered':
+        case 'mother':
+            where.push('COALESCE(pe.mother_registered, 0) = 1');
+            break;
+        case 'unverified':
+            where.push('COALESCE(pe.mother_registered, 0) = 1');
+            where.push('COALESCE(pe.mother_login_verified, 0) = 0');
+            where.push("LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0");
+            where.push("LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0");
+            break;
+        case 'verified':
+            where.push('COALESCE(pe.mother_login_verified, 0) = 1');
+            break;
+        case 'failed':
+            where.push(`(${failureSql})`);
+            break;
+        case 'cooling':
+            where.push(coolingSql);
+            break;
+        case 'api':
+        case 'api_url':
+            where.push(apiUrlSql);
+            break;
+        case 'oauth':
+        case 'oauth2':
+            where.push(oauthSql);
+            break;
+        case 'password':
+            where.push(passwordSql);
+            break;
+        case 'smsbower':
+            where.push("LOWER(COALESCE(pe.pool_email_source, '')) = 'smsbower'");
+            break;
+        case 'gmailnator':
+            where.push("LOWER(COALESCE(pe.pool_email_source, '')) = 'gmailnator'");
+            break;
+        case 'mail_gateway':
+        case 'gateway':
+            where.push("LOWER(COALESCE(pe.pool_email_source, '')) = 'mail_gateway'");
+            break;
+        case 'exported':
+            where.push('COALESCE(pe.mother_exported, 0) = 1');
+            break;
+        case 'plus':
+            where.push(`EXISTS (
+                SELECT 1
+                  FROM product_assets pa_filter
+                 WHERE pa_filter.email = pe.email
+                   AND COALESCE(pa_filter.plus_confirmed, 0) = 1
+                 LIMIT 1
+            )`);
+            break;
+        case 'no_promo':
+            where.push('COALESCE(pe.no_promo, 0) = 1');
+            break;
+        case 'all':
+        default:
+            break;
+    }
+    return { ...normalized, whereSql: where.join('\n           AND '), params };
+}
+
+function normalizePoolEmailRows(rows = [], splitChildCountByParentId = new Map()) {
     return rows.map((row) => {
         const motherRegisterFailCount = Number(row.mother_register_fail_count || 0);
         const noPromo = Number(row.no_promo || 0) === 1;
@@ -4348,6 +4377,123 @@ async function listPoolEmails() {
             created_at: row.created_at
         };
     });
+}
+
+async function getPoolEmailSplitChildCountsForRows(rows = []) {
+    const ids = Array.from(new Set((Array.isArray(rows) ? rows : [])
+        .map((row) => Number(row.id || 0))
+        .filter((id) => Number.isInteger(id) && id > 0)));
+    if (!ids.length) {
+        return new Map();
+    }
+    const splitRows = await runQuery(
+        `SELECT parent_id, COUNT(DISTINCT child_id) AS child_count
+           FROM (
+                SELECT child.id AS child_id,
+                       child.split_parent_id AS parent_id
+                  FROM pool_emails child
+                 WHERE child.is_active = 1
+                   AND child.split_child = 1
+                   AND child.split_parent_id IN (${ids.map(() => '?').join(', ')})
+                UNION ALL
+                SELECT child.id AS child_id,
+                       parent.id AS parent_id
+                  FROM pool_emails child
+                  JOIN pool_emails parent
+                    ON parent.email = child.split_parent_email
+                 WHERE child.is_active = 1
+                   AND child.split_child = 1
+                   AND parent.id IN (${ids.map(() => '?').join(', ')})
+                   AND child.split_parent_email IS NOT NULL
+                   AND child.split_parent_email <> ''
+           ) split_map
+          WHERE parent_id IS NOT NULL
+          GROUP BY parent_id`,
+        [...ids, ...ids]
+    );
+    return new Map(splitRows.map((row) => [
+        Number(row.parent_id),
+        Number(row.child_count || 0)
+    ]));
+}
+
+async function listPoolEmails(options = {}) {
+    const query = buildPoolEmailListWhere(options);
+    const rows = await runQuery(
+        `SELECT pe.id, pe.email,
+                CASE WHEN LOWER(TRIM(pe.password)) LIKE 'http://%' OR LOWER(TRIM(pe.password)) LIKE 'https://%' THEN 1 ELSE 0 END AS has_api_url,
+                CASE WHEN LENGTH(TRIM(pe.password)) > 0
+                       AND LOWER(TRIM(pe.password)) NOT LIKE 'http://%'
+                       AND LOWER(TRIM(pe.password)) NOT LIKE 'https://%'
+                     THEN 1 ELSE 0 END AS has_password,
+                CASE WHEN pe.refresh_token IS NOT NULL AND LENGTH(TRIM(pe.refresh_token)) > 0 THEN 1 ELSE 0 END AS has_oauth,
+                pe.registered, pe.registered_at, pe.product_success, pe.product_success_at,
+                COALESCE(pe.mother_registered, 0) AS mother_registered,
+                pe.mother_registered_at,
+                CASE WHEN LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0 THEN 1 ELSE 0 END AS has_mother_password,
+                CASE WHEN LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0 THEN 1 ELSE 0 END AS has_mother_mfa,
+                COALESCE(pe.mother_exported, 0) AS mother_exported,
+                pe.mother_exported_at,
+                COALESCE(pe.mother_login_verified, 0) AS mother_login_verified,
+                pe.mother_login_verified_at,
+                COALESCE(pe.codex_usage_limit_type, '') AS codex_usage_limit_type,
+                COALESCE(pe.codex_usage_limit_marked, 0) AS codex_usage_limit_marked,
+                pe.codex_usage_limit_checked_at,
+                COALESCE(pe.split_mother, 0) AS split_mother,
+                COALESCE(pe.split_child, 0) AS split_child,
+                pe.split_parent_id,
+                pe.split_parent_email,
+                COALESCE(pe.split_index, 0) AS split_index,
+                pe.split_created_at,
+                pe.in_use, pe.locked_at, pe.is_active, pe.created_at,
+                COALESCE(pe.pool_email_source, '') AS pool_email_source,
+                pe.pool_email_requested_at, pe.pool_email_expires_at,
+                COALESCE(pe.mother_register_fail_count, 0) AS mother_register_fail_count,
+                COALESCE(pe.mother_register_last_error, '') AS mother_register_last_error,
+                COALESCE(pe.mother_register_failure_code, '') AS mother_register_failure_code,
+                COALESCE(pe.mother_register_failure_en, '') AS mother_register_failure_en,
+                COALESCE(pe.mother_register_failure_zh, '') AS mother_register_failure_zh,
+                pe.mother_register_failed_at,
+                pe.mother_register_cooldown_until,
+                CASE WHEN pe.mother_register_cooldown_until IS NOT NULL
+                       AND pe.mother_register_cooldown_until > CURRENT_TIMESTAMP
+                     THEN 1 ELSE 0 END AS mother_register_cooling,
+                COALESCE(pe.no_promo, 0) AS no_promo,
+                pe.no_promo_at,
+                CASE WHEN EXISTS (
+                    SELECT 1
+                      FROM product_assets pa
+                     WHERE pa.email = pe.email
+                       AND COALESCE(pa.plus_confirmed, 0) = 1
+                     LIMIT 1
+                ) THEN 1 ELSE 0 END AS has_plus
+         FROM pool_emails pe
+         WHERE ${query.whereSql}
+         ORDER BY pe.id ASC
+         LIMIT ? OFFSET ?`,
+        [...query.params, query.pageSize, query.offset]
+    );
+    const countRows = await runQuery(
+        `SELECT COUNT(*) AS total
+           FROM pool_emails pe
+          WHERE ${query.whereSql}`,
+        query.params
+    );
+    const total = Number(countRows[0]?.total || 0);
+    const splitChildCountByParentId = await getPoolEmailSplitChildCountsForRows(rows);
+    const items = normalizePoolEmailRows(rows, splitChildCountByParentId);
+    if (options && (options.paginated || Object.prototype.hasOwnProperty.call(options, 'page') || Object.prototype.hasOwnProperty.call(options, 'pageSize') || Object.prototype.hasOwnProperty.call(options, 'keyword') || Object.prototype.hasOwnProperty.call(options, 'status'))) {
+        return {
+            items,
+            page: query.page,
+            pageSize: query.pageSize,
+            total,
+            totalPages: Math.max(1, Math.ceil(total / query.pageSize)),
+            status: query.status,
+            keyword: query.keyword
+        };
+    }
+    return items;
 }
 
 async function getPoolEmailCredentials(id) {
@@ -5089,6 +5235,60 @@ async function markSubAccountSub2apiResult(id, result = {}) {
     return Number(updateResult?.affectedRows || 0);
 }
 
+async function listSub2apiSubmittedAccountExportRows(tableName, ids = [], options = {}) {
+    if (!['sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
+        throw new Error('invalid sub2api export account pool table');
+    }
+    const normalizedIds = Array.isArray(ids)
+        ? Array.from(new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+        : [];
+    if (!normalizedIds.length && !options.all) {
+        return [];
+    }
+    const where = [
+        'is_active = 1',
+        'COALESCE(sub2api_submitted, 0) = 1',
+        "LENGTH(TRIM(COALESCE(password, ''))) > 0",
+        "LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0"
+    ];
+    const params = [];
+    if (normalizedIds.length) {
+        where.push(`id IN (${normalizedIds.map(() => '?').join(', ')})`);
+        params.push(...normalizedIds);
+    }
+    const rows = await runQuery(
+        `SELECT id, email, password, mfa_link,
+                usage_limit_type, usage_limit_marked, login_verified,
+                source_registered_at, exported, exported_at,
+                sub2api_submitted, sub2api_submitted_at, sub2api_account_id,
+                sub2api_last_attempt_at
+           FROM ${tableName}
+          WHERE ${where.join(' AND ')}
+          ORDER BY sub2api_submitted_at DESC, id ASC`,
+        params
+    );
+    return rows.map((row) => ({
+        id: row.id,
+        email: row.email || '',
+        password: row.password || '',
+        mfaLink: row.mfa_link || '',
+        usageLimitType: row.usage_limit_type || '',
+        usageLimitMarked: Number(row.usage_limit_marked || 0) === 1,
+        loginVerified: Number(row.login_verified || 0) === 1,
+        sourceRegisteredAt: row.source_registered_at,
+        exported: Number(row.exported || 0) === 1,
+        exportedAt: row.exported_at,
+        sub2apiSubmitted: Number(row.sub2api_submitted || 0) === 1,
+        sub2apiSubmittedAt: row.sub2api_submitted_at,
+        sub2apiAccountId: row.sub2api_account_id || '',
+        sub2apiLastAttemptAt: row.sub2api_last_attempt_at
+    }));
+}
+
+async function listSubAccountSub2apiSubmittedExportRows(ids = [], options = {}) {
+    return listSub2apiSubmittedAccountExportRows('sub_account_pool', ids, options);
+}
+
 async function listUnverifiedAccounts() {
     await syncUnverifiedMotherAccountsToUnverifiedPool();
     const rows = await runQuery(
@@ -5221,6 +5421,10 @@ async function markUnverifiedAccountSub2apiResult(id, result = {}) {
         [success ? accountId : message, normalizedId]
     );
     return Number(updateResult?.affectedRows || 0);
+}
+
+async function listUnverifiedAccountSub2apiSubmittedExportRows(ids = [], options = {}) {
+    return listSub2apiSubmittedAccountExportRows('unverified_account_pool', ids, options);
 }
 
 
@@ -7832,12 +8036,14 @@ module.exports = {
     listSubAccountCredentialExportRows,
     markSubAccountCredentialsExported,
     markSubAccountSub2apiResult,
+    listSubAccountSub2apiSubmittedExportRows,
     deleteSubAccounts,
     syncUnverifiedMotherAccountsToUnverifiedPool,
     listUnverifiedAccounts,
     listUnverifiedAccountCredentialExportRows,
     markUnverifiedAccountCredentialsExported,
     markUnverifiedAccountSub2apiResult,
+    listUnverifiedAccountSub2apiSubmittedExportRows,
     deleteUnverifiedAccounts,
     splitPoolEmails,
     deletePoolEmail,

@@ -3463,7 +3463,35 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <option value="10" selected>10</option>
                                 <option value="20">20</option>
                                 <option value="50">50</option>
+                                <option value="100">100</option>
+                                <option value="200">200</option>
                             </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            状态
+                            <select id="pool_emails_status_filter" class="asset-input" style="width:150px; padding:8px 10px;" onchange="applyPoolEmailStatusFilter()">
+                                <option value="all" selected>全部</option>
+                                <option value="available">可注册</option>
+                                <option value="unregistered">未注册</option>
+                                <option value="registered">已注册</option>
+                                <option value="mother_registered">母号完成</option>
+                                <option value="unverified">未验登</option>
+                                <option value="verified">已验登</option>
+                                <option value="failed">失败</option>
+                                <option value="cooling">冷却中</option>
+                                <option value="api">API邮箱</option>
+                                <option value="oauth">OAuth邮箱</option>
+                                <option value="smsbower">SMSBower</option>
+                                <option value="gmailnator">Gmailnator</option>
+                                <option value="mail_gateway">封装API</option>
+                                <option value="exported">已导出</option>
+                                <option value="plus">已开通Plus</option>
+                                <option value="no_promo">无优惠</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            搜索
+                            <input type="search" id="pool_emails_search" class="asset-input" placeholder="邮箱 / ID" style="width:180px; padding:8px 10px;" oninput="schedulePoolEmailSearch()">
                         </label>
                         <button type="button" class="btn btn-success" onclick="togglePageSelection('pool_emails')">
                             <i data-lucide="check-square"></i>
@@ -3667,6 +3695,14 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                             <i data-lucide="download"></i>
                             导出选中邮箱--密码--MFA
                         </button>
+                        <button type="button" class="btn btn-success" onclick="exportSelectedUnverifiedSub2Submitted(this)" title="只导出选中项里已成功提交 Sub2API 的账号，格式：邮箱--密码--MFA--sub2_account_id--提交时间">
+                            <i data-lucide="file-down"></i>
+                            导出选中已提交Sub2
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportAllUnverifiedSub2Submitted(this)" title="导出未验登号池里全部已成功提交 Sub2API 的账号">
+                            <i data-lucide="archive"></i>
+                            导出全部已提交Sub2
+                        </button>
                         <button type="button" class="btn btn-delete" onclick="deleteSelectedUnverifiedAccounts(this)">
                             <i data-lucide="trash-2"></i>
                             删除选中
@@ -3796,6 +3832,14 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         <button type="button" class="btn btn-success" onclick="exportSubAccountCredentials(this)">
                             <i data-lucide="download"></i>
                             导出选中邮箱--密码--MFA
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportSelectedSub2SubmittedSubAccounts(this)" title="只导出选中项里已成功提交 Sub2API 的账号，格式：邮箱--密码--MFA--sub2_account_id--提交时间">
+                            <i data-lucide="file-down"></i>
+                            导出选中已提交Sub2
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportAllSub2SubmittedSubAccounts(this)" title="导出子号号池里全部已成功提交 Sub2API 的账号">
+                            <i data-lucide="archive"></i>
+                            导出全部已提交Sub2
                         </button>
                         <button type="button" class="btn btn-delete" onclick="deleteSelectedSubAccounts(this)">
                             <i data-lucide="trash-2"></i>
@@ -4239,6 +4283,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         let cdkPool = [];
         let productPool = [];
         let poolEmailsList = [];
+        let poolEmailSearchTimer = null;
+        const poolEmailPageMeta = {
+            total: 0,
+            totalPages: 1,
+            keyword: '',
+            status: 'all'
+        };
         let motherAccountsList = [];
         let unverifiedAccountsList = [];
         let subAccountsList = [];
@@ -4949,9 +5000,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         function changePage(stateKey, nextPage) {
             paginationState[stateKey].page = nextPage;
+            if (stateKey === 'pool_emails') {
+                loadPoolEmails(false).catch(() => { });
+                return;
+            }
             if (stateKey === 'phone_pool') renderPhoneTable();
             if (stateKey === 'card_pool') renderCardTable();
-            if (stateKey === 'pool_emails') renderPoolEmailsTable();
             if (stateKey === 'mother_accounts') renderMotherAccountsTable();
             if (stateKey === 'unverified_accounts') renderUnverifiedAccountsTable();
             if (stateKey === 'sub_accounts') renderSubAccountsTable();
@@ -4962,9 +5016,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         function changePoolEmailPageSize(value) {
             const nextSize = Number(value);
-            paginationState.pool_emails.pageSize = [10, 20, 50].includes(nextSize) ? nextSize : 10;
+            paginationState.pool_emails.pageSize = [10, 20, 50, 100, 200].includes(nextSize) ? nextSize : 50;
             paginationState.pool_emails.page = 1;
-            renderPoolEmailsTable();
+            loadPoolEmails(false).catch(() => { });
         }
 
         function changeMotherAccountPageSize(value) {
@@ -5010,6 +5064,19 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         }
 
         function togglePageSelection(type) {
+            if (type === 'pool_emails') {
+                const keys = poolEmailsList.map((item) => getItemKey(type, item)).filter(Boolean);
+                const shouldSelect = keys.some((key) => !selectedItems[type].has(key));
+                keys.forEach((key) => {
+                    if (shouldSelect) {
+                        selectedItems[type].add(key);
+                    } else {
+                        selectedItems[type].delete(key);
+                    }
+                });
+                renderPoolEmailsTable();
+                return;
+            }
             const pageData = getPageItems(getFilteredItems(type), type);
             const keys = pageData.items.map((item) => getItemKey(type, item)).filter(Boolean);
             const shouldSelect = keys.some((key) => !selectedItems[type].has(key));
@@ -6184,7 +6251,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 if (hint) {
                     hint.style.display = 'block';
                 }
-                renderPagination('pool_emails_pagination', 'pool_emails', 0);
+                renderPagination('pool_emails_pagination', 'pool_emails', Number(poolEmailPageMeta.total || 0));
                 lucide.createIcons();
                 return;
             }
@@ -6196,7 +6263,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 pageSizeSelect.value = String(paginationState.pool_emails.pageSize);
             }
 
-            const pageData = getPageItems(poolEmailsList, 'pool_emails');
+            const pageItems = poolEmailsList;
             const nowTs = Date.now();
             const formatPoolEmailDate = (value) => {
                 const date = value instanceof Date ? value : new Date(value);
@@ -6205,7 +6272,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 }
                 return date.toLocaleString('zh-CN', { hour12: false });
             };
-            tbody.innerHTML = pageData.items.map((row) => {
+            tbody.innerHTML = pageItems.map((row) => {
                 const id = Number(row.id);
                 const key = String(id || '');
                 const checked = selectedItems.pool_emails.has(key) ? 'checked' : '';
@@ -6348,26 +6415,63 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </td>
                 </tr>`;
             }).join('');
-            renderPagination('pool_emails_pagination', 'pool_emails', pageData.total);
+            renderPagination('pool_emails_pagination', 'pool_emails', Number(poolEmailPageMeta.total || pageItems.length || 0));
             lucide.createIcons();
+        }
+
+        function readPoolEmailListQuery() {
+            const status = String(document.getElementById('pool_emails_status_filter')?.value || 'all').trim().toLowerCase() || 'all';
+            const keyword = String(document.getElementById('pool_emails_search')?.value || '').trim();
+            return { status, keyword };
+        }
+
+        function applyPoolEmailStatusFilter() {
+            paginationState.pool_emails.page = 1;
+            loadPoolEmails(false).catch(() => { });
+        }
+
+        function schedulePoolEmailSearch() {
+            clearTimeout(poolEmailSearchTimer);
+            poolEmailSearchTimer = setTimeout(() => {
+                paginationState.pool_emails.page = 1;
+                loadPoolEmails(false).catch(() => { });
+            }, 300);
         }
 
         async function loadPoolEmails(showToast = false) {
             try {
-                const res = await authFetch('/api/admin/pool-emails');
+                if (showToast) {
+                    paginationState.pool_emails.page = 1;
+                }
+                const query = readPoolEmailListQuery();
+                const params = new URLSearchParams({
+                    page: String(Math.max(1, Number(paginationState.pool_emails.page || 1) || 1)),
+                    pageSize: String(Math.max(1, Number(paginationState.pool_emails.pageSize || 50) || 50)),
+                    status: query.status,
+                    keyword: query.keyword
+                });
+                const res = await authFetch(`/api/admin/pool-emails?${params.toString()}`);
                 const data = await res.json();
                 if (!res.ok) {
                     throw new Error(data.message || '加载邮箱列表失败');
                 }
                 poolEmailsList = Array.isArray(data.items) ? data.items : [];
                 pruneSelection('pool_emails', poolEmailsList);
-                if (showToast) {
-                    paginationState.pool_emails.page = 1;
+                paginationState.pool_emails.page = Math.max(1, Number(data.page || paginationState.pool_emails.page || 1) || 1);
+                paginationState.pool_emails.pageSize = Math.max(1, Number(data.pageSize || paginationState.pool_emails.pageSize || 50) || 50);
+                poolEmailPageMeta.total = Math.max(0, Number(data.total || poolEmailsList.length) || 0);
+                poolEmailPageMeta.totalPages = Math.max(1, Number(data.totalPages || Math.ceil(poolEmailPageMeta.total / paginationState.pool_emails.pageSize) || 1));
+                poolEmailPageMeta.keyword = String(data.keyword ?? query.keyword ?? '');
+                poolEmailPageMeta.status = String(data.status ?? query.status ?? 'all');
+                if (!poolEmailsList.length && poolEmailPageMeta.total > 0 && paginationState.pool_emails.page > poolEmailPageMeta.totalPages) {
+                    paginationState.pool_emails.page = poolEmailPageMeta.totalPages;
+                    await loadPoolEmails(false);
+                    return;
                 }
                 renderPoolEmailsTable();
                 if (showToast) {
                     const deleted = Number(data.expiredSmsbowerDeleted || 0);
-                    showMessage(deleted > 0 ? `邮箱列表已刷新，已自动删除 ${deleted} 个过期 SMSBower 邮箱` : '邮箱列表已刷新', 'success');
+                    showMessage(deleted > 0 ? `邮箱列表已刷新，共 ${poolEmailPageMeta.total} 条，已自动删除 ${deleted} 个过期 SMSBower 邮箱` : `邮箱列表已刷新，共 ${poolEmailPageMeta.total} 条`, 'success');
                 }
             } catch (error) {
                 showMessage(error.message || '加载邮箱列表失败', 'error');
@@ -6451,7 +6555,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         }
 
         async function clearPoolEmails() {
-            const count = poolEmailsList.length;
+            const count = Number(poolEmailPageMeta.total || poolEmailsList.length || 0);
             const ok = await showAdminConfirm(
                 count > 0
                     ? `确定清空邮箱池里的 ${count} 条邮箱记录吗？这个操作不可恢复。`
@@ -6469,6 +6573,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     throw new Error(data.message || '清空邮箱池失败');
                 }
                 poolEmailsList = [];
+                poolEmailPageMeta.total = 0;
+                poolEmailPageMeta.totalPages = 1;
                 selectedItems.pool_emails.clear();
                 paginationState.pool_emails.page = 1;
                 renderPoolEmailsTable();
@@ -8017,6 +8123,71 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
         }
 
+        async function exportSub2SubmittedAccountRows({
+            endpoint,
+            selectedKey,
+            scope = 'selected',
+            label = '账号',
+            reload
+        } = {}, btn = null) {
+            const exportAll = scope === 'all';
+            const selectedIds = Array.from(selectedItems[selectedKey] || []);
+            if (!exportAll && !selectedIds.length) {
+                showMessage(`请先勾选要导出的已提交 Sub2 ${label}`, 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 导出中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch(endpoint, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(exportAll ? { all: true } : { ids: selectedIds })
+                });
+                if (!res.ok) {
+                    let message = `导出已提交 Sub2 ${label}失败`;
+                    try {
+                        const data = await res.json();
+                        message = data.message || message;
+                    } catch (_) { }
+                    throw new Error(message);
+                }
+                const blob = await res.blob();
+                const disposition = res.headers.get('Content-Disposition') || '';
+                const match = disposition.match(/filename=([^;]+)/i);
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `${label}已提交Sub2_${Date.now()}.txt`;
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
+                const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
+                if (!exportAll) {
+                    selectedIds.forEach((id) => selectedItems[selectedKey]?.delete(String(id)));
+                }
+                if (typeof reload === 'function') {
+                    await reload(false);
+                }
+                showMessage(`已导出 ${exportedCount || 0} 个已提交 Sub2 ${label}${skippedCount ? `，跳过 ${skippedCount} 个未提交/不可导出的选中账号` : ''}`, 'success');
+            } catch (error) {
+                showMessage(error.message || `导出已提交 Sub2 ${label}失败`, 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
         function renderUnverifiedAccountsTable() {
             const tbody = document.getElementById('unverified_accounts_body');
             const hint = document.getElementById('unverified_accounts_empty_hint');
@@ -8166,6 +8337,26 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     lucide.createIcons();
                 }
             }
+        }
+
+        async function exportSelectedUnverifiedSub2Submitted(btn = null) {
+            return exportSub2SubmittedAccountRows({
+                endpoint: '/api/admin/unverified-accounts/sub2api-export',
+                selectedKey: 'unverified_accounts',
+                scope: 'selected',
+                label: '未验登账号',
+                reload: loadUnverifiedAccounts
+            }, btn);
+        }
+
+        async function exportAllUnverifiedSub2Submitted(btn = null) {
+            return exportSub2SubmittedAccountRows({
+                endpoint: '/api/admin/unverified-accounts/sub2api-export',
+                selectedKey: 'unverified_accounts',
+                scope: 'all',
+                label: '未验登账号',
+                reload: loadUnverifiedAccounts
+            }, btn);
         }
 
         async function deleteSelectedUnverifiedAccounts(btn = null) {
@@ -8413,6 +8604,26 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     lucide.createIcons();
                 }
             }
+        }
+
+        async function exportSelectedSub2SubmittedSubAccounts(btn = null) {
+            return exportSub2SubmittedAccountRows({
+                endpoint: '/api/admin/sub-accounts/sub2api-export',
+                selectedKey: 'sub_accounts',
+                scope: 'selected',
+                label: '子号',
+                reload: loadSubAccounts
+            }, btn);
+        }
+
+        async function exportAllSub2SubmittedSubAccounts(btn = null) {
+            return exportSub2SubmittedAccountRows({
+                endpoint: '/api/admin/sub-accounts/sub2api-export',
+                selectedKey: 'sub_accounts',
+                scope: 'all',
+                label: '子号',
+                reload: loadSubAccounts
+            }, btn);
         }
 
         async function deleteSelectedSubAccounts(btn = null) {

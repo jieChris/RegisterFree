@@ -6266,8 +6266,28 @@ app.get('/api/admin/pool-emails', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
         const expiredCleanup = await store.cleanupExpiredSmsbowerPoolEmails().catch(() => ({ deleted: 0 }));
-        const items = await store.listPoolEmails();
-        res.json({ success: true, items, expiredSmsbowerDeleted: Number(expiredCleanup?.deleted || 0) });
+        const page = Math.max(1, Math.floor(Number(req.query.page || 1) || 1));
+        const pageSize = Math.max(1, Math.min(500, Math.floor(Number(req.query.pageSize || req.query.limit || 50) || 50)));
+        const keyword = String(req.query.keyword || req.query.search || '').trim();
+        const status = String(req.query.status || req.query.filter || 'all').trim().toLowerCase();
+        const result = await store.listPoolEmails({
+            paginated: true,
+            page,
+            pageSize,
+            keyword,
+            status
+        });
+        res.json({
+            success: true,
+            items: Array.isArray(result?.items) ? result.items : [],
+            page: Number(result?.page || page),
+            pageSize: Number(result?.pageSize || pageSize),
+            total: Number(result?.total || 0),
+            totalPages: Number(result?.totalPages || 1),
+            keyword: result?.keyword || keyword,
+            status: result?.status || status || 'all',
+            expiredSmsbowerDeleted: Number(expiredCleanup?.deleted || 0)
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -9050,6 +9070,62 @@ app.post('/api/admin/sub-accounts/export', authenticateAdmin, async (req, res) =
     }
 });
 
+function formatSub2SubmittedExportDate(value) {
+    if (!value) return '';
+    const date = value instanceof Date ? value : new Date(value);
+    if (!Number.isFinite(date.getTime())) {
+        return String(value || '').replace('T', ' ').slice(0, 19);
+    }
+    return date.toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function sendSub2SubmittedAccountExport(res, rows = [], { requestedCount = 0, label = '账号' } = {}) {
+    const lines = rows.map((row) => [
+        row.email,
+        row.password,
+        row.mfaLink,
+        row.sub2apiAccountId || '',
+        formatSub2SubmittedExportDate(row.sub2apiSubmittedAt || row.sub2apiLastAttemptAt)
+    ].join('--'));
+    const fileName = `${label}已提交Sub2_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
+    const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
+    res.setHeader('X-PPlus-Exported-Count', String(rows.length));
+    res.setHeader('X-PPlus-Requested-Count', String(requestedCount || rows.length));
+    res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, Number(requestedCount || rows.length) - rows.length)));
+    res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(fileBuffer);
+}
+
+app.post('/api/admin/sub-accounts/sub2api-export', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        const exportAll = req.body?.all === true || String(req.body?.scope || '').trim().toLowerCase() === 'all';
+        if (!ids.length && !exportAll) {
+            return res.status(400).json({
+                success: false,
+                message: '请先勾选要导出的已提交 Sub2 子号，或选择导出全部已提交'
+            });
+        }
+        const rows = await store.listSubAccountSub2apiSubmittedExportRows(ids, { all: exportAll });
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: '没有可导出的已提交 Sub2 子号'
+            });
+        }
+        sendSub2SubmittedAccountExport(res, rows, {
+            requestedCount: exportAll ? rows.length : ids.length,
+            label: '子号'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
 app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
@@ -9481,6 +9557,35 @@ app.post('/api/admin/unverified-accounts/export', authenticateAdmin, async (req,
         res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.send(fileBuffer);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/unverified-accounts/sub2api-export', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        const exportAll = req.body?.all === true || String(req.body?.scope || '').trim().toLowerCase() === 'all';
+        if (!ids.length && !exportAll) {
+            return res.status(400).json({
+                success: false,
+                message: '请先勾选要导出的已提交 Sub2 未验登账号，或选择导出全部已提交'
+            });
+        }
+        const rows = await store.listUnverifiedAccountSub2apiSubmittedExportRows(ids, { all: exportAll });
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: '没有可导出的已提交 Sub2 未验登账号'
+            });
+        }
+        sendSub2SubmittedAccountExport(res, rows, {
+            requestedCount: exportAll ? rows.length : ids.length,
+            label: '未验登'
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
