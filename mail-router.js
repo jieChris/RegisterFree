@@ -500,6 +500,7 @@ class MailRouter {
         this.gmailAccessToken = '';
         this.gmailAccessTokenExpiresAt = 0;
         this.gmailProcessedMessageIds = new Set();
+        this.apiGlobalNextPollAt = 0;
         this.started = false;
     }
 
@@ -857,6 +858,19 @@ class MailRouter {
         item.lastPollAt = Date.now();
         this.lastApiScanAt = item.lastPollAt;
         try {
+            const minGapMs = Math.max(
+                0,
+                Math.min(30000, Number(process.env.MAIL_ROUTER_API_GLOBAL_MIN_INTERVAL_MS || 2500) || 2500)
+            );
+            const jitterMs = Math.max(
+                0,
+                Math.min(5000, Number(process.env.MAIL_ROUTER_API_GLOBAL_JITTER_MS || 500) || 500)
+            );
+            const waitMs = Math.max(0, Number(this.apiGlobalNextPollAt || 0) - Date.now());
+            this.apiGlobalNextPollAt = Math.max(Number(this.apiGlobalNextPollAt || 0), Date.now()) + minGapMs + Math.floor(Math.random() * (jitterMs + 1));
+            if (waitMs > 0) {
+                await new Promise((resolve) => setTimeout(resolve, waitMs));
+            }
             const response = await axios.get(item.apiUrl, {
                 timeout: item.requestTimeoutMs,
                 validateStatus: () => true,
@@ -918,6 +932,17 @@ class MailRouter {
                 }
             } else {
                 item.lastError = `HTTP ${response.status}`;
+                if (response.status === 429) {
+                    const backoffMs = Math.max(
+                        1000,
+                        Math.min(60000, Number(process.env.MAIL_ROUTER_API_429_BACKOFF_MS || 15000) || 15000)
+                    );
+                    const backoffJitterMs = Math.max(
+                        0,
+                        Math.min(10000, Number(process.env.MAIL_ROUTER_API_429_JITTER_MS || 3000) || 3000)
+                    );
+                    this.apiGlobalNextPollAt = Math.max(this.apiGlobalNextPollAt, Date.now() + backoffMs + Math.floor(Math.random() * (backoffJitterMs + 1)));
+                }
             }
         } catch (error) {
             item.lastError = error.message || String(error);

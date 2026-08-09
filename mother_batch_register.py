@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -30,6 +31,15 @@ SECRET_RE = re.compile(r'("(?:accessToken|checkoutAccessToken|refresh_token|sess
 PROXY_AUTH_RE = re.compile(r'((?:https?|socks5h?|socks):\/\/)[^:\s/@]+:[^@\s/]+@', re.I)
 USED_EMAIL_CODES = set()
 USED_EMAIL_CODE_TIMES = {}
+
+try:
+    from http_register_bridge import wait_email_api_global_turn, note_email_api_rate_limited  # type: ignore
+except Exception:
+    def wait_email_api_global_turn(_api_url):
+        return 0.0
+
+    def note_email_api_rate_limited(_api_url, _status):
+        return 0.0
 
 
 def redact(value):
@@ -579,6 +589,12 @@ def fetch_email_code(code_url, *, blocked=None, timeout=180, interval=2, not_bef
     last_hint = ''
     while time.time() < deadline:
         try:
+            waited = wait_email_api_global_turn(code_url)
+            if waited >= 1.0:
+                hint = f'取码接口全局节流等待 {waited:.1f}s 后继续请求。'
+                if hint != last_hint:
+                    log(hint)
+                    last_hint = hint
             text = fetch_url_text(code_url, timeout=25)
             code = extract_six(text)
             received_ts = extract_received_ts(text)
@@ -632,6 +648,15 @@ def fetch_email_code(code_url, *, blocked=None, timeout=180, interval=2, not_bef
                 if code and code in blocked:
                     if mark_smsbower_waiting_next_code(code_url) == 'max':
                         return ''
+        except urllib.error.HTTPError as error:
+            if int(getattr(error, 'code', 0) or 0) == 429:
+                backoff = note_email_api_rate_limited(code_url, 429)
+                hint = f'取码接口 HTTP 429 请求过多，全局退避约 {backoff:.1f}s。'
+            else:
+                hint = f'取码接口暂不可用: HTTP {getattr(error, "code", 0) or ""} {redact(error)[:160]}'
+            if hint != last_hint:
+                log(hint)
+                last_hint = hint
         except Exception as error:
             hint = f'取码接口暂不可用: {redact(error)[:180]}'
             if hint != last_hint:
@@ -1767,12 +1792,34 @@ async def main():
         result['password'] = args.password
         result['passwordDerivedFromMfa'] = False
         result['passwordUsesFullMfaSecret'] = False
-        log('MFA 已开启，保持 12 位随机密码不变，开始全新登录验证。')
+        result['registrationCompleted'] = True
+        result['registrationCompletedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        result['mfaRequested'] = True
+        result['mfaSkipped'] = False
+        result['mfaBound'] = True
+        result['freshLoginPending'] = True
+        result['freshLoginVerified'] = False
+        result['partialSuccessCode'] = 'registered_mfa_bound_fresh_login_pending'
+        log('MFA 已开启，注册/MFA 绑定已完成；保持 12 位随机密码不变，开始全新登录验证。')
         result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         write_json(args.result_path, result)
-        verified_state = await run_fresh_mfa_login(args, paths, mfa.get('mfaSecret') or '')
+        try:
+            verified_state = await run_fresh_mfa_login(args, paths, mfa.get('mfaSecret') or '')
+        except Exception as verify_error:
+            result['freshLoginPending'] = False
+            result['freshLoginVerified'] = False
+            result['freshLoginVerificationStage'] = True
+            result['freshLoginVerificationFailed'] = True
+            result['freshLoginError'] = redact(repr(verify_error))
+            result['partialSuccessCode'] = 'registered_mfa_bound_unverified'
+            result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            write_json(args.result_path, result)
+            raise
         verified_token = dig_token(verified_state)
         result['freshLoginVerified'] = True
+        result['freshLoginPending'] = False
+        result['freshLoginVerificationStage'] = True
+        result['freshLoginVerificationFailed'] = False
         result['freshLoginVerifiedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         if is_truthy(os.environ.get('PPLUS_MOTHER_BATCH_CHECK_CODEX_USAGE') or '1'):
             usage = await check_codex_usage(args, paths, verified_token or mfa.get('accessToken') or '')
@@ -1784,6 +1831,7 @@ async def main():
         result['registrationCompletedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         result['mfaRequested'] = True
         result['mfaSkipped'] = False
+        result['partialSuccessCode'] = ''
         result['success'] = True
         result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         write_json(args.result_path, result)

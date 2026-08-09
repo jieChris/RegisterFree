@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -511,6 +512,146 @@ def http_get_plain(url: str, headers: dict[str, str] | None = None, timeout: flo
         return int(getattr(exc, "code", 0) or 0), stringify_response_body(body, exc.headers.get("content-type", "")), raw
 
 
+def email_api_rate_limit_scope(api_url: str) -> str:
+    mode = str(os.getenv("PPLUS_HTTP_REGISTER_EMAIL_API_RATE_LIMIT_SCOPE", "host") or "host").strip().lower()
+    if mode in {"0", "off", "none", "disabled"}:
+        return ""
+    if mode == "global":
+        return "global"
+    try:
+        parsed = urllib.parse.urlsplit(str(api_url or "").strip())
+        host = str(parsed.netloc or "").lower() or "unknown"
+        if mode == "origin":
+            return f"{parsed.scheme or 'http'}://{host}"
+        if mode == "path":
+            return f"{host}{parsed.path or ''}"
+        return host
+    except Exception:
+        return "global"
+
+
+def email_api_rate_limit_file_path() -> str:
+    return str(os.getenv("PPLUS_HTTP_REGISTER_EMAIL_API_RATE_LIMIT_FILE", "/tmp/pplus-email-api-rate-limit.json") or "").strip() \
+        or "/tmp/pplus-email-api-rate-limit.json"
+
+
+def read_email_api_rate_limit_state(handle: Any) -> dict[str, Any]:
+    try:
+        handle.seek(0)
+        raw = handle.read()
+        data = json.loads(raw or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_email_api_rate_limit_state(handle: Any, state: dict[str, Any]) -> None:
+    handle.seek(0)
+    handle.truncate()
+    json.dump(state, handle, ensure_ascii=False, separators=(",", ":"))
+    handle.flush()
+    try:
+        os.fsync(handle.fileno())
+    except Exception:
+        pass
+
+
+def with_email_api_rate_limit_lock(callback: Any) -> Any:
+    path = email_api_rate_limit_file_path()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8") as handle:
+        try:
+            import fcntl  # type: ignore
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            pass
+        try:
+            state = read_email_api_rate_limit_state(handle)
+            result = callback(state)
+            write_email_api_rate_limit_state(handle, state)
+            return result
+        finally:
+            try:
+                import fcntl  # type: ignore
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+
+
+def wait_email_api_global_turn(api_url: str) -> float:
+    scope = email_api_rate_limit_scope(api_url)
+    min_interval = env_float(
+        "PPLUS_HTTP_REGISTER_EMAIL_API_GLOBAL_MIN_INTERVAL_SECONDS",
+        2.5,
+        minimum=0.0,
+        maximum=30.0,
+    )
+    if not scope or min_interval <= 0:
+        return 0.0
+    jitter = env_float(
+        "PPLUS_HTTP_REGISTER_EMAIL_API_GLOBAL_JITTER_SECONDS",
+        0.5,
+        minimum=0.0,
+        maximum=10.0,
+    )
+    started = time.time()
+    while True:
+        wait_seconds = with_email_api_rate_limit_lock(lambda state: reserve_email_api_global_turn(state, scope, min_interval, jitter))
+        if wait_seconds <= 0:
+            return max(0.0, time.time() - started)
+        time.sleep(min(max(0.05, wait_seconds), 5.0))
+
+
+def reserve_email_api_global_turn(state: dict[str, Any], scope: str, min_interval: float, jitter: float) -> float:
+    now = time.time()
+    # 清理旧 key，避免 /tmp 状态文件无限增长。
+    stale_before = now - 3600.0
+    for key in list(state.keys()):
+        try:
+            if float(state.get(key) or 0.0) < stale_before:
+                state.pop(key, None)
+        except Exception:
+            state.pop(key, None)
+    next_allowed = max(
+        float(state.get(f"scope:{scope}") or 0.0),
+        float(state.get("global_backoff_until") or 0.0),
+    )
+    if next_allowed > now:
+        return next_allowed - now
+    state[f"scope:{scope}"] = now + float(min_interval) + random.uniform(0.0, float(jitter or 0.0))
+    return 0.0
+
+
+def note_email_api_rate_limited(api_url: str, status: int) -> float:
+    if int(status or 0) != 429:
+        return 0.0
+    scope = email_api_rate_limit_scope(api_url)
+    if not scope:
+        return 0.0
+    backoff = env_float(
+        "PPLUS_HTTP_REGISTER_EMAIL_API_429_BACKOFF_SECONDS",
+        15.0,
+        minimum=1.0,
+        maximum=180.0,
+    )
+    jitter = env_float(
+        "PPLUS_HTTP_REGISTER_EMAIL_API_429_JITTER_SECONDS",
+        3.0,
+        minimum=0.0,
+        maximum=60.0,
+    )
+    delay = backoff + random.uniform(0.0, jitter)
+
+    def update_state(state: dict[str, Any]) -> None:
+        until = time.time() + delay
+        state[f"scope:{scope}"] = max(float(state.get(f"scope:{scope}") or 0.0), until)
+        if env_flag("PPLUS_HTTP_REGISTER_EMAIL_API_429_GLOBAL_BACKOFF", True):
+            state["global_backoff_until"] = max(float(state.get("global_backoff_until") or 0.0), until)
+
+    with_email_api_rate_limit_lock(update_state)
+    return delay
+
+
 def http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: float = 20.0) -> tuple[int, str, str]:
     req_headers = build_email_api_headers({
         "content-type": "application/json",
@@ -634,6 +775,9 @@ def poll_email_api_code(
         if attempt == 1 or attempt % 5 == 0:
             log(f"[HTTP注册][邮箱API] polling {attempt}")
         try:
+            waited = wait_email_api_global_turn(api_url)
+            if waited >= 1.0 and (attempt == 1 or attempt % 5 == 0):
+                log(f"[HTTP注册][邮箱API] 全局节流等待 {waited:.1f}s 后继续请求。")
             if use_plain_get:
                 status, body_text, raw_text = http_get_plain(api_url, timeout=request_timeout)
             else:
@@ -665,6 +809,10 @@ def poll_email_api_code(
                     log(f"[HTTP注册][邮箱API] HTTP {status}: {snippet or 'empty response'}; retrying")
                 else:
                     log(f"[HTTP注册][邮箱API] HTTP {status}, retrying")
+                if status == 429:
+                    backoff = note_email_api_rate_limited(api_url, status)
+                    if backoff > 0:
+                        log(f"[HTTP注册][邮箱API] 命中 429，全局退避约 {backoff:.1f}s。")
                 last_status = status
         except Exception as exc:
             log(f"[HTTP注册][邮箱API] poll failed: {exc}")
@@ -1126,6 +1274,7 @@ def diagnose_missing_access_token(
     session_payload: dict[str, Any],
     trace_path: str,
     storage_state_path: str,
+    precreate_paypal_url: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
     trace_text = ""
     try:
@@ -1163,13 +1312,16 @@ def diagnose_missing_access_token(
     if "identity_verification" in trace_lower or "verify-your-identity" in trace_lower:
         return (
             "requires_identity_verification",
-            "HTTP 注册未完成：OpenAI 返回 verify-your-identity，未生成 ChatGPT 登录态，无法创建支付长链",
+            "HTTP 注册未完成：OpenAI 返回 verify-your-identity，未生成 ChatGPT 登录态",
             diagnosis,
         )
     if warning_only and not has_real_session_cookie:
+        message = "HTTP 注册未完成：session 接口只有 WARNING_BANNER，且没有真实登录 session cookie"
+        if precreate_paypal_url:
+            message += "，无法生成支付长链"
         return (
             "missing_chatgpt_session",
-            "HTTP 注册未完成：session 接口只有 WARNING_BANNER，且没有真实登录 session cookie，无法创建支付长链",
+            message,
             diagnosis,
         )
     return (
@@ -1611,6 +1763,7 @@ async def amain() -> int:
                 session_payload=session_payload,
                 trace_path=args.trace_path,
                 storage_state_path=args.storage_state_path,
+                precreate_paypal_url=bool(args.precreate_paypal_url),
             )
             if trace_has_oauth_callback_error(args.trace_path) and materialize_attempt < 2:
                 log("[HTTP注册] ChatGPT OAuth callback 未落 session，重新执行一次密码登录。")

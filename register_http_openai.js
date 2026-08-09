@@ -645,7 +645,10 @@ async function runHttpRegistrationFlow() {
             || DEFAULT_HTTP_REGISTER_TOOL_ROOT,
         PPLUS_HTTP_REGISTER_TIMEOUT_SECONDS: process.env.PPLUS_HTTP_REGISTER_TIMEOUT_SECONDS || '360',
         PPLUS_HTTP_REGISTER_OTP_TIMEOUT_SECONDS: process.env.PPLUS_HTTP_REGISTER_OTP_TIMEOUT_SECONDS || '180',
-        PPLUS_HTTP_REGISTER_OTP_INTERVAL_SECONDS: process.env.PPLUS_HTTP_REGISTER_OTP_INTERVAL_SECONDS || '1',
+        PPLUS_HTTP_REGISTER_OTP_INTERVAL_SECONDS: process.env.PPLUS_HTTP_REGISTER_OTP_INTERVAL_SECONDS || '2',
+        PPLUS_HTTP_REGISTER_EMAIL_API_GLOBAL_MIN_INTERVAL_SECONDS: process.env.PPLUS_HTTP_REGISTER_EMAIL_API_GLOBAL_MIN_INTERVAL_SECONDS || '2.5',
+        PPLUS_HTTP_REGISTER_EMAIL_API_429_BACKOFF_SECONDS: process.env.PPLUS_HTTP_REGISTER_EMAIL_API_429_BACKOFF_SECONDS || '15',
+        PPLUS_HTTP_REGISTER_EMAIL_API_429_GLOBAL_BACKOFF: process.env.PPLUS_HTTP_REGISTER_EMAIL_API_429_GLOBAL_BACKOFF || '1',
         AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE: process.env.AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE
             || (proxy ? 'chrome136' : ''),
         OPENAI_HTTP_REGISTER_PROXY_URL: proxy || '',
@@ -725,7 +728,7 @@ async function runHttpRegistrationFlow() {
         result.prebuiltPayPalUrl = checkout.checkoutUrl;
         console.log(`[HTTP注册] project pay URL precreated (${checkout.source || 'unknown'}, ${checkoutCountry}/${checkoutCurrency}, ${checkoutLinkKindLabel(checkoutLinkKind)})`);
     } else {
-        console.log('[HTTP注册][长链] 已按配置跳过注册阶段预生成支付链接。');
+        console.log('[HTTP注册] 已按配置跳过注册阶段额外步骤。');
     }
 
     await waitForHttpStepContinue(loginExisting ? 'HTTP 登录流程即将结束' : 'HTTP 注册流程即将结束', {

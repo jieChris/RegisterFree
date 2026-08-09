@@ -90,6 +90,27 @@ function parseProxyUrl(proxyValue) {
     }
 }
 
+function normalizeBrowserFingerprint(raw = {}) {
+    const fp = raw && typeof raw === 'object' ? raw : {};
+    const viewport = fp.viewport && typeof fp.viewport === 'object' ? fp.viewport : {};
+    const screen = fp.screen && typeof fp.screen === 'object' ? fp.screen : {};
+    const width = Number(viewport.width || screen.width || 0) || 0;
+    const height = Number(viewport.height || screen.height || 0) || 0;
+    const out = {};
+    if (String(fp.userAgent || '').trim()) out.userAgent = String(fp.userAgent).trim();
+    if (width > 0 && height > 0) out.viewport = { width, height };
+    if (String(fp.locale || '').trim()) out.locale = String(fp.locale).trim();
+    if (String(fp.timezoneId || fp.timezone || '').trim()) out.timezoneId = String(fp.timezoneId || fp.timezone).trim();
+    if (Number(fp.deviceScaleFactor || 0) > 0) out.deviceScaleFactor = Number(fp.deviceScaleFactor);
+    const headers = {};
+    if (String(fp.acceptLanguage || '').trim()) headers['accept-language'] = String(fp.acceptLanguage).trim();
+    if (String(fp.secChUa || '').trim()) headers['sec-ch-ua'] = String(fp.secChUa).trim();
+    if (String(fp.secChUaPlatform || '').trim()) headers['sec-ch-ua-platform'] = String(fp.secChUaPlatform).trim();
+    if (String(fp.deviceId || '').trim()) headers['oai-device-id'] = String(fp.deviceId).trim();
+    if (Object.keys(headers).length) out.extraHTTPHeaders = headers;
+    return out;
+}
+
 function normalizeTotpSecret(secret = '') {
     let text = String(secret || '').trim();
     if (!text) return '';
@@ -464,7 +485,7 @@ async function runSub2apiOAuthBrowserFlow(cfg = {}) {
     try {
         log(`🔐 [Sub2API OAuth] 打开授权链接，账号 ${email}`, cfg);
         browser = await chromium.launch(launchOptions);
-        const context = await browser.newContext();
+        const context = await browser.newContext(normalizeBrowserFingerprint(cfg.fingerprint || {}));
         const page = await context.newPage();
         page.on('request', (request) => {
             const found = extractOAuthCallback(request.url(), redirectUri);

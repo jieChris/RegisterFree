@@ -2150,6 +2150,10 @@
                 <i data-lucide="user-check"></i>
                 <span>母号号池</span>
             </div>
+            <div class="nav-item" onclick="switchPage('unverified_account_pool', this)">
+                <i data-lucide="user-x"></i>
+                <span>未验登号池</span>
+            </div>
             <div class="nav-item" onclick="switchPage('sub_account_pool', this)">
                 <i data-lucide="users"></i>
                 <span>子号号池</span>
@@ -3424,8 +3428,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <div id="mother_batch_stat_1h_rate" style="font-size:22px;font-weight:800;color:var(--accent);line-height:1.2;">-</div>
                             </div>
                             <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
-                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">总成功 / 失败</div>
-                                <div id="mother_batch_stat_total" style="font-size:22px;font-weight:800;color:var(--text-main);line-height:1.2;">0 / 0</div>
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">已验登 / 失败 / 未验登</div>
+                                <div id="mother_batch_stat_total" style="font-size:22px;font-weight:800;color:var(--text-main);line-height:1.2;">0 / 0 / 0</div>
                             </div>
                             <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
                                 <div style="font-size:11px;color:var(--text-dim);font-weight:600;">总成功率</div>
@@ -3603,6 +3607,92 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 </div>
                 <div id="mother_accounts_pagination" class="table-footer"></div>
                 <p id="mother_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无母号；母号批量注册成功且 Codex analytics 判定为周额度后会自动下放。</p>
+            </div>
+        </div>
+
+        <!-- 未验登号池 -->
+        <div id="unverified_account_pool" class="page-view">
+            <div class="page-header">
+                <h1>未验登号池</h1>
+                <p>这里独立存放注册和 MFA 绑定已完成、但全新登录验登未通过的账号；不会自动进入母号/子号号池，可在这里单独导出、删除或提交到 Sub2API。</p>
+            </div>
+            <div class="panel" style="margin-bottom: 24px;">
+                <div class="panel-header">
+                    <h2 class="panel-title">Sub2API OAuth 提交</h2>
+                </div>
+                <div class="batch-actions" style="gap:12px; align-items:center; margin-top: 14px;">
+                    <span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="Base URL、Admin Token、Redirect URI、Group IDs 等读取同一份 Sub2API 配置">共用子号号池的 Sub2API 配置</span>
+                    <button type="button" class="btn btn-secondary" onclick="switchPage('sub_account_pool')">
+                        <i data-lucide="settings"></i>
+                        打开配置
+                    </button>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="已成功提交过的账号也重新执行 OAuth 提交流程">
+                        <input type="checkbox" id="unverified_sub2api_submit_resubmit" style="width:16px; height:16px;">
+                        强制重提
+                    </label>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="调试 OAuth 流程时打开可见浏览器">
+                        <input type="checkbox" id="unverified_sub2api_submit_headful" style="width:16px; height:16px;">
+                        有头模式
+                    </label>
+                    <button type="button" class="btn btn-primary" onclick="submitSelectedUnverifiedAccountsToSub2api(this)">
+                        <i data-lucide="send"></i>
+                        提交选中到 Sub2API
+                    </button>
+                </div>
+                <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
+                    流程和子号号池一致：Sub2API 生成 OpenAI OAuth 授权链接 → 用账号邮箱/密码/MFA 登录 → 如要求手机号验证则自动调用 Tiger SMS → 授权回调后写入 Sub2API 账号。
+                </p>
+            </div>
+            <div class="panel">
+                <div class="panel-header">
+                    <h2 class="panel-title">未验登列表</h2>
+                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            每页
+                            <select id="unverified_accounts_page_size" class="asset-input" style="width:76px; padding:8px 10px;" onchange="changeUnverifiedAccountPageSize(this.value)">
+                                <option value="10" selected>10</option>
+                                <option value="20">20</option>
+                                <option value="50">50</option>
+                            </select>
+                        </label>
+                        <button type="button" class="btn btn-success" onclick="loadUnverifiedAccounts(true)">
+                            <i data-lucide="refresh-cw"></i>
+                            刷新列表
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="togglePageSelection('unverified_accounts')">
+                            <i data-lucide="check-square"></i>
+                            全选本页
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportUnverifiedAccountCredentials(this)">
+                            <i data-lucide="download"></i>
+                            导出选中邮箱--密码--MFA
+                        </button>
+                        <button type="button" class="btn btn-delete" onclick="deleteSelectedUnverifiedAccounts(this)">
+                            <i data-lucide="trash-2"></i>
+                            删除选中
+                        </button>
+                    </div>
+                </div>
+                <div class="table-wrapper" style="margin-top: 20px;">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th width="54" style="text-align:center">选择</th>
+                                <th style="min-width:220px;">账号</th>
+                                <th width="130px" style="text-align:center">凭证</th>
+                                <th width="140px" style="text-align:center">状态</th>
+                                <th width="130px" style="text-align:center">登录验证</th>
+                                <th width="130px" style="text-align:center">导出状态</th>
+                                <th width="180px" style="text-align:center">Sub2API</th>
+                                <th width="220px">来源</th>
+                                <th width="200px">下放时间</th>
+                            </tr>
+                        </thead>
+                        <tbody id="unverified_accounts_body"></tbody>
+                    </table>
+                </div>
+                <div id="unverified_accounts_pagination" class="table-footer"></div>
+                <p id="unverified_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无未验登账号；母号批量注册在 MFA 绑定完成后如果全新登录验登失败，会自动进入这里。</p>
             </div>
         </div>
 
@@ -4150,6 +4240,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         let productPool = [];
         let poolEmailsList = [];
         let motherAccountsList = [];
+        let unverifiedAccountsList = [];
         let subAccountsList = [];
         let smsbowerApiKeySaved = false;
         let gmailnatorApiKeySaved = false;
@@ -4170,6 +4261,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             card_pool: new Set(),
             pool_emails: new Set(),
             mother_accounts: new Set(),
+            unverified_accounts: new Set(),
             sub_accounts: new Set(),
             cdk: new Set(),
             product: new Set()
@@ -4198,6 +4290,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             card_pool: { page: 1, pageSize: 10 },
             pool_emails: { page: 1, pageSize: 10 },
             mother_accounts: { page: 1, pageSize: 10 },
+            unverified_accounts: { page: 1, pageSize: 10 },
             sub_accounts: { page: 1, pageSize: 10 },
             cdk: { page: 1, pageSize: 12 },
             product: { page: 1, pageSize: 12 },
@@ -4730,13 +4823,15 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         ? poolEmailsList
                         : type === 'mother_accounts'
                             ? motherAccountsList
-                            : type === 'sub_accounts'
-                                ? subAccountsList
-                                : type === 'cdk'
-                                    ? cdkPool
-                                    : productPool;
+                            : type === 'unverified_accounts'
+                                ? unverifiedAccountsList
+                                : type === 'sub_accounts'
+                                    ? subAccountsList
+                                    : type === 'cdk'
+                                        ? cdkPool
+                                        : productPool;
             let result = source;
-            if (type === 'pool_emails' || type === 'mother_accounts' || type === 'sub_accounts') {
+            if (type === 'pool_emails' || type === 'mother_accounts' || type === 'unverified_accounts' || type === 'sub_accounts') {
                 return result;
             }
             if (type === 'phone_pool' || type === 'card_pool') {
@@ -4858,6 +4953,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (stateKey === 'card_pool') renderCardTable();
             if (stateKey === 'pool_emails') renderPoolEmailsTable();
             if (stateKey === 'mother_accounts') renderMotherAccountsTable();
+            if (stateKey === 'unverified_accounts') renderUnverifiedAccountsTable();
             if (stateKey === 'sub_accounts') renderSubAccountsTable();
             if (stateKey === 'cdk') renderCDKTable();
             if (stateKey === 'log') renderLogTable(window.__adminLogs || []);
@@ -4878,6 +4974,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             renderMotherAccountsTable();
         }
 
+        function changeUnverifiedAccountPageSize(value) {
+            const nextSize = Number(value);
+            paginationState.unverified_accounts.pageSize = [10, 20, 50].includes(nextSize) ? nextSize : 10;
+            paginationState.unverified_accounts.page = 1;
+            renderUnverifiedAccountsTable();
+        }
+
         function changeSubAccountPageSize(value) {
             const nextSize = Number(value);
             paginationState.sub_accounts.pageSize = [10, 20, 50].includes(nextSize) ? nextSize : 10;
@@ -4890,6 +4993,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (type === 'card_pool') return item.number || '';
             if (type === 'pool_emails') return String(item.id || '');
             if (type === 'mother_accounts') return String(item.id || '');
+            if (type === 'unverified_accounts') return String(item.id || '');
             if (type === 'sub_accounts') return String(item.id || '');
             if (type === 'cdk') return typeof item === 'string' ? item : (item.code || '');
             if (type === 'product') return String(item.id || '');
@@ -4920,6 +5024,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (type === 'card_pool') renderCardTable();
             if (type === 'pool_emails') renderPoolEmailsTable();
             if (type === 'mother_accounts') renderMotherAccountsTable();
+            if (type === 'unverified_accounts') renderUnverifiedAccountsTable();
             if (type === 'sub_accounts') renderSubAccountsTable();
             if (type === 'cdk') renderCDKTable();
             if (type === 'product') renderProductTable();
@@ -5055,9 +5160,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
             if (pId === 'pool_emails') {
                 loadPoolEmails(false).catch(() => { });
+                restoreMotherBatchRegisterMonitor().catch(() => { });
             }
             if (pId === 'mother_account_pool') {
                 loadMotherAccounts(false).catch(() => { });
+            }
+            if (pId === 'unverified_account_pool') {
+                loadUnverifiedAccounts(false).catch(() => { });
             }
             if (pId === 'sub_account_pool') {
                 loadSubAccounts(false).catch(() => { });
@@ -6155,6 +6264,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 }
                 if (row.has_mother_mfa) {
                     badges.push('<span class="status-badge status-success" title="Authenticator MFA 已保存">MFA</span>');
+                }
+                if (row.mother_registered && row.has_mother_mfa && !row.mother_login_verified) {
+                    badges.push('<span class="status-badge status-warning" title="注册和 MFA 绑定已完成，但全新登录验登未通过；可后续补验登">未验登</span>');
                 }
                 if (row.mother_login_verified) {
                     const verifiedAt = row.mother_login_verified_at
@@ -7334,17 +7446,19 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             const attempted = Number(total.attempted ?? summary.attemptCount ?? 0) || 0;
             const success = Number(total.success ?? summary.successCount ?? 0) || 0;
             const failed = Number(total.failed ?? summary.failedCount ?? 0) || 0;
+            const registeredUnverified = Number(total.registeredUnverified ?? summary.registeredUnverifiedCount ?? 0) || 0;
             const active = Number(total.active ?? summary.activeCount ?? 0) || 0;
-            const completed = Number(total.completed ?? (success + failed)) || 0;
+            const completed = Number(total.completed ?? (success + failed + registeredUnverified)) || 0;
             const oneHourSuccess = Number(lastHour.success || 0) || 0;
             const oneHourFailed = Number(lastHour.failed || 0) || 0;
+            const oneHourRegisteredUnverified = Number(lastHour.registeredUnverified || 0) || 0;
             const avgSuccessPerHour = Number(total.avgSuccessPerHour ?? lastHour.successPerHour ?? 0) || 0;
             const elapsedSeconds = Number(stats.elapsedSeconds || 0) || 0;
             const activeSlots = Array.isArray(summary.activeSlots) ? summary.activeSlots : [];
             setMotherBatchStatText('mother_batch_stat_1h_success', formatMotherBatchStatInteger(oneHourSuccess));
             setMotherBatchStatText('mother_batch_stat_1h_failed', formatMotherBatchStatInteger(oneHourFailed));
             setMotherBatchStatText('mother_batch_stat_1h_rate', formatMotherBatchStatRate(lastHour.successRate));
-            setMotherBatchStatText('mother_batch_stat_total', `${formatMotherBatchStatInteger(success)} / ${formatMotherBatchStatInteger(failed)}`);
+            setMotherBatchStatText('mother_batch_stat_total', `${formatMotherBatchStatInteger(success)} / ${formatMotherBatchStatInteger(failed)} / ${formatMotherBatchStatInteger(registeredUnverified)}`);
             setMotherBatchStatText('mother_batch_stat_total_rate', formatMotherBatchStatRate(total.successRate));
             setMotherBatchStatText('mother_batch_stat_progress', target > 0 ? `${formatMotherBatchStatInteger(completed)}/${formatMotherBatchStatInteger(target)}` : `${formatMotherBatchStatInteger(completed)}`);
             setMotherBatchStatText('mother_batch_stat_active', `${formatMotherBatchStatInteger(active)} / ${formatMotherBatchStatInteger(summary.concurrency || 0)}`);
@@ -7357,6 +7471,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     `已尝试 ${formatMotherBatchStatInteger(attempted)}`,
                     `当前并发 ${formatMotherBatchStatInteger(active)}/${formatMotherBatchStatInteger(summary.concurrency || 0)}`,
                     `连续失败 ${formatMotherBatchStatInteger(summary.consecutiveFailureCount || 0)}/${formatMotherBatchStatInteger(summary.maxConsecutiveFailures || 0)}`,
+                    registeredUnverified ? `注册完成未验登 ${formatMotherBatchStatInteger(registeredUnverified)}` : '',
+                    oneHourRegisteredUnverified ? `1h 未验登 ${formatMotherBatchStatInteger(oneHourRegisteredUnverified)}` : '',
                     Number(proxy.infrastructureFailure || 0) ? `代理/网络跳过 ${formatMotherBatchStatInteger(proxy.infrastructureFailure)}` : '',
                     Number(lastHour.proxySkipped || 0) ? `1h 代理跳过 ${formatMotherBatchStatInteger(lastHour.proxySkipped)}` : '',
                     activePreview ? `运行中：${activePreview}${activeSlots.length > 3 ? ` 等 ${activeSlots.length} 个` : ''}` : ''
@@ -7373,6 +7489,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     attemptCount: 0,
                     successCount: 0,
                     failedCount: 0,
+                    registeredUnverifiedCount: 0,
                     activeCount: 0,
                     consecutiveFailureCount: 0,
                     maxConsecutiveFailures: 0,
@@ -7386,11 +7503,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         completed: 0,
                         success: 0,
                         failed: 0,
+                        registeredUnverified: 0,
                         active: 0,
                         successRate: null,
                         avgSuccessPerHour: 0
                     },
-                    lastHour: { success: 0, failed: 0, successRate: null, proxySkipped: 0 },
+                    lastHour: { success: 0, failed: 0, registeredUnverified: 0, successRate: null, proxySkipped: 0 },
                     proxy: { infrastructureFailure: 0 }
                 }
             });
@@ -7452,6 +7570,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 await loadPoolEmails(false);
                 if (document.body.dataset.activePage === 'mother_account_pool') {
                     await loadMotherAccounts(false);
+                }
+                if (document.body.dataset.activePage === 'unverified_account_pool') {
+                    await loadUnverifiedAccounts(false);
                 }
                 if (document.body.dataset.activePage === 'sub_account_pool') {
                     await loadSubAccounts(false);
@@ -7540,6 +7661,125 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     lucide.createIcons();
                 }
                 showMessage(error.message || '母号批量注册任务启动失败', 'error');
+            }
+        }
+
+        function cleanupRestoredMotherBatchRegisterMonitor() {
+            const monitor = window.__motherBatchRegisterRestoredMonitor || {};
+            if (monitor.reconnectTimer) {
+                clearTimeout(monitor.reconnectTimer);
+            }
+            if (monitor.socket) {
+                try { monitor.socket.close(); } catch (_) { }
+            }
+            window.__motherBatchRegisterRestoredMonitor = null;
+        }
+
+        async function finishRestoredMotherBatchRegisterMonitor(message, isSuccess) {
+            cleanupRestoredMotherBatchRegisterMonitor();
+            window.__motherBatchRegisterJobKey = '';
+            setMotherBatchRegisterStopVisible(false);
+            const statusText = document.getElementById('mother_batch_register_status');
+            const percentText = document.getElementById('mother_batch_register_percent');
+            const bar = document.getElementById('mother_batch_register_bar');
+            if (statusText) statusText.textContent = message || (isSuccess ? '母号注册任务完成' : '母号注册任务已停止');
+            if (percentText) percentText.textContent = isSuccess ? '已完成' : '已停止';
+            if (bar) bar.style.background = isSuccess ? 'var(--success)' : 'var(--danger)';
+            await loadPoolEmails(false).catch(() => { });
+            if (document.body.dataset.activePage === 'mother_account_pool') {
+                await loadMotherAccounts(false).catch(() => { });
+            }
+            if (document.body.dataset.activePage === 'unverified_account_pool') {
+                await loadUnverifiedAccounts(false).catch(() => { });
+            }
+            if (document.body.dataset.activePage === 'sub_account_pool') {
+                await loadSubAccounts(false).catch(() => { });
+            }
+        }
+
+        function connectRestoredMotherBatchRegisterMonitor(jobKey, initial = {}) {
+            const activeJobKey = String(jobKey || '').trim();
+            if (!activeJobKey) return;
+            const existing = window.__motherBatchRegisterRestoredMonitor;
+            if (existing?.jobKey === activeJobKey && existing?.socket && existing.socket.readyState <= 1) {
+                return;
+            }
+            cleanupRestoredMotherBatchRegisterMonitor();
+            const progressBox = document.getElementById('mother_batch_register_progress');
+            const statusText = document.getElementById('mother_batch_register_status');
+            const percentText = document.getElementById('mother_batch_register_percent');
+            const bar = document.getElementById('mother_batch_register_bar');
+            const summary = initial && typeof initial.summary === 'object' && initial.summary ? initial.summary : {};
+            const isContinuous = String(summary.mode || '').toLowerCase() === 'continuous';
+            window.__motherBatchRegisterJobKey = activeJobKey;
+            setMotherBatchRegisterStopVisible(true);
+            if (progressBox) progressBox.style.display = 'block';
+            if (bar) {
+                bar.style.width = isContinuous ? '100%' : `${Math.max(0, Math.min(100, Math.round(Number(initial.progress) || 0)))}%`;
+                bar.style.background = 'linear-gradient(90deg, var(--accent), #14b8a6)';
+            }
+            if (percentText) percentText.textContent = isContinuous ? '运行中' : `${Math.max(0, Math.min(100, Math.round(Number(initial.progress) || 0)))}%`;
+            if (statusText) statusText.textContent = initial.message || '已恢复母号注册监控，任务运行中...';
+            updateMotherBatchRegisterStats(initial);
+
+            const monitor = { jobKey: activeJobKey, socket: null, reconnectTimer: null, settled: false };
+            window.__motherBatchRegisterRestoredMonitor = monitor;
+            const connectSocket = () => {
+                if (monitor.settled) return;
+                const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                const socket = new WebSocket(`${protocol}//${window.location.host}`);
+                monitor.socket = socket;
+                socket.onopen = () => {
+                    if (monitor.reconnectTimer) clearTimeout(monitor.reconnectTimer);
+                    monitor.reconnectTimer = null;
+                    socket.send(JSON.stringify({ type: 'subscribe', jobKey: activeJobKey }));
+                };
+                socket.onmessage = async (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg.jobKey !== activeJobKey) return;
+                        updateMotherBatchRegisterStats(msg);
+                        const msgSummary = msg && typeof msg.summary === 'object' && msg.summary ? msg.summary : {};
+                        const continuous = String(msgSummary.mode || summary.mode || '').toLowerCase() === 'continuous';
+                        const progress = Math.max(0, Math.min(100, Math.round(Number(msg.progress) || 0)));
+                        if (bar) bar.style.width = continuous ? '100%' : `${progress}%`;
+                        if (percentText) percentText.textContent = continuous ? '运行中' : `${progress}%`;
+                        if (msg.message && statusText) statusText.textContent = msg.message;
+                        if (msg.status === 'success') {
+                            monitor.settled = true;
+                            await finishRestoredMotherBatchRegisterMonitor(msg.message || '母号批量注册任务完成', true);
+                        } else if (msg.status === 'failed' || msg.status === 'maintenance') {
+                            monitor.settled = true;
+                            await finishRestoredMotherBatchRegisterMonitor(msg.message || '母号批量注册任务已停止或失败', false);
+                        }
+                    } catch (error) {
+                        console.error('Restored mother batch register ws parse failed', error);
+                    }
+                };
+                socket.onclose = () => {
+                    if (monitor.socket === socket) monitor.socket = null;
+                    if (!monitor.settled) {
+                        if (statusText) statusText.textContent = '母号注册仍在运行，监控连接中断，正在重连...';
+                        monitor.reconnectTimer = setTimeout(connectSocket, 3000);
+                    }
+                };
+            };
+            connectSocket();
+        }
+
+        async function restoreMotherBatchRegisterMonitor() {
+            if (String(window.__motherBatchRegisterJobKey || '').trim()) {
+                return;
+            }
+            try {
+                const res = await authFetch('/api/admin/pool-emails/mother-batch-register-active');
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false || !data.active || !data.jobKey) {
+                    return;
+                }
+                connectRestoredMotherBatchRegisterMonitor(data.jobKey, data);
+            } catch (error) {
+                console.warn('恢复母号注册监控失败', error);
             }
         }
 
@@ -7768,6 +8008,251 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 showMessage(data.message || `已删除 ${data.deleted || 0} 个母号账号`, 'success');
             } catch (error) {
                 showMessage(error.message || '删除母号账号失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        function renderUnverifiedAccountsTable() {
+            const tbody = document.getElementById('unverified_accounts_body');
+            const hint = document.getElementById('unverified_accounts_empty_hint');
+            if (!tbody) {
+                return;
+            }
+            if (!unverifiedAccountsList.length) {
+                tbody.innerHTML = '';
+                if (hint) hint.style.display = 'block';
+                renderPagination('unverified_accounts_pagination', 'unverified_accounts', 0);
+                lucide.createIcons();
+                return;
+            }
+            if (hint) hint.style.display = 'none';
+            const pageSizeSelect = document.getElementById('unverified_accounts_page_size');
+            if (pageSizeSelect) {
+                pageSizeSelect.value = String(paginationState.unverified_accounts.pageSize);
+            }
+            const pageData = getPageItems(unverifiedAccountsList, 'unverified_accounts');
+            tbody.innerHTML = pageData.items.map((row) => {
+                const id = Number(row.id);
+                const key = String(id || '');
+                const checked = selectedItems.unverified_accounts.has(key) ? 'checked' : '';
+                const safeEmail = escapeHtml(row.email || '');
+                const hasPassword = Boolean(row.has_password);
+                const hasMfa = Boolean(row.has_mfa);
+                const credentialBadge = hasPassword && hasMfa
+                    ? '<span class="status-badge status-success">密码+MFA</span>'
+                    : `<span class="status-badge" style="background:rgba(239,68,68,0.12);color:#f87171;">${hasPassword ? '缺 MFA' : hasMfa ? '缺密码' : '缺失'}</span>`;
+                const limitType = String(row.usage_limit_type || '').toLowerCase();
+                const limitBadge = `<span class="status-badge status-warning" title="注册/MFA 已完成，但全新登录验登未通过">${escapeHtml(limitType && limitType !== 'unverified' ? limitType : '未验登')}</span>`;
+                const verifyBadge = row.login_verified
+                    ? '<span class="status-badge status-success">已验登</span>'
+                    : '<span class="status-badge status-running">未验登</span>';
+                const exportedAt = row.exported_at ? String(row.exported_at).replace('T', ' ').slice(0, 19) : '-';
+                const exportBadge = row.exported
+                    ? `<span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="导出时间：${escapeHtml(exportedAt)}">已导出</span>`
+                    : '<span class="status-badge" style="opacity:.78;">未导出</span>';
+                const sub2apiAttemptAt = row.sub2api_last_attempt_at ? String(row.sub2api_last_attempt_at).replace('T', ' ').slice(0, 19) : '-';
+                const sub2apiSubmittedAt = row.sub2api_submitted_at ? String(row.sub2api_submitted_at).replace('T', ' ').slice(0, 19) : '-';
+                const sub2apiAccountId = String(row.sub2api_account_id || '').trim();
+                const sub2apiError = String(row.sub2api_last_error || '').trim();
+                const sub2apiBadge = row.sub2api_submitted
+                    ? `<span class="status-badge status-success" title="提交时间：${escapeHtml(sub2apiSubmittedAt)}${sub2apiAccountId ? ` · account_id=${escapeHtml(sub2apiAccountId)}` : ''}">已提交</span>`
+                    : (sub2apiError
+                        ? `<span class="status-badge status-failed" title="${escapeHtml(sub2apiError)}">提交失败</span>`
+                        : '<span class="status-badge" style="opacity:.78;">未提交</span>');
+                const sub2apiDetail = sub2apiError
+                    ? `<div style="margin-top:4px; font-size:12px; color:#fca5a5; line-height:1.35;" title="${escapeHtml(sub2apiError)}">${escapeHtml(sub2apiError.slice(0, 80))}${sub2apiError.length > 80 ? '…' : ''}</div>`
+                    : (sub2apiAccountId ? `<div style="margin-top:4px; font-size:12px; color:#93c5fd;">${escapeHtml(sub2apiAccountId)}</div>` : '');
+                const sourceText = row.source_email
+                    ? row.source_email
+                    : (row.source_pool_email_id ? `#${row.source_pool_email_id}` : '-');
+                const downAt = row.source_registered_at || row.created_at;
+                const downAtText = downAt ? String(downAt).replace('T', ' ').slice(0, 19) : '-';
+                return `
+                <tr>
+                    <td class="select-cell" style="text-align:center"><input type="checkbox" ${checked} onchange="toggleSelection('unverified_accounts', '${key}', this.checked)"></td>
+                    <td><code>${safeEmail}</code></td>
+                    <td style="text-align:center">${credentialBadge}</td>
+                    <td style="text-align:center">${limitBadge}</td>
+                    <td style="text-align:center">${verifyBadge}</td>
+                    <td style="text-align:center">${exportBadge}</td>
+                    <td style="text-align:center">
+                        ${sub2apiBadge}
+                        <div style="margin-top:4px; font-size:12px; color:var(--text-dim);">最近尝试：${escapeHtml(sub2apiAttemptAt)}</div>
+                        ${sub2apiDetail}
+                    </td>
+                    <td>${escapeHtml(sourceText)}</td>
+                    <td>${escapeHtml(downAtText)}</td>
+                </tr>`;
+            }).join('');
+            renderPagination('unverified_accounts_pagination', 'unverified_accounts', pageData.total);
+            lucide.createIcons();
+        }
+
+        async function loadUnverifiedAccounts(showToast = false) {
+            try {
+                const res = await authFetch('/api/admin/unverified-accounts');
+                const data = await res.json();
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || '加载未验登号池失败');
+                }
+                unverifiedAccountsList = Array.isArray(data.items) ? data.items : [];
+                pruneSelection('unverified_accounts', unverifiedAccountsList);
+                if (showToast) {
+                    paginationState.unverified_accounts.page = 1;
+                }
+                renderUnverifiedAccountsTable();
+                if (showToast) {
+                    showMessage('未验登号池已刷新', 'success');
+                }
+            } catch (error) {
+                showMessage(error.message || '加载未验登号池失败', 'error');
+            }
+        }
+
+        async function exportUnverifiedAccountCredentials(btn = null) {
+            const selectedIds = Array.from(selectedItems.unverified_accounts || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要导出的未验登账号', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 导出中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/unverified-accounts/export', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids: selectedIds })
+                });
+                if (!res.ok) {
+                    let message = '导出未验登账号失败';
+                    try {
+                        const data = await res.json();
+                        message = data.message || message;
+                    } catch (_) { }
+                    throw new Error(message);
+                }
+                const blob = await res.blob();
+                const disposition = res.headers.get('Content-Disposition') || '';
+                const match = disposition.match(/filename=([^;]+)/i);
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `未验登邮箱-密码-MFA_${Date.now()}.txt`;
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
+                const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
+                selectedIds.forEach((id) => selectedItems.unverified_accounts.delete(String(id)));
+                await loadUnverifiedAccounts(false);
+                showMessage(`已导出 ${exportedCount || 0} 个未验登账号（邮箱--密码--MFA）${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
+            } catch (error) {
+                showMessage(error.message || '导出未验登账号失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function deleteSelectedUnverifiedAccounts(btn = null) {
+            const selectedIds = Array.from(selectedItems.unverified_accounts || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要删除的未验登账号', 'warning');
+                return;
+            }
+            const ok = await showAdminConfirm(
+                `确定删除选中的 ${selectedIds.length} 个未验登账号吗？删除后会从未验登号池移除，并停用对应来源邮箱，避免刷新后自动回到号池。`,
+                '删除未验登账号'
+            );
+            if (!ok) {
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 删除中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/unverified-accounts', {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids: selectedIds })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || '删除未验登账号失败');
+                }
+                selectedIds.forEach((id) => selectedItems.unverified_accounts.delete(String(id)));
+                paginationState.unverified_accounts.page = 1;
+                await loadUnverifiedAccounts(false);
+                showMessage(data.message || `已删除 ${data.deleted || 0} 个未验登账号`, 'success');
+            } catch (error) {
+                showMessage(error.message || '删除未验登账号失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function submitSelectedUnverifiedAccountsToSub2api(btn = null) {
+            const selectedIds = Array.from(selectedItems.unverified_accounts || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要提交到 Sub2API 的未验登账号', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 提交中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/unverified-accounts/sub2api-submit', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ids: selectedIds,
+                        headful: Boolean(document.getElementById('unverified_sub2api_submit_headful')?.checked),
+                        resubmit: Boolean(document.getElementById('unverified_sub2api_submit_resubmit')?.checked)
+                    })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || 'Sub2API 提交失败');
+                }
+                selectedIds.forEach((id) => selectedItems.unverified_accounts.delete(String(id)));
+                await loadUnverifiedAccounts(false);
+                const successCount = Number(data.successCount || 0);
+                const failedCount = Number(data.failedCount || 0);
+                const skipped = Number(data.skipped || 0);
+                const failedItems = Array.isArray(data.results) ? data.results.filter((item) => item && item.success === false).slice(0, 3) : [];
+                const detail = failedItems.length
+                    ? `；失败示例：${failedItems.map((item) => `${item.email || item.id}: ${item.message || '未知错误'}`).join(' / ')}`
+                    : '';
+                showMessage(
+                    `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}${detail}`,
+                    failedCount > 0 ? 'warning' : 'success'
+                );
+            } catch (error) {
+                showMessage(error.message || 'Sub2API 提交失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -11219,6 +11704,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 document.body.dataset.activePage = document.querySelector('.page-view.active')?.id || 'dashboard';
                 await ensureAdminSession();
                 await loadData(true);
+                await restoreMotherBatchRegisterMonitor();
                 if (adminDataRefreshTimer) {
                     clearInterval(adminDataRefreshTimer);
                 }

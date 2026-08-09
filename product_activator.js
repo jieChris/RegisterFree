@@ -1581,7 +1581,7 @@ function analyzeProcessOutput(output, timedOut) {
         || normalized.includes('HTTP register finished but accessToken was not captured')) {
         return {
             status: 'failed',
-            message: 'HTTP注册未拿到有效登录态，无法生成支付长链',
+            message: 'HTTP注册未拿到有效登录态',
             reachedPaypal: false,
             shouldRetry: false,
             deletePhone: false,

@@ -3620,7 +3620,7 @@ function analyzeProcessOutput(output, timedOut) {
         || normalized.includes('HTTP register finished but accessToken was not captured')) {
         return {
             status: 'failed',
-            message: 'HTTP注册未拿到有效登录态，无法生成支付长链',
+            message: 'HTTP注册未拿到有效登录态',
             reachedPaypal: false,
             shouldRetry: false,
             deletePhone: false,
@@ -5874,17 +5874,118 @@ function buildSub2ApiConfigResponse(config, extra = {}) {
 }
 
 async function getSub2ApiOAuthBrowserProxy() {
-    for (const key of ['register_proxy', 'proxy']) {
-        const raw = await store.getAppConfigValue(key, '').catch(() => '');
-        if (isDirectProxyValue(raw)) {
-            return '';
-        }
-        const picked = await store.getActiveProxy(key).catch(() => '');
-        if (picked && !isDirectProxyValue(picked)) {
-            return picked;
-        }
+    const picked = await getSub2ApiOAuthSubmitProxy(new Set());
+    return picked.proxy;
+}
+
+function substituteSub2ApiOAuthProxySession(rawProxy) {
+    const raw = String(rawProxy || '').trim();
+    if (!raw || !/\{session\}/i.test(raw)) {
+        return raw;
     }
-    return '';
+    const sid = `${Date.now().toString(36)}${crypto.randomBytes(5).toString('hex')}`;
+    return raw.replace(/\{session\}/gi, sid);
+}
+
+function shuffleSub2ApiOAuthItems(items = []) {
+    const out = Array.isArray(items) ? items.slice() : [];
+    for (let i = out.length - 1; i > 0; i -= 1) {
+        const j = crypto.randomInt(i + 1);
+        [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
+}
+
+async function getSub2ApiOAuthSubmitProxy(usedProxyKeys = new Set()) {
+    for (const configKey of ['register_proxy', 'proxy']) {
+        const rawConfig = String(await store.getAppConfigValue(configKey, '').catch(() => '') || '').trim();
+        if (!rawConfig) {
+            continue;
+        }
+        if (isDirectProxyValue(rawConfig)) {
+            return { proxy: '', sourceKey: configKey, uniqueKey: `${configKey}:direct`, reused: false };
+        }
+        const candidates = rawConfig
+            .split(/\r?\n/)
+            .map((line) => String(line || '').trim())
+            .filter((line) => line && !isDirectProxyValue(line))
+            .map((line, index) => {
+                const withSession = substituteSub2ApiOAuthProxySession(line);
+                return {
+                    rawLine: line,
+                    proxy: normalizeMotherBatchRegisterProxyForHttpTool(withSession),
+                    sourceKey: configKey,
+                    uniqueKey: `${configKey}:${index}:${line.replace(/\{session\}/gi, '{session}')}`,
+                    reused: false
+                };
+            })
+            .filter((item) => item.proxy && !isDirectProxyValue(item.proxy));
+        if (!candidates.length) {
+            continue;
+        }
+        const shuffled = shuffleSub2ApiOAuthItems(candidates);
+        const picked = shuffled.find((item) => !usedProxyKeys.has(item.uniqueKey)) || shuffled[0];
+        picked.reused = usedProxyKeys.has(picked.uniqueKey);
+        usedProxyKeys.add(picked.uniqueKey);
+        return picked;
+    }
+    return { proxy: '', sourceKey: '', uniqueKey: 'direct', reused: false };
+}
+
+function createSub2ApiOAuthFingerprint({ email = '', id = '' } = {}) {
+    const profileId = `${Date.now().toString(36)}_${Number(id || 0) || 0}_${crypto.randomBytes(6).toString('hex')}`;
+    const chromeMajor = [136, 137, 138][crypto.randomInt(3)];
+    const platforms = [
+        {
+            name: 'Windows',
+            ua: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`,
+            secChUaPlatform: '"Windows"',
+            timezones: ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles'],
+            locale: 'en-US',
+            acceptLanguage: 'en-US,en;q=0.9'
+        },
+        {
+            name: 'macOS',
+            ua: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`,
+            secChUaPlatform: '"macOS"',
+            timezones: ['America/New_York', 'America/Los_Angeles', 'America/Toronto', 'America/Vancouver'],
+            locale: 'en-US',
+            acceptLanguage: 'en-US,en;q=0.9'
+        }
+    ];
+    const screens = [
+        { width: 1366, height: 768 },
+        { width: 1440, height: 900 },
+        { width: 1536, height: 864 },
+        { width: 1600, height: 900 },
+        { width: 1920, height: 1080 },
+        { width: 1920, height: 1200 },
+        { width: 2560, height: 1440 }
+    ];
+    const platform = platforms[crypto.randomInt(platforms.length)];
+    const viewport = screens[crypto.randomInt(screens.length)];
+    const emailSlug = String(email || '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '_').slice(0, 80) || 'account';
+    return {
+        profileId,
+        flowName: `codex_oauth_http_sub2_${profileId}_${emailSlug}`,
+        userAgent: platform.ua,
+        chromeMajor,
+        secChUa: `"Chromium";v="${chromeMajor}", "Not-A.Brand";v="24", "Google Chrome";v="${chromeMajor}"`,
+        secChUaPlatform: platform.secChUaPlatform,
+        locale: platform.locale,
+        acceptLanguage: platform.acceptLanguage,
+        timezoneId: platform.timezones[crypto.randomInt(platform.timezones.length)],
+        viewport,
+        screen: {
+            width: viewport.width,
+            height: viewport.height,
+            availWidth: viewport.width,
+            availHeight: Math.max(640, viewport.height - 40),
+            colorDepth: crypto.randomInt(4) === 0 ? 30 : 24
+        },
+        deviceScaleFactor: [1, 1, 1.25, 1.5][crypto.randomInt(4)],
+        deviceId: crypto.randomUUID()
+    };
 }
 
 function runSub2ApiOAuthBrowserChild(flowConfig = {}) {
@@ -5949,6 +6050,157 @@ function runSub2ApiOAuthBrowserChild(flowConfig = {}) {
                 return;
             }
             const detail = errorMessage || output.split(/\r?\n/).filter(Boolean).slice(-3).join(' | ') || `exit=${code} signal=${signal || ''}`;
+            finish(reject, new Error(redactSub2ApiSecret(redactTigerSmsSecret(detail))));
+        });
+    });
+}
+
+
+function getSub2ApiOAuthStorageStatePath(email) {
+    const safeEmail = String(email || '').trim();
+    if (!safeEmail) return '';
+    const statePath = path.join(__dirname, 'logs', 'http_register', 'state', `${safeEmail}.json`);
+    try {
+        return fs.existsSync(statePath) ? statePath : '';
+    } catch (_) {
+        return '';
+    }
+}
+
+function normalizeSub2ApiOAuthSubmitMode(value) {
+    const raw = String(value || '').trim().toLowerCase();
+    if (['browser', 'playwright', 'chromium'].includes(raw)) return 'browser';
+    if (['http', 'curl', 'curl_cffi', 'protocol'].includes(raw)) return 'http';
+    if (['auto', 'fallback', ''].includes(raw)) return 'auto';
+    return 'auto';
+}
+
+function runSub2ApiOAuthHttpChild(flowConfig = {}) {
+    return new Promise((resolve, reject) => {
+        const scriptPath = path.join(__dirname, 'sub2api_http_oauth_bridge.py');
+        const runDir = path.join(__dirname, 'logs', 'sub2api_oauth');
+        fs.mkdirSync(runDir, { recursive: true });
+        const fileName = `http_flow_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.json`;
+        const resultFileName = `http_result_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.json`;
+        const configPath = path.join(runDir, fileName);
+        const resultPath = path.join(runDir, resultFileName);
+        const toolRoot = String(flowConfig.toolRoot || process.env.SUB2API_OAUTH_HTTP_TOOL_ROOT || path.join(__dirname, 'docker', 'http_auth_tool')).trim();
+        const configPayload = {
+            ...flowConfig,
+            toolRoot,
+            resultPath
+        };
+        fs.writeFileSync(configPath, JSON.stringify(configPayload, null, 2), 'utf8');
+        const pythonBin = process.env.PYTHON_BIN || process.env.PYTHON || 'python3';
+        const child = spawn(pythonBin, [scriptPath, '--config', configPath], {
+            cwd: __dirname,
+            env: {
+                ...process.env,
+                PYTHONUTF8: '1',
+                PYTHONIOENCODING: 'utf-8',
+                LANG: process.env.LANG || 'C.UTF-8',
+                HTTP_REGISTER_TOOL_ROOT: toolRoot,
+                AIO_API_PROXY: String(flowConfig.proxy || '').trim() || 'direct',
+                AIO_CODEX_OAUTH_HTTP_FINGERPRINT_FLOW: String(flowConfig.fingerprintFlow || flowConfig.fingerprint?.flowName || '').trim(),
+                AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK: process.env.AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK || '0',
+                AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE: process.env.AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE || 'chrome136'
+            },
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+        activeProcesses.add(child);
+        let settled = false;
+        let output = '';
+        let stdoutBuffer = '';
+        let stderrBuffer = '';
+        let resultPayload = null;
+        let errorMessage = '';
+        let timedOut = false;
+        const timeoutMs = Math.max(60000, Number(flowConfig.timeoutMs || 8 * 60 * 1000) || 8 * 60 * 1000);
+        const marker = '__SUB2API_OAUTH_RESULT__';
+        const appendOutput = (text) => {
+            output += String(text || '');
+            if (output.length > 30000) {
+                output = output.slice(-30000);
+            }
+        };
+        const killChildTree = (signal = 'SIGTERM') => {
+            const pid = Number(child.pid || 0);
+            if (pid > 0) {
+                try {
+                    execFileSync('sh', ['-lc', `pkill -${signal.replace(/^SIG/, '')} -P ${pid} 2>/dev/null || true`], { stdio: 'ignore' });
+                } catch (_) { }
+            }
+            try {
+                child.kill(signal);
+            } catch (_) { }
+        };
+        const timer = setTimeout(() => {
+            if (settled) return;
+            timedOut = true;
+            errorMessage = 'Sub2API OAuth HTTP 子进程超时';
+            killChildTree('SIGTERM');
+            setTimeout(() => killChildTree('SIGKILL'), 10000).unref?.();
+        }, timeoutMs + 30000);
+        timer.unref?.();
+        const handleLine = (line) => {
+            const raw = String(line || '').trimEnd();
+            if (!raw) return;
+            if (raw.startsWith(marker)) {
+                try {
+                    resultPayload = JSON.parse(raw.slice(marker.length));
+                    if (resultPayload && resultPayload.success === false) {
+                        errorMessage = String(resultPayload.message || resultPayload.error || '').trim();
+                    }
+                } catch (error) {
+                    errorMessage = `Sub2API OAuth HTTP 结果解析失败: ${error.message}`;
+                }
+                return;
+            }
+            appendOutput(`${raw}\n`);
+        };
+        const consume = (chunk, source) => {
+            if (source === 'stderr') {
+                stderrBuffer += String(chunk || '');
+                const lines = stderrBuffer.split(/\r?\n/);
+                stderrBuffer = lines.pop() || '';
+                lines.forEach(handleLine);
+                return;
+            }
+            stdoutBuffer += String(chunk || '');
+            const lines = stdoutBuffer.split(/\r?\n/);
+            stdoutBuffer = lines.pop() || '';
+            lines.forEach(handleLine);
+        };
+        const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            activeProcesses.delete(child);
+            try { fs.unlinkSync(configPath); } catch (_) { }
+            fn(value);
+        };
+        child.stdout?.on('data', (chunk) => consume(chunk, 'stdout'));
+        child.stderr?.on('data', (chunk) => consume(chunk, 'stderr'));
+        child.on('error', (error) => {
+            errorMessage = error.message || String(error || '');
+        });
+        child.on('close', (code, signal) => {
+            if (stdoutBuffer) handleLine(stdoutBuffer);
+            if (stderrBuffer) handleLine(stderrBuffer);
+            if (!resultPayload) {
+                try {
+                    if (fs.existsSync(resultPath)) {
+                        resultPayload = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+                    }
+                } catch (_) { }
+            }
+            if (code === 0 && resultPayload?.success && resultPayload?.code) {
+                finish(resolve, { result: resultPayload, output, resultPath });
+                return;
+            }
+            const detail = timedOut
+                ? 'Sub2API OAuth HTTP 子进程超时'
+                : (errorMessage || resultPayload?.message || resultPayload?.error || output.split(/\r?\n/).filter(Boolean).slice(-4).join(' | ') || `exit=${code} signal=${signal || ''}`);
             finish(reject, new Error(redactSub2ApiSecret(redactTigerSmsSecret(detail))));
         });
     });
@@ -6906,7 +7158,7 @@ app.get('/api/admin/pool-emails/:id/messages', authenticateAdmin, async (req, re
 const MOTHER_BATCH_REGISTER_MAX_COUNT = Math.max(1, Number(process.env.MOTHER_BATCH_REGISTER_MAX_COUNT || 999) || 999);
 const MOTHER_BATCH_REGISTER_MAX_CONCURRENCY = Math.max(1, Math.min(20, Number(process.env.MOTHER_BATCH_REGISTER_MAX_CONCURRENCY || 5) || 5));
 const MOTHER_BATCH_REGISTER_MAX_EXTRA_ATTEMPTS = Math.max(0, Math.min(200, Number(process.env.MOTHER_BATCH_REGISTER_MAX_EXTRA_ATTEMPTS || 10) || 10));
-const MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES = Math.max(1, Number(process.env.MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES || 10) || 10);
+const MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES = Math.max(1, Number(process.env.MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES || 30) || 30);
 const MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES = Math.max(0, Math.min(20, Number(process.env.MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES || 5) || 5));
 const MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS = Math.max(
     10 * 60 * 1000,
@@ -6968,6 +7220,21 @@ function isMotherBatchRegisterAddPasswordUnconfirmedFailure(error) {
     const raw = String(error?.message || error || '');
     const text = raw.toLowerCase();
     return text.includes('add_password_unconfirmed_after_timeout');
+}
+
+function isMotherBatchRegisterEmailApiRateLimitFailure(error) {
+    const raw = String(error?.message || error || '');
+    const text = raw.toLowerCase();
+    if (!text) {
+        return false;
+    }
+    return text.includes('http_auth_otp_failed')
+        && (
+            text.includes('rate_limit_exceeded')
+            || text.includes('http 429')
+            || text.includes('请求过多')
+            || text.includes('too many requests')
+        );
 }
 
 function isMotherBatchRegisterProxyFailure(error) {
@@ -7312,6 +7579,56 @@ function extractMotherBatchPartialCheckpoint(partialResult = null, fallbackPassw
     };
 }
 
+function isMotherBatchRegisteredButUnverifiedResult(partialResult = null, fallbackPassword = '', options = {}) {
+    if (options.enableMfa === false) {
+        return false;
+    }
+    const result = partialResult && typeof partialResult === 'object' ? partialResult : {};
+    const registerPasswordStep = result.registerPasswordStep && typeof result.registerPasswordStep === 'object'
+        ? result.registerPasswordStep
+        : {};
+    const candidatePassword = String(result.password || fallbackPassword || '').trim();
+    const mfaLink = String(result.mfaLink || result.mfa_link || '').trim();
+    const partialCode = String(result.partialSuccessCode || '').trim().toLowerCase();
+    const markerText = [
+        partialCode,
+        result.error,
+        result.freshLoginError,
+        result.message,
+        result.stage,
+        result.freshMfaLoginTracePath,
+        result.freshMfaLoginStatePath
+    ].map((item) => String(item || '').trim().toLowerCase()).filter(Boolean).join(' ');
+    const registrationCompleted = Boolean(result.registrationCompleted)
+        || partialCode === 'registered_mfa_bound_unverified'
+        || partialCode === 'registered_mfa_bound_fresh_login_pending';
+    const passwordConfirmed = Boolean(result.passwordSetBeforeMfa)
+        && (
+            Boolean(result.registerPasswordVerified)
+            || Boolean(result.passwordAddedViaSecurity)
+            || Boolean(result.passwordSetDuringRegistration)
+            || Boolean(registerPasswordStep.completed)
+        );
+    const mfaBound = hasMotherBatchMfaLink(mfaLink)
+        && (
+            Boolean(result.mfaBound)
+            || Boolean(result.mfaRequested)
+            || Boolean(result.mfaEnabledAt)
+            || Boolean(result.mfaAlreadyEnabled)
+            || partialCode.startsWith('registered_mfa_bound')
+        );
+    const freshLoginStage = Boolean(result.freshLoginVerificationStage)
+        || Boolean(result.freshLoginVerificationFailed)
+        || Boolean(result.freshLoginPending)
+        || /fresh[_-]?mfa|freshlogin|fresh login|全新登录|password_not_verified|no_access_token_after_verify|mfa_challenge_not_verified|registered_mfa_bound/.test(markerText);
+    return registrationCompleted
+        && isMotherBatchRandomPassword(candidatePassword)
+        && passwordConfirmed
+        && mfaBound
+        && freshLoginStage
+        && !Boolean(result.freshLoginVerified);
+}
+
 async function checkpointMotherBatchPartialResult({ task, slot, partialResult, fallbackPassword = '', reason = '' }) {
     const checkpoint = extractMotherBatchPartialCheckpoint(partialResult, fallbackPassword);
     if (!checkpoint.registered && !checkpoint.password && !checkpoint.mfaLink && !checkpoint.loginVerified) {
@@ -7405,6 +7722,9 @@ async function runMotherBatchRegisterSingle({ task, slot, password, enableMfa = 
                 PYTHONUTF8: '1',
                 PYTHONIOENCODING: 'utf-8',
                 LANG: process.env.LANG || 'C.UTF-8',
+                PPLUS_HTTP_REGISTER_EMAIL_API_GLOBAL_MIN_INTERVAL_SECONDS: process.env.PPLUS_HTTP_REGISTER_EMAIL_API_GLOBAL_MIN_INTERVAL_SECONDS || '2.5',
+                PPLUS_HTTP_REGISTER_EMAIL_API_429_BACKOFF_SECONDS: process.env.PPLUS_HTTP_REGISTER_EMAIL_API_429_BACKOFF_SECONDS || '15',
+                PPLUS_HTTP_REGISTER_EMAIL_API_429_GLOBAL_BACKOFF: process.env.PPLUS_HTTP_REGISTER_EMAIL_API_429_GLOBAL_BACKOFF || '1',
                 MOTHER_BATCH_REGISTER_PROXY: registerProxy,
                 OPENAI_HTTP_REGISTER_PROXY_URL: registerProxy,
                 OAI_HTTP_REGISTER_PROXY_URL: registerProxy
@@ -7736,6 +8056,7 @@ async function startMotherBatchRegisterTask(options = {}) {
     let weeklyMarkedCount = 0;
     let monthlyIgnoredCount = 0;
     let failedCount = 0;
+    let registeredUnverifiedCount = 0;
     let activeCount = 0;
     let noMoreSlots = false;
     let codeResourceWaitCount = 0;
@@ -7752,6 +8073,7 @@ async function startMotherBatchRegisterTask(options = {}) {
     let proxyIpProbeFailureCount = 0;
     let proxyDuplicateExitIpSkipCount = 0;
     let proxyExitIpCooldownSkipCount = 0;
+    let emailApiRateLimitSkipCount = 0;
     let consecutiveFailureCount = 0;
     let consecutiveFailureExcludedCount = 0;
     let smsbowerCodeLimitExcludedCount = 0;
@@ -7784,6 +8106,8 @@ async function startMotherBatchRegisterTask(options = {}) {
         const total = Math.max(0, Number(success || 0) + Number(failed || 0));
         return total > 0 ? roundOne((Number(success || 0) / total) * 100) : null;
     };
+    const getMotherBatchRegisteredCompletionCount = () => successCount + registeredUnverifiedCount;
+    const getMotherBatchProcessedCompletionCount = () => successCount + failedCount + registeredUnverifiedCount;
     const buildMotherBatchStats = () => {
         const now = Date.now();
         const cutoff = now - 60 * 60 * 1000;
@@ -7791,9 +8115,10 @@ async function startMotherBatchRegisterTask(options = {}) {
         const countType = (items, type) => items.filter((item) => item.type === type).length;
         const success1h = countType(recent, 'success');
         const failed1h = countType(recent, 'failure');
+        const registeredUnverified1h = countType(recent, 'registered_unverified');
         const proxySkipped1h = countType(recent, 'proxy_skipped');
-        const completed1h = success1h + failed1h;
-        const totalCompleted = successCount + failedCount;
+        const completed1h = success1h + failed1h + registeredUnverified1h;
+        const totalCompleted = successCount + failedCount + registeredUnverifiedCount;
         const elapsedSeconds = Math.max(0, Math.floor((now - taskStartedAtMs) / 1000));
         const elapsedHours = Math.max(1 / 3600, elapsedSeconds / 3600);
         return {
@@ -7807,6 +8132,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                 completed: totalCompleted,
                 success: successCount,
                 failed: failedCount,
+                registeredUnverified: registeredUnverifiedCount,
                 active: activeCount,
                 successRate: calcRate(successCount, failedCount),
                 avgCompletedPerHour: roundOne(totalCompleted / elapsedHours),
@@ -7815,6 +8141,7 @@ async function startMotherBatchRegisterTask(options = {}) {
             lastHour: {
                 success: success1h,
                 failed: failed1h,
+                registeredUnverified: registeredUnverified1h,
                 completed: completed1h,
                 successRate: calcRate(success1h, failed1h),
                 proxySkipped: proxySkipped1h,
@@ -7827,7 +8154,8 @@ async function startMotherBatchRegisterTask(options = {}) {
                 unavailableWait: proxyUnavailableWaitCount,
                 probeSuccess: proxyIpProbeSuccessCount,
                 probeFailure: proxyIpProbeFailureCount,
-                exitIpCooldownSkip: proxyExitIpCooldownSkipCount
+                exitIpCooldownSkip: proxyExitIpCooldownSkipCount,
+                emailApiRateLimitSkip: emailApiRateLimitSkipCount
             },
             recentEvents: motherBatchOutcomeEvents.slice(-10).map((item) => ({
                 ...item,
@@ -7858,6 +8186,7 @@ async function startMotherBatchRegisterTask(options = {}) {
         proxyIpProbeFailureCount,
         proxyDuplicateExitIpSkipCount,
         proxyExitIpCooldownSkipCount,
+        emailApiRateLimitSkipCount,
         usedProxyExitIpCount: usedProxyExitIps.size,
         activeProxyExitIpCount: activeProxyExitIps.size,
         coolingProxyExitIpCount: (() => {
@@ -7871,6 +8200,7 @@ async function startMotherBatchRegisterTask(options = {}) {
         weeklyMarkedCount,
         monthlyIgnoredCount,
         failedCount,
+        registeredUnverifiedCount,
         consecutiveFailureCount,
         consecutiveFailureExcludedCount,
         smsbowerCodeLimitExcludedCount,
@@ -7891,9 +8221,9 @@ async function startMotherBatchRegisterTask(options = {}) {
         const computed = progress == null
             ? (mode === 'continuous'
                 ? (targetCount > 0
-                    ? Math.max(1, Math.min(99, Math.round(((successCount + failedCount) / targetCount) * 100)))
+                    ? Math.max(1, Math.min(99, Math.round((getMotherBatchProcessedCompletionCount() / targetCount) * 100)))
                     : 100)
-                : Math.max(1, Math.min(99, Math.round((successCount / targetCount) * 100))))
+                : Math.max(1, Math.min(99, Math.round((getMotherBatchRegisteredCompletionCount() / targetCount) * 100))))
             : progress;
         const summary = buildSummary();
         const transportSummary = prepareMotherBatchSummaryForTransport(summary);
@@ -7959,12 +8289,12 @@ async function startMotherBatchRegisterTask(options = {}) {
                 return false;
             }
             if (mode === 'continuous') {
-                if (targetCount <= 0 || successCount + failedCount + activeCount >= targetCount) {
+                if (targetCount <= 0 || getMotherBatchProcessedCompletionCount() + activeCount >= targetCount) {
                     noMoreSlots = true;
                     return false;
                 }
             } else {
-                if (successCount >= targetCount || successCount + activeCount >= targetCount) {
+                if (getMotherBatchRegisteredCompletionCount() >= targetCount || getMotherBatchRegisteredCompletionCount() + activeCount >= targetCount) {
                     return false;
                 }
                 if (attemptCount + activeCount >= maxAttempts) {
@@ -8200,6 +8530,49 @@ async function startMotherBatchRegisterTask(options = {}) {
                     fallbackPassword: password,
                     reason: 'final_failure'
                 });
+                if (isMotherBatchRegisteredButUnverifiedResult(error.result, password, { enableMfa })) {
+                    const unverifiedResult = error.result || {};
+                    const finalPassword = String(unverifiedResult.password || password || '').trim();
+                    const finalMfaLink = String(unverifiedResult.mfaLink || unverifiedResult.mfa_link || '').trim();
+                    await runMotherBatchDbOperationWithRetry(`标记母号注册完成但未验登 ${slot.email}`, () => store.markPoolEmailMotherBatchResult({
+                        id: slot.id,
+                        email: slot.email,
+                        password: finalPassword,
+                        mfaLink: finalMfaLink,
+                        loginVerified: false,
+                        usageLimitType: '',
+                        usageLimitMarked: false
+                    }));
+                    registeredUnverifiedCount += 1;
+                    consecutiveFailureCount = 0;
+                    recordMotherBatchOutcome('registered_unverified', { email: slot.email, detail: 'fresh_login_failed' });
+                    skippedIds.add(Number(slot.id));
+                    slot.registered = true;
+                    slot.motherPassword = finalPassword;
+                    slot.motherMfaLink = finalMfaLink;
+                    slot.motherLoginVerified = false;
+                    results.push({
+                        email: slot.email,
+                        password: finalPassword,
+                        mfaLink: finalMfaLink,
+                        enableMfa: true,
+                        loginVerified: false,
+                        registeredUnverified: true,
+                        error: lastError,
+                        resultPath: unverifiedResult.resultPath || error.resultPath || ''
+                    });
+                    const unverifiedText = `，注册/MFA 已完成但全新登录验登失败，已归类为“未验登”，不计入邮箱失败/连续失败（当前连续失败 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES}）`;
+                    logTask(
+                        task.jobKey,
+                        `母号注册完成但未验登 W${workerIndex} ${slot.email}: ${lastError}${unverifiedText}`,
+                        'warn'
+                    );
+                    await updateProgress(`母号注册完成但未验登 ${slot.email}: ${lastError}${unverifiedText}`);
+                    if (mode !== 'continuous' && attemptCount >= maxAttempts && getMotherBatchRegisteredCompletionCount() < targetCount) {
+                        noMoreSlots = true;
+                    }
+                    return;
+                }
                 if (isMotherBatchRegisterProxyFailure(error)) {
                     proxyInfrastructureFailureCount += 1;
                     recordMotherBatchOutcome('proxy_skipped', { email: slot.email, detail: 'proxy_or_network_failure' });
@@ -8212,6 +8585,23 @@ async function startMotherBatchRegisterTask(options = {}) {
                         'warn'
                     );
                     await updateProgress(`母号注册代理/网络失败 ${slot.email}: ${lastError}${proxyText}`);
+                    if (mode !== 'continuous' && attemptCount >= maxAttempts) {
+                        noMoreSlots = true;
+                    }
+                    return;
+                }
+                if (isMotherBatchRegisterEmailApiRateLimitFailure(error)) {
+                    emailApiRateLimitSkipCount += 1;
+                    recordMotherBatchOutcome('email_api_rate_limited', { email: slot.email, detail: 'email_api_429' });
+                    skippedIds.add(Number(slot.id));
+                    await store.releasePoolEmailReservation(slot.id).catch(() => { });
+                    const rateLimitText = `，接码邮箱 API 429/请求过多，已跳过本邮箱并等待全局取码节流，不计入邮箱注册失败/连续失败（当前连续失败 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES}）`;
+                    logTask(
+                        task.jobKey,
+                        `母号注册接码限流 W${workerIndex} ${slot.email}: ${lastError}${rateLimitText}`,
+                        'warn'
+                    );
+                    await updateProgress(`母号注册接码限流 ${slot.email}: ${lastError}${rateLimitText}`);
                     if (mode !== 'continuous' && attemptCount >= maxAttempts) {
                         noMoreSlots = true;
                     }
@@ -8307,7 +8697,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                         throw error;
                     }
                     if (!slot) {
-                        if (autoAcquireEmailApi && mode === 'auto' && successCount < targetCount && !aborted) {
+                        if (autoAcquireEmailApi && mode === 'auto' && getMotherBatchRegisteredCompletionCount() < targetCount && !aborted) {
                             try {
                                 await autoAcquireOneEmailFromApi(workerIndex);
                                 releaseTicket();
@@ -8352,26 +8742,34 @@ async function startMotherBatchRegisterTask(options = {}) {
                 ? `母号持续注册任务已启动，按当前邮箱池可用 ${targetCount} 个执行，并发 ${concurrency}，流程：${registerFlowText}`
                 : `母号批量注册任务已启动，并发 ${concurrency}，流程：${registerFlowText}${autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`);
             await Promise.all(Array.from({ length: concurrency }, (_, index) => worker(index + 1)));
-            const finalStatus = aborted || successCount <= 0 ? 'failed' : 'success';
+            const finalStatus = aborted || getMotherBatchRegisteredCompletionCount() <= 0 ? 'failed' : 'success';
             const proxyInfraText = proxyInfrastructureFailureCount
                 ? `，代理/网络跳过 ${proxyInfrastructureFailureCount} 次（未计入邮箱失败）`
+                : '';
+            const emailApiRateLimitText = emailApiRateLimitSkipCount
+                ? `，接码 API 限流跳过 ${emailApiRateLimitSkipCount} 次（未计入邮箱失败）`
+                : '';
+            const registeredUnverifiedText = registeredUnverifiedCount
+                ? `，注册完成但未验登 ${registeredUnverifiedCount}`
                 : '';
             const proxyIpProbeText = MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_ENABLED
                 ? `，代理IP校验 ${proxyIpProbeSuccessCount} 成功/${proxyIpProbeFailureCount} 失败，IP使用/冷却跳过 ${proxyExitIpCooldownSkipCount}`
                 : '';
             const finalMessage = aborted
                 ? (consecutiveFailureStop
-                    ? `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}因连续 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES} 次失败已停止：成功 ${successCount}，失败 ${failedCount}；最后错误：${String(lastError || '').slice(0, 120)}`
-                    : `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}已停止：成功 ${successCount}，失败 ${failedCount}${proxyInfraText}${proxyIpProbeText}`)
-                : (successCount > 0
-                    ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 ${successCount}，失败 ${failedCount}，流程：${registerFlowText}${proxyInfraText}${proxyIpProbeText}${enableMfa ? `，weekly 标记 ${weeklyMarkedCount}，monthly 忽略 ${monthlyIgnoredCount}` : ''}${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}`
+                    ? `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}因连续 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES} 次失败已停止：成功 ${successCount}${registeredUnverifiedText}，失败 ${failedCount}；最后错误：${String(lastError || '').slice(0, 120)}`
+                    : `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}已停止：成功 ${successCount}${registeredUnverifiedText}，失败 ${failedCount}${proxyInfraText}${emailApiRateLimitText}${proxyIpProbeText}`)
+                : (getMotherBatchRegisteredCompletionCount() > 0
+                    ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}已验登成功 ${successCount}${registeredUnverifiedText}，失败 ${failedCount}，流程：${registerFlowText}${proxyInfraText}${emailApiRateLimitText}${proxyIpProbeText}${enableMfa ? `，weekly 标记 ${weeklyMarkedCount}，monthly 忽略 ${monthlyIgnoredCount}` : ''}${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}`
                     : (failedCount > 0
-                        ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 0，失败 ${failedCount}${proxyInfraText}${proxyIpProbeText}，已对失败邮箱设置冷却${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}；最后错误：${String(lastError || '').slice(0, 120)}`
+                        ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 0${registeredUnverifiedText}，失败 ${failedCount}${proxyInfraText}${emailApiRateLimitText}${proxyIpProbeText}，已对失败邮箱设置冷却${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}；最后错误：${String(lastError || '').slice(0, 120)}`
                         : (proxyInfrastructureFailureCount > 0
-                            ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 0，代理/网络失败跳过 ${proxyInfrastructureFailureCount} 次，未计入邮箱失败${proxyIpProbeText}；最后错误：${String(lastError || '').slice(0, 120)}`
+                            ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 0，代理/网络失败跳过 ${proxyInfrastructureFailureCount} 次，未计入邮箱失败${emailApiRateLimitText}${proxyIpProbeText}；最后错误：${String(lastError || '').slice(0, 120)}`
+                            : (emailApiRateLimitSkipCount > 0
+                                ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 0，接码 API 限流跳过 ${emailApiRateLimitSkipCount} 次，未计入邮箱失败${proxyIpProbeText}；最后错误：${String(lastError || '').slice(0, 120)}`
                             : (lastError
                             ? `没有可用的邮箱 API 记录可用于母号批量注册；最后错误：${String(lastError || '').slice(0, 120)}`
-                            : '没有可用的邮箱 API 记录可用于母号批量注册'))));
+                            : '没有可用的邮箱 API 记录可用于母号批量注册')))));
             await updateProgress(finalMessage, 100, finalStatus);
         } catch (error) {
             lastError = error.message || String(error || '');
@@ -8436,6 +8834,51 @@ app.post('/api/admin/pool-emails/mother-batch-register', authenticateAdmin, asyn
             message: launched.mode === 'continuous'
                 ? `母号持续注册任务已启动，按当前邮箱池可用 ${launched.targetCount} 个执行，并发 ${concurrency}，流程：${launched.registerFlowText}`
                 : `母号批量注册任务已启动，目标 ${launched.targetCount} 个，并发 ${concurrency}，流程：${launched.registerFlowText}${launched.autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(launched.autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/api/admin/pool-emails/mother-batch-register-active', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        let jobKey = String(activeMotherBatchRegisterJob?.jobKey || '').trim();
+        let task = jobKey ? await store.getTaskStatus(jobKey).catch(() => null) : null;
+        if (!task || TERMINAL_TASK_STATUSES.has(String(task.status || ''))) {
+            const latest = await store.getLatestMotherBatchRegisterTask({ runningOnly: true }).catch(() => null);
+            if (latest?.job_key || latest?.jobKey) {
+                jobKey = String(latest.job_key || latest.jobKey || '').trim();
+                task = latest;
+            }
+        }
+        if (!jobKey || !task || String(task.status || '') !== 'running') {
+            return res.json({
+                success: true,
+                active: false,
+                message: '当前没有运行中的母号注册任务'
+            });
+        }
+        let summary = null;
+        try {
+            const parsed = task.raw_output ? JSON.parse(task.raw_output) : null;
+            if (parsed && typeof parsed === 'object' && parsed.kind === 'mother_batch_register') {
+                summary = parsed;
+            }
+        } catch (_) {
+            summary = null;
+        }
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
+        return res.json({
+            success: true,
+            active: true,
+            jobKey,
+            canStop: activeMotherBatchRegisterJob?.jobKey === jobKey,
+            status: task.status || 'running',
+            message: task.message || '母号注册任务运行中',
+            progress: Number(task.progress || 0),
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -8646,7 +9089,10 @@ app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req
             adminToken: storedConfig.adminToken,
             authType: storedConfig.authType
         });
-        const browserProxy = await getSub2ApiOAuthBrowserProxy();
+        const oauthSubmitMode = normalizeSub2ApiOAuthSubmitMode(req.body?.oauthMode ?? req.body?.oauth_mode ?? process.env.SUB2API_OAUTH_MODE ?? 'auto');
+        const oauthTimeoutMs = Math.max(60000, Number(req.body?.timeoutMs || req.body?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000);
+        const oauthHeadful = String(req.body?.headful || '').trim() === '1' || req.body?.headful === true;
+        const oauthUsedProxyKeys = new Set();
         const results = [];
         let successCount = 0;
         let failedCount = 0;
@@ -8674,13 +9120,21 @@ app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req
                 if (!authUrl || !sessionId) {
                     throw new Error('Sub2API 未返回 auth_url/session_id');
                 }
-                const childResult = await runSub2ApiOAuthBrowserChild({
+                const oauthProxy = await getSub2ApiOAuthSubmitProxy(oauthUsedProxyKeys);
+                const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
+                const oauthFlowConfig = {
                     authUrl,
                     redirectUri: storedConfig.redirectUri,
                     email: row.email,
                     password: row.password,
                     mfaLink: row.mfaLink,
-                    proxy: browserProxy,
+                    storageStatePath: getSub2ApiOAuthStorageStatePath(row.email),
+                    stripPromptLogin: true,
+                    proxy: oauthProxy.proxy,
+                    proxySourceKey: oauthProxy.sourceKey,
+                    proxyReusedInBatch: oauthProxy.reused,
+                    fingerprint: oauthFingerprint,
+                    fingerprintFlow: oauthFingerprint.flowName,
                     tiger: {
                         apiKey: tigerConfig.apiKey,
                         baseUrl: tigerConfig.baseUrl,
@@ -8688,10 +9142,48 @@ app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req
                         country: tigerConfig.country,
                         maxPrice: tigerConfig.maxPrice
                     },
-                    timeoutMs: Math.max(60000, Number(req.body?.timeoutMs || req.body?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000),
-                    headful: String(req.body?.headful || '').trim() === '1' || req.body?.headful === true
-                });
+                    timeoutMs: oauthTimeoutMs,
+                    headful: oauthHeadful
+                };
+                item.proxySource = oauthProxy.proxy ? (oauthProxy.sourceKey || 'proxy') : 'direct';
+                item.proxyReusedInBatch = Boolean(oauthProxy.reused);
+                item.fingerprintId = oauthFingerprint.profileId;
+                const oauthAttempts = [];
+                let childResult = null;
+                let usedOAuthMode = '';
+                if (oauthSubmitMode !== 'browser') {
+                    try {
+                        childResult = await runSub2ApiOAuthHttpChild(oauthFlowConfig);
+                        usedOAuthMode = 'http';
+                    } catch (error) {
+                        const httpMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+                        oauthAttempts.push({ mode: 'http', success: false, message: httpMessage });
+                        if (oauthSubmitMode === 'http') {
+                            throw new Error(`Sub2API HTTP OAuth 失败: ${httpMessage}`);
+                        }
+                    }
+                }
+                if (!childResult) {
+                    try {
+                        childResult = await runSub2ApiOAuthBrowserChild(oauthFlowConfig);
+                        usedOAuthMode = 'browser';
+                    } catch (error) {
+                        const browserMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+                        oauthAttempts.push({ mode: 'browser', success: false, message: browserMessage });
+                        if (oauthAttempts.length > 1) {
+                            throw new Error(oauthAttempts.map((attempt) => `${attempt.mode}: ${attempt.message}`).join('；'));
+                        }
+                        throw new Error(browserMessage);
+                    }
+                }
                 const callback = childResult.result || {};
+                if (!String(callback.code || '').trim()) {
+                    throw new Error(`Sub2API OAuth ${usedOAuthMode || oauthSubmitMode} 模式未返回 code`);
+                }
+                item.oauthMode = usedOAuthMode || oauthSubmitMode;
+                if (oauthAttempts.length) {
+                    item.oauthAttempts = oauthAttempts;
+                }
                 const created = await client.createOpenAIAccountFromOAuth({
                     sessionId,
                     code: callback.code,
@@ -8710,8 +9202,8 @@ app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req
                 });
                 item.success = true;
                 item.accountId = accountId;
-                item.phone = callback.phone || null;
-                item.message = accountId ? `已提交到 Sub2API，account_id=${accountId}` : '已提交到 Sub2API';
+                item.phone = callback.phone || callback.phone_number || null;
+                item.message = accountId ? `已通过 ${item.oauthMode || 'oauth'} 提交到 Sub2API，account_id=${accountId}` : `已通过 ${item.oauthMode || 'oauth'} 提交到 Sub2API`;
                 successCount += 1;
             } catch (error) {
                 const message = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
@@ -8734,6 +9226,7 @@ app.post('/api/admin/sub-accounts/sub2api-submit', authenticateAdmin, async (req
             skipped,
             successCount,
             failedCount,
+            oauthMode: oauthSubmitMode,
             results
         });
     } catch (error) {
@@ -8757,6 +9250,282 @@ app.delete('/api/admin/sub-accounts', authenticateAdmin, async (req, res) => {
             message: result.deleted > 0
                 ? `已删除 ${result.deleted} 个子号账号`
                 : '没有匹配到可删除的子号账号'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+function createAdminRouteError(statusCode, message) {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    return error;
+}
+
+async function submitAccountCredentialRowsToSub2Api(req, {
+    ids = [],
+    rows = [],
+    accountLabel = '账号',
+    emptyMessage = '选中的账号里没有可提交的账号',
+    markResult
+} = {}) {
+    const storedConfig = await getStoredSub2ApiConfig();
+    if (!storedConfig.baseUrl) {
+        throw createAdminRouteError(400, '请先配置 Sub2API Base URL');
+    }
+    if (!storedConfig.adminToken) {
+        throw createAdminRouteError(400, '请先配置 Sub2API Admin Token / Admin API Key');
+    }
+    const tigerConfig = await getStoredTigerSmsConfig();
+    if (!tigerConfig.apiKey) {
+        throw createAdminRouteError(400, '请先配置 Tiger SMS API Key');
+    }
+    if (!tigerConfig.serviceCode) {
+        throw createAdminRouteError(400, '请先配置 Tiger SMS 服务 code，用于 OAuth 手机验证');
+    }
+    if (!rows.length) {
+        throw createAdminRouteError(400, emptyMessage);
+    }
+
+    const requestedMap = new Set(rows.map((row) => Number(row.id)));
+    const skipped = ids.filter((id) => !requestedMap.has(Number(id))).length;
+    const client = createSub2ApiClient({
+        baseUrl: storedConfig.baseUrl,
+        adminToken: storedConfig.adminToken,
+        authType: storedConfig.authType
+    });
+    const oauthSubmitMode = normalizeSub2ApiOAuthSubmitMode(req.body?.oauthMode ?? req.body?.oauth_mode ?? process.env.SUB2API_OAUTH_MODE ?? 'auto');
+    const oauthTimeoutMs = Math.max(60000, Number(req.body?.timeoutMs || req.body?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000);
+    const oauthHeadful = String(req.body?.headful || '').trim() === '1' || req.body?.headful === true;
+    const oauthUsedProxyKeys = new Set();
+    const results = [];
+    let successCount = 0;
+    let failedCount = 0;
+    for (const row of rows) {
+        const item = {
+            id: row.id,
+            email: row.email,
+            success: false,
+            message: ''
+        };
+        try {
+            if (row.sub2apiSubmitted && !req.body?.resubmit) {
+                item.success = true;
+                item.skipped = true;
+                item.message = '已提交过，跳过；如需重提请勾选强制重提';
+                results.push(item);
+                continue;
+            }
+            const auth = await client.generateOpenAIAuthUrl({
+                redirectUri: storedConfig.redirectUri,
+                proxyId: storedConfig.proxyId
+            });
+            const authUrl = String(auth.auth_url || auth.authUrl || '').trim();
+            const sessionId = String(auth.session_id || auth.sessionId || '').trim();
+            if (!authUrl || !sessionId) {
+                throw new Error('Sub2API 未返回 auth_url/session_id');
+            }
+            const oauthProxy = await getSub2ApiOAuthSubmitProxy(oauthUsedProxyKeys);
+            const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
+            const oauthFlowConfig = {
+                authUrl,
+                redirectUri: storedConfig.redirectUri,
+                email: row.email,
+                password: row.password,
+                mfaLink: row.mfaLink,
+                storageStatePath: getSub2ApiOAuthStorageStatePath(row.email),
+                stripPromptLogin: true,
+                proxy: oauthProxy.proxy,
+                proxySourceKey: oauthProxy.sourceKey,
+                proxyReusedInBatch: oauthProxy.reused,
+                fingerprint: oauthFingerprint,
+                fingerprintFlow: oauthFingerprint.flowName,
+                tiger: {
+                    apiKey: tigerConfig.apiKey,
+                    baseUrl: tigerConfig.baseUrl,
+                    serviceCode: tigerConfig.serviceCode,
+                    country: tigerConfig.country,
+                    maxPrice: tigerConfig.maxPrice
+                },
+                timeoutMs: oauthTimeoutMs,
+                headful: oauthHeadful
+            };
+            item.proxySource = oauthProxy.proxy ? (oauthProxy.sourceKey || 'proxy') : 'direct';
+            item.proxyReusedInBatch = Boolean(oauthProxy.reused);
+            item.fingerprintId = oauthFingerprint.profileId;
+            const oauthAttempts = [];
+            let childResult = null;
+            let usedOAuthMode = '';
+            if (oauthSubmitMode !== 'browser') {
+                try {
+                    childResult = await runSub2ApiOAuthHttpChild(oauthFlowConfig);
+                    usedOAuthMode = 'http';
+                } catch (error) {
+                    const httpMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+                    oauthAttempts.push({ mode: 'http', success: false, message: httpMessage });
+                    if (oauthSubmitMode === 'http') {
+                        throw new Error(`Sub2API HTTP OAuth 失败: ${httpMessage}`);
+                    }
+                }
+            }
+            if (!childResult) {
+                try {
+                    childResult = await runSub2ApiOAuthBrowserChild(oauthFlowConfig);
+                    usedOAuthMode = 'browser';
+                } catch (error) {
+                    const browserMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+                    oauthAttempts.push({ mode: 'browser', success: false, message: browserMessage });
+                    if (oauthAttempts.length > 1) {
+                        throw new Error(oauthAttempts.map((attempt) => `${attempt.mode}: ${attempt.message}`).join('；'));
+                    }
+                    throw new Error(browserMessage);
+                }
+            }
+            const callback = childResult.result || {};
+            if (!String(callback.code || '').trim()) {
+                throw new Error(`Sub2API OAuth ${usedOAuthMode || oauthSubmitMode} 模式未返回 code`);
+            }
+            item.oauthMode = usedOAuthMode || oauthSubmitMode;
+            if (oauthAttempts.length) {
+                item.oauthAttempts = oauthAttempts;
+            }
+            const created = await client.createOpenAIAccountFromOAuth({
+                sessionId,
+                code: callback.code,
+                state: callback.state,
+                redirectUri: storedConfig.redirectUri,
+                proxyId: storedConfig.proxyId,
+                name: `${storedConfig.namePrefix || ''}${row.email}`,
+                groupIds: parseSub2ApiGroupIds(storedConfig.groupIdsText),
+                concurrency: storedConfig.concurrency,
+                priority: storedConfig.priority
+            });
+            const accountId = String(created.id || created.account_id || created.accountId || created?.account?.id || '').trim();
+            if (typeof markResult === 'function') {
+                await markResult(row.id, {
+                    success: true,
+                    accountId
+                });
+            }
+            item.success = true;
+            item.accountId = accountId;
+            item.phone = callback.phone || callback.phone_number || null;
+            item.message = accountId ? `已通过 ${item.oauthMode || 'oauth'} 提交到 Sub2API，account_id=${accountId}` : `已通过 ${item.oauthMode || 'oauth'} 提交到 Sub2API`;
+            successCount += 1;
+        } catch (error) {
+            const message = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+            if (typeof markResult === 'function') {
+                await markResult(row.id, {
+                    success: false,
+                    error: message
+                }).catch(() => { });
+            }
+            item.success = false;
+            item.message = message;
+            failedCount += 1;
+        }
+        results.push(item);
+    }
+
+    return {
+        success: successCount > 0,
+        message: `Sub2API 提交完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可提交` : ''}`,
+        requested: ids.length,
+        matched: rows.length,
+        skipped,
+        successCount,
+        failedCount,
+        oauthMode: oauthSubmitMode,
+        accountLabel,
+        results
+    };
+}
+
+app.get('/api/admin/unverified-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const items = await store.listUnverifiedAccounts();
+        res.json({ success: true, items });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/unverified-accounts/export', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        if (!ids.length) {
+            return res.status(400).json({
+                success: false,
+                message: '请先勾选要导出的未验登账号'
+            });
+        }
+        const rows = await store.listUnverifiedAccountCredentialExportRows(ids);
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: '选中的账号里没有可导出的未验登账号；需要注册/MFA 已完成并保存随机密码和 MFA'
+            });
+        }
+        const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
+        const markedCount = await store.markUnverifiedAccountCredentialsExported(rows.map((row) => row.id));
+        const fileName = `未验登邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
+        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
+        res.setHeader('X-PPlus-Exported-Count', String(rows.length));
+        res.setHeader('X-PPlus-Requested-Count', String(ids.length));
+        res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, ids.length - rows.length)));
+        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
+        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.send(fileBuffer);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/unverified-accounts/sub2api-submit', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的未验登账号' });
+        }
+        const rows = await store.listUnverifiedAccountCredentialExportRows(ids);
+        const result = await submitAccountCredentialRowsToSub2Api(req, {
+            ids,
+            rows,
+            accountLabel: '未验登账号',
+            emptyMessage: '选中的账号里没有可提交的未验登账号；需要注册/MFA 已完成并保存随机密码和 MFA',
+            markResult: (id, payload) => store.markUnverifiedAccountSub2apiResult(id, payload)
+        });
+        res.json(result);
+    } catch (error) {
+        const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
+        res.status(statusCode).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
+    }
+});
+
+app.delete('/api/admin/unverified-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要删除的未验登账号' });
+        }
+        const result = await store.deleteUnverifiedAccounts(ids);
+        res.json({
+            success: true,
+            ...result,
+            message: result.deleted > 0
+                ? `已删除 ${result.deleted} 个未验登账号`
+                : '没有匹配到可删除的未验登账号'
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });

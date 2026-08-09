@@ -3213,19 +3213,34 @@ def _collect_http_provider_workspaces(session_payload: Any) -> list[dict[str, An
         'currentWorkspace',
         'current_workspace',
     )
-    for key in selected_keys:
-        _merge_item(session_payload.get(key), source=f'session.{key}', preferred=True)
-    account = session_payload.get('account')
-    if isinstance(account, dict):
-        _merge_item(account, source='session.account', preferred=False)
-        for key in ('workspace', 'selectedWorkspace', 'selected_workspace'):
-            _merge_item(account.get(key), source=f'session.account.{key}', preferred=True)
-    for collection_key in ('workspaces', 'accounts'):
-        items = session_payload.get(collection_key)
-        if not isinstance(items, list):
-            continue
-        for index, item in enumerate(items):
-            _merge_item(item, source=f'session.{collection_key}[{index}]', preferred=False)
+
+    def _collect_from_payload(payload: Any, *, source_prefix: str) -> None:
+        if not isinstance(payload, dict):
+            return
+        for key in selected_keys:
+            _merge_item(payload.get(key), source=f'{source_prefix}.{key}', preferred=True)
+        account = payload.get('account')
+        if isinstance(account, dict):
+            _merge_item(account, source=f'{source_prefix}.account', preferred=False)
+            for key in ('workspace', 'selectedWorkspace', 'selected_workspace'):
+                _merge_item(account.get(key), source=f'{source_prefix}.account.{key}', preferred=True)
+        for collection_key in ('workspaces', 'accounts'):
+            items = payload.get(collection_key)
+            if not isinstance(items, list):
+                continue
+            for index, item in enumerate(items):
+                _merge_item(item, source=f'{source_prefix}.{collection_key}[{index}]', preferred=False)
+
+    _collect_from_payload(session_payload, source_prefix='session')
+    for nested_key in ('oai-client-auth-session', 'oai_client_auth_session', 'auth_session', 'authSession'):
+        nested_payload = session_payload.get(nested_key)
+        if isinstance(nested_payload, dict):
+            _collect_from_payload(nested_payload, source_prefix=f'session.{nested_key}')
+    page_obj = session_payload.get('page')
+    if isinstance(page_obj, dict):
+        page_payload = page_obj.get('payload')
+        if isinstance(page_payload, dict):
+            _collect_from_payload(page_payload, source_prefix='session.page.payload')
     return out
 
 
@@ -4033,11 +4048,11 @@ def _follow_http_authorize_chain_with_curl_cffi_session(
                 'bodySnippet': _compress_debug_text(body_text, limit=400),
             }
         )
+        if any(marker in merged for marker in interactive_markers):
+            raise RuntimeError('http_auth_login_required: 当前登录态未能直达 authorize，已回落到登录或验证交互页。')
         if any(marker in merged for marker in _ERROR_TEXT_MARKERS):
             detail = _extract_auth_error_detail(response_url) or _compress_debug_text(body_text, limit=220)
             raise RuntimeError(f'http_auth_authorize_failed: {detail or "authorize 页面返回错误。"}')
-        if any(marker in merged for marker in interactive_markers):
-            raise RuntimeError('http_auth_login_required: 当前登录态未能直达 authorize，已回落到登录或验证交互页。')
         raise RuntimeError(
             'http_auth_code_missing: authorize 未返回可用 code，'
             f'status={status}，url={_sanitize_url_for_log(response_url) or "unknown"}。'
@@ -4181,6 +4196,17 @@ def _extract_auth_page_type(payload: Any) -> str:
     return ''
 
 
+def _extract_auth_page_payload(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {}
+    page_obj = payload.get('page')
+    if isinstance(page_obj, dict):
+        page_payload = page_obj.get('payload')
+        if isinstance(page_payload, dict):
+            return page_payload
+    return {}
+
+
 def _auth_payload_has_phone_number(payload: Any) -> bool:
     if not isinstance(payload, dict):
         return False
@@ -4281,6 +4307,41 @@ def _is_email_otp_verification_step(payload: Any) -> bool:
     if page_type == 'mfa_challenge' or '/mfa-challenge/' in continue_url or '/mfa-challenge' in continue_url:
         return True
     return _is_email_verification_url(continue_url)
+
+
+def _is_mfa_challenge_step(payload: Any) -> bool:
+    continue_url = str(_extract_continue_url(payload) or '').strip().lower()
+    if '/mfa-challenge/email-otp' in continue_url:
+        return False
+    page_type = _extract_auth_page_type(payload).lower()
+    if page_type == 'mfa_challenge':
+        return True
+    return '/mfa-challenge' in continue_url
+
+
+def _extract_mfa_totp_factor_id(payload: Any) -> str:
+    page_payload = _extract_auth_page_payload(payload)
+    factor_id = str(page_payload.get('factor_id') or '').strip()
+    factors = page_payload.get('factors')
+    if isinstance(factors, list):
+        for factor in factors:
+            if not isinstance(factor, dict):
+                continue
+            factor_type = str(factor.get('factor_type') or factor.get('type') or '').strip().lower()
+            candidate_id = str(factor.get('id') or factor.get('factor_id') or '').strip()
+            if factor_type == 'totp' and candidate_id:
+                return candidate_id
+    if factor_id and factor_id.lower() != 'email-otp':
+        return factor_id
+    continue_url = str(_extract_continue_url(payload) or '').strip()
+    try:
+        parsed = urllib.parse.urlsplit(continue_url)
+        parts = [part for part in str(parsed.path or '').strip('/').split('/') if part]
+        if len(parts) >= 2 and parts[0].lower() == 'mfa-challenge' and parts[1].lower() != 'email-otp':
+            return parts[1]
+    except Exception:
+        pass
+    return ''
 
 
 def _is_login_password_step(payload: Any) -> bool:
@@ -5686,7 +5747,10 @@ async def _resolve_http_provider_workspace_context_for_consent(
 
     target_url = str(consent_url or '').strip()
     if not _is_codex_consent_url(target_url):
-        return _prefer_expected_workspace_context(cookie_workspace_ctx or current_workspace_ctx, normalized_expected_workspace_id)
+        return _prefer_expected_workspace_context(
+            cookie_workspace_ctx if cookie_workspace_id else current_workspace_ctx,
+            normalized_expected_workspace_id,
+        )
 
     try:
         _payload, status, body_text, response_url, response_headers = await _request_with_context(
@@ -5750,7 +5814,10 @@ async def _resolve_http_provider_workspace_context_for_consent(
             '【Codex OAuth】已通过纯 HTTP 再探测 consent 页面补齐 workspace 上下文，'
             f'workspace={str(selected_workspace.get("display_name") or selected_workspace.get("label") or cookie_workspace_id).strip() or cookie_workspace_id}',
         )
-    return _prefer_expected_workspace_context(cookie_workspace_ctx or current_workspace_ctx, normalized_expected_workspace_id)
+    return _prefer_expected_workspace_context(
+        cookie_workspace_ctx if cookie_workspace_id else current_workspace_ctx,
+        normalized_expected_workspace_id,
+    )
 
 
 async def _complete_http_codex_consent_via_http(
@@ -6180,9 +6247,6 @@ async def _follow_http_authorize_chain(
         )
         if any(marker in merged for marker in _BLOCK_PAGE_MARKERS):
             raise RuntimeError('http_auth_challenge_blocked: authorize 命中 Cloudflare challenge，纯 HTTP 无法继续。')
-        if any(marker in merged for marker in _ERROR_TEXT_MARKERS):
-            detail = _extract_auth_error_detail(response_url) or _compress_debug_text(body_text, limit=220)
-            raise RuntimeError(f'http_auth_authorize_failed: {detail or "authorize 页面返回错误。"}')
         interactive_markers = (
             'sign in',
             'log in',
@@ -6222,6 +6286,9 @@ async def _follow_http_authorize_chain(
                     current_url = str(auth_url or '').strip()
                     continue
             raise RuntimeError('http_auth_login_required: 当前登录态未能直达 authorize，已回落到登录/验证交互页。')
+        if any(marker in merged for marker in _ERROR_TEXT_MARKERS):
+            detail = _extract_auth_error_detail(response_url) or _compress_debug_text(body_text, limit=220)
+            raise RuntimeError(f'http_auth_authorize_failed: {detail or "authorize 页面返回错误。"}')
         raise RuntimeError(
             'http_auth_code_missing: authorize 未返回可用 code，'
             f'status={status}，url={_sanitize_url_for_log(response_url) or "unknown"}。'
@@ -6373,9 +6440,11 @@ async def run_codex_oauth_http_flow(
     managed_mail_frontend_base: str = '',
     managed_mail_latest_n: int = 20,
     expected_workspace_id: str = '',
+    return_callback_only: bool = False,
 ) -> dict[str, Any]:
     safe_email = str(email or '').strip()
-    activate_http_stage_feature_session(safe_email, 'codex_oauth_http')
+    fingerprint_flow = str(os.getenv('AIO_CODEX_OAUTH_HTTP_FINGERPRINT_FLOW') or '').strip() or 'codex_oauth_http'
+    activate_http_stage_feature_session(safe_email, fingerprint_flow)
     normalized_expected_workspace_id = str(expected_workspace_id or '').strip()
     state_path_text = str(storage_state_path or '').strip()
     state_path = Path(state_path_text).expanduser() if (state_path_text and Path(state_path_text).expanduser().exists()) else Path.cwd()
@@ -6763,6 +6832,22 @@ async def run_codex_oauth_http_flow(
             merged = '\n'.join([response_url, text]).lower()
             if any(marker in merged for marker in _BLOCK_PAGE_MARKERS):
                 raise RuntimeError('http_auth_challenge_blocked: HTTP 登录继续链路命中 Cloudflare challenge，纯 HTTP 无法继续。')
+            interactive_markers = (
+                '/log-in',
+                '/log-in/password',
+                '/email-verification',
+                '/phone-verification',
+                '/mfa',
+                'login_password',
+                'email-verification',
+                'phone-verification',
+                'passwordless',
+                'one-time code',
+                '2-step verification',
+                'mfa',
+            )
+            if any(marker in merged for marker in interactive_markers):
+                return
             if any(marker in merged for marker in _ERROR_TEXT_MARKERS):
                 detail = _extract_auth_error_detail(response_url) or _compress_debug_text(text, limit=220)
                 raise RuntimeError(f'http_auth_authorize_failed: {detail or "登录继续页面返回错误。"}')
@@ -6797,6 +6882,35 @@ async def run_codex_oauth_http_flow(
                     f'workspaceCount={decision.get("workspaceCount") or 0}。',
                 )
             return decision
+
+        def _merge_workspace_ctx_from_auth_payload(*, payload: Any, stage_name: str) -> None:
+            nonlocal workspace_ctx
+            payload_workspace_ctx = _prefer_expected_workspace_context(
+                _choose_http_provider_workspace_context(
+                    session_payload=payload,
+                    session_access_token='',
+                ),
+                normalized_expected_workspace_id,
+            )
+            payload_workspace_id = str(payload_workspace_ctx.get('workspace_id') or '').strip()
+            if not payload_workspace_id:
+                return
+            workspace_ctx = _merge_http_provider_workspace_context(workspace_ctx, payload_workspace_ctx)
+            selected_workspace = _workspace_context_selected_workspace(workspace_ctx)
+            trace.write(
+                {
+                    'ts': _iso_now(),
+                    'stage': f'{stage_name}_workspace_ctx_from_payload',
+                    'workspaceId': payload_workspace_id,
+                    'workspaceSource': str(payload_workspace_ctx.get('source') or '').strip(),
+                    'workspaceKind': str(selected_workspace.get('kind') or '').strip(),
+                    'workspaceName': _compress_debug_text(
+                        selected_workspace.get('display_name') or selected_workspace.get('label') or '',
+                        limit=120,
+                    ),
+                    'workspaceCount': len(payload_workspace_ctx.get('workspaces') or []),
+                }
+            )
 
         def _mask_phone_for_log(phone: str) -> str:
             value = str(phone or '').strip()
@@ -6879,6 +6993,7 @@ async def run_codex_oauth_http_flow(
             continue_url: str,
             source_stage: str,
         ) -> Optional[OAuthCallback]:
+            nonlocal phone_usage_committed
             add_phone_url = str(continue_url or '').strip()
             if not _is_auth_add_phone_url(add_phone_url):
                 return None
@@ -7000,6 +7115,19 @@ async def run_codex_oauth_http_flow(
                             f'Codex OAuth add-phone blacklist failed after send rejection: {blacklist_error}',
                         )
                     raise RuntimeError(f'http_auth_add_phone_failed: add-phone/send failed: {detail}')
+                sent_marker = globals().get('mark_http_phone_sent')
+                if callable(sent_marker):
+                    try:
+                        await asyncio.to_thread(sent_marker, candidate)
+                        trace.write(
+                            {
+                                'ts': _iso_now(),
+                                'stage': f'{source_stage}_add_phone_marked_sent',
+                                'phoneMasked': _mask_phone_for_log(phone_number),
+                            }
+                        )
+                    except Exception as sent_error:
+                        await _emit_log(log, 'warn', f'Codex OAuth add-phone sent status update failed: {sent_error}')
                 if send_continue_url:
                     await _open_continue_url(
                         stage_name=f'{source_stage}_add_phone_send_continue',
@@ -7035,6 +7163,22 @@ async def run_codex_oauth_http_flow(
                     raise RuntimeError(f'http_auth_add_phone_failed: phone-otp/validate failed: {detail}')
 
                 pending_phone_candidates.append(candidate)
+                try:
+                    await asyncio.to_thread(mark_http_phone_completed, candidate)
+                    phone_usage_committed = True
+                    trace.write(
+                        {
+                            'ts': _iso_now(),
+                            'stage': f'{source_stage}_add_phone_counted_after_validate',
+                            'phoneMasked': _mask_phone_for_log(phone_number),
+                        }
+                    )
+                except Exception as completed_error:
+                    await _emit_log(log, 'warn', f'Codex OAuth phone usage count update failed after phone validate: {completed_error}')
+                _merge_workspace_ctx_from_auth_payload(
+                    payload=validate_payload,
+                    stage_name=f'{source_stage}_add_phone_validate',
+                )
                 trace.write(
                     {
                         'ts': _iso_now(),
@@ -7188,7 +7332,123 @@ async def run_codex_oauth_http_flow(
                 return callback
             raise RuntimeError('http_auth_consent_failed: curl_cffi 未能完成 workspace/select 到 callback 的纯 HTTP 闭环。')
 
+        async def _submit_http_mfa_challenge_if_required(*, payload: Any) -> Optional[OAuthCallback]:
+            if not _is_mfa_challenge_step(payload):
+                return None
+            if not normalized_totp_secret:
+                raise RuntimeError('http_auth_mfa_required: 当前登录链路要求 Authenticator MFA，但未提供 mfaTotpSecret。')
+
+            mfa_factor_id = _extract_mfa_totp_factor_id(payload)
+            if not mfa_factor_id:
+                raise RuntimeError('http_auth_otp_failed: MFA challenge 缺少 totp factor_id。')
+
+            mfa_continue_url = str(_extract_continue_url(payload) or '').strip()
+            referer_url = mfa_continue_url or f'https://auth.openai.com/mfa-challenge/{mfa_factor_id}'
+            timeout_ms = int(max(15_000, float(timeout_sec) * 1000.0 / 3.0))
+            await _emit_log(log, 'info', '【Codex OAuth】HTTP 登录链路进入 Authenticator MFA challenge，准备提交 TOTP。')
+
+            issue_res = await _request_auth_api_with_context(
+                request_ctx,
+                stage='http_auth_mfa_issue_challenge',
+                path='/mfa/issue_challenge',
+                method='POST',
+                timeout_ms=timeout_ms,
+                trace=trace,
+                referer_url=referer_url,
+                json_body={'id': mfa_factor_id, 'type': 'totp', 'force_fresh_challenge': False},
+            )
+            issue_status = int(issue_res.get('status') or 0)
+            if issue_status not in {200, 201, 202, 204}:
+                err_code, err_msg = _extract_error(issue_res.get('payload'), str(issue_res.get('text') or ''))
+                raise RuntimeError(f'http_auth_otp_failed: MFA issue_challenge 失败：{err_msg or err_code or f"HTTP {issue_status}"}')
+
+            last_error = ''
+            for attempt in range(1, 4):
+                try:
+                    remaining_seconds = totp_seconds_remaining()
+                    code_value = generate_totp_code(normalized_totp_secret)
+                except Exception as error:
+                    raise RuntimeError(f'http_auth_otp_failed: 生成 MFA TOTP 验证码失败：{error}') from error
+
+                await _emit_log(
+                    log,
+                    'info',
+                    f'【Codex OAuth】使用 TOTP 提交 MFA challenge（attempt={attempt}/3, 剩余 {remaining_seconds}s）。',
+                )
+                verify_stage = f'http_auth_mfa_verify_totp_{attempt}'
+                verify_res = await _request_auth_api_with_context(
+                    request_ctx,
+                    stage=verify_stage,
+                    path='/mfa/verify',
+                    method='POST',
+                    timeout_ms=timeout_ms,
+                    trace=trace,
+                    referer_url=referer_url,
+                    json_body={'id': mfa_factor_id, 'type': 'totp', 'code': str(code_value)},
+                )
+                verify_status = int(verify_res.get('status') or 0)
+                verify_text = str(verify_res.get('text') or '')
+                verify_payload = verify_res.get('payload')
+                verify_continue_url = str(_extract_continue_url(verify_payload) or '').strip()
+                await _record_auth_page_decision(stage_name=verify_stage, payload=verify_payload)
+                _merge_workspace_ctx_from_auth_payload(payload=verify_payload, stage_name=verify_stage)
+
+                callback = _callback_from_url(
+                    url=verify_continue_url,
+                    expected_state=state,
+                    redirect_uri=oauth_cfg.redirect_uri,
+                )
+                if callback is not None and (callback.code or callback.error or callback.state):
+                    return callback
+
+                add_phone_callback = await _complete_http_add_phone_if_required(
+                    continue_url=verify_continue_url,
+                    source_stage=verify_stage,
+                )
+                if isinstance(add_phone_callback, OAuthCallback):
+                    return add_phone_callback
+
+                if verify_continue_url:
+                    await _open_continue_url(
+                        stage_name=f'http_auth_mfa_verify_continue_{attempt}',
+                        continue_url=verify_continue_url,
+                    )
+
+                consent_continue_url = ''
+                if _is_codex_consent_step(verify_payload):
+                    consent_continue_url = str(_extract_continue_url(verify_payload) or '').strip()
+                if (not consent_continue_url) and _is_codex_consent_url(verify_continue_url):
+                    consent_continue_url = str(verify_continue_url or '').strip()
+                if consent_continue_url:
+                    trace.write(
+                        {
+                            'ts': _iso_now(),
+                            'stage': 'http_auth_consent_detected_after_mfa',
+                            'continueUrl': _sanitize_url_for_log(consent_continue_url),
+                            'hints': _collect_auth_step_hints(verify_payload),
+                        }
+                    )
+                    return await _complete_http_codex_consent(consent_url=consent_continue_url)
+
+                if verify_status in {200, 201, 202, 204}:
+                    return None
+
+                err_code, err_msg = _extract_error(verify_payload, verify_text)
+                last_error = str(err_code or err_msg or f'HTTP {verify_status}')
+                low = f'{err_code}\n{err_msg}\n{verify_text}'.lower()
+                if (verify_status in {400, 401}) or any(marker in low for marker in _OTP_INVALID_MARKERS):
+                    wait_seconds = 1.0 if remaining_seconds > 3 else float(max(1, remaining_seconds + 1))
+                    await asyncio.sleep(wait_seconds)
+                    continue
+                break
+            raise RuntimeError(f'http_auth_otp_failed: MFA TOTP 提交失败：{last_error or "unknown"}')
+
         async def _submit_http_otp_if_required(*, payload: Any, preferred_send_path: str = '') -> Optional[OAuthCallback]:
+            mfa_callback = await _submit_http_mfa_challenge_if_required(payload=payload)
+            if isinstance(mfa_callback, OAuthCallback):
+                return mfa_callback
+            if _is_mfa_challenge_step(payload):
+                return None
             if not _is_email_otp_verification_step(payload):
                 return None
             await _emit_log(log, 'info', '【Codex OAuth】HTTP 登录链路进入 OTP/TOTP 验证，开始自动提交验证码。')
@@ -7771,6 +8031,68 @@ async def run_codex_oauth_http_flow(
         if not code:
             raise RuntimeError('http_auth_code_missing: OAuth 回调缺少 code。')
 
+        if bool(return_callback_only):
+            bound_phone_numbers = [
+                str(getattr(candidate, 'phone', '') or '').strip()
+                for candidate in pending_phone_candidates
+                if str(getattr(candidate, 'phone', '') or '').strip()
+            ]
+            phone_usage_committed = True
+            for candidate in list(pending_phone_candidates):
+                try:
+                    await asyncio.to_thread(mark_http_phone_completed, candidate)
+                    trace.write(
+                        {
+                            'ts': _iso_now(),
+                            'stage': 'http_auth_add_phone_counted_after_callback_only',
+                            'phoneMasked': _mask_phone_for_log(str(getattr(candidate, 'phone', '') or '')),
+                        }
+                    )
+                except Exception as error:
+                    await _emit_log(log, 'warn', f'Codex OAuth phone usage count update failed after callback-only flow: {error}')
+            pending_phone_candidates.clear()
+            try:
+                cfg = _load_codex_oauth_config_file()
+                usage_mode = _resolve_add_phone_local_usage_mode(cfg)
+                owner_marked = await asyncio.to_thread(
+                    mark_http_phone_completed_for_owner,
+                    cfg,
+                    owner_key=safe_email,
+                    log_fn=managed_mail_log_info,
+                    local_phone_usage_mode=usage_mode,
+                )
+                if owner_marked:
+                    trace.write(
+                        {
+                            'ts': _iso_now(),
+                            'stage': 'http_auth_add_phone_pending_owner_counted_after_callback_only',
+                            'owner': _mask_email(safe_email),
+                        }
+                    )
+            except Exception as error:
+                await _emit_log(log, 'warn', f'Codex OAuth pending phone owner count update failed after callback-only flow: {error}')
+            callback_params = {'code': code}
+            callback_state = str(callback.state or '').strip()
+            if callback_state:
+                callback_params['state'] = callback_state
+            callback_url = str(oauth_cfg.redirect_uri or '').strip()
+            if callback_url:
+                joiner = '&' if '?' in callback_url else '?'
+                callback_url = f'{callback_url}{joiner}{urllib.parse.urlencode(callback_params)}'
+            await _emit_log(log, 'success', '【Codex OAuth】callback-only 模式完成：已拿到 OAuth code/state，跳过本地 token exchange。')
+            return {
+                'success': True,
+                'code': code,
+                'state': callback_state,
+                'callback_url': callback_url,
+                'callbackUrl': callback_url,
+                'trace_path': trace_path,
+                'tracePath': trace_path,
+                'bound_phone': bound_phone_numbers[0] if bound_phone_numbers else '',
+                'phone_number': bound_phone_numbers[0] if bound_phone_numbers else '',
+                'bound_phone_numbers': bound_phone_numbers,
+            }
+
         await _emit_log(log, 'info', '【Codex OAuth】步骤 6/8：开始交换 access_token / refresh_token')
         token_resp = await _exchange_code_for_tokens_with_context(
             request_ctx,
@@ -7807,6 +8129,7 @@ async def run_codex_oauth_http_flow(
                 )
             except Exception as error:
                 await _emit_log(log, 'warn', f'Codex OAuth phone usage count update failed after credential persisted: {error}')
+        pending_phone_candidates.clear()
         try:
             cfg = _load_codex_oauth_config_file()
             usage_mode = _resolve_add_phone_local_usage_mode(cfg)
