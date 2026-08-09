@@ -1,6 +1,6 @@
 {
   "name": "plus-papay",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "ChatGPT Plus 自动化开通工具（PayPal 通道）：注册 → 0 元 Stripe Checkout → PayPal 支付 → 协议 token 入库",
   "license": "MIT",
   "main": "server.js",

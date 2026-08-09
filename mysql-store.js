@@ -1315,6 +1315,51 @@ async function ensureLegacyColumns() {
     await ensureIndex('unverified_account_pool', 'idx_unverified_account_pool_sub2api', ['is_active', 'sub2api_submitted', 'id']);
 
     await runExecute(
+        `CREATE TABLE IF NOT EXISTS unknown_account_pool (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            source_pool_email_id BIGINT UNSIGNED NULL DEFAULT NULL,
+            email VARCHAR(255) NOT NULL,
+            password VARCHAR(255) NOT NULL DEFAULT '',
+            mfa_link TEXT NULL,
+            usage_limit_type VARCHAR(16) NOT NULL DEFAULT 'unknown',
+            usage_limit_marked TINYINT(1) NOT NULL DEFAULT 0,
+            login_verified TINYINT(1) NOT NULL DEFAULT 1,
+            source_registered_at TIMESTAMP NULL DEFAULT NULL,
+            exported TINYINT(1) NOT NULL DEFAULT 0,
+            exported_at TIMESTAMP NULL DEFAULT NULL,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uniq_unknown_account_pool_email (email),
+            KEY idx_unknown_account_pool_source (source_pool_email_id),
+            KEY idx_unknown_account_pool_source_active (source_pool_email_id, is_active),
+            KEY idx_unknown_account_pool_export (is_active, exported, id)
+         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+    );
+    await ensureColumn('unknown_account_pool', 'source_pool_email_id', 'BIGINT UNSIGNED NULL DEFAULT NULL');
+    await ensureColumn('unknown_account_pool', 'email', 'VARCHAR(255) NOT NULL');
+    await ensureColumn('unknown_account_pool', 'password', "VARCHAR(255) NOT NULL DEFAULT ''");
+    await ensureColumn('unknown_account_pool', 'mfa_link', 'TEXT NULL');
+    await ensureColumn('unknown_account_pool', 'usage_limit_type', "VARCHAR(16) NOT NULL DEFAULT 'unknown'");
+    await ensureColumn('unknown_account_pool', 'usage_limit_marked', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('unknown_account_pool', 'login_verified', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('unknown_account_pool', 'source_registered_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('unknown_account_pool', 'exported', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('unknown_account_pool', 'exported_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('unknown_account_pool', 'sub2api_submitted', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('unknown_account_pool', 'sub2api_submitted_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('unknown_account_pool', 'sub2api_account_id', 'VARCHAR(128) NULL');
+    await ensureColumn('unknown_account_pool', 'sub2api_last_error', 'TEXT NULL');
+    await ensureColumn('unknown_account_pool', 'sub2api_last_attempt_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('unknown_account_pool', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn('unknown_account_pool', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
+    await ensureColumn('unknown_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+    await ensureIndex('unknown_account_pool', 'idx_unknown_account_pool_source', ['source_pool_email_id']);
+    await ensureIndex('unknown_account_pool', 'idx_unknown_account_pool_source_active', ['source_pool_email_id', 'is_active']);
+    await ensureIndex('unknown_account_pool', 'idx_unknown_account_pool_export', ['is_active', 'exported', 'id']);
+    await ensureIndex('unknown_account_pool', 'idx_unknown_account_pool_sub2api', ['is_active', 'sub2api_submitted', 'id']);
+
+    await runExecute(
         `CREATE TABLE IF NOT EXISTS sub2_account_pool (
             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
             source_pool_type VARCHAR(32) NOT NULL DEFAULT '',
@@ -1956,6 +2001,7 @@ async function ensureReady() {
     await syncWeeklyMotherAccountsToMotherPool();
     await syncMonthlyMotherAccountsToSubPool();
     await syncUnverifiedMotherAccountsToUnverifiedPool();
+    await syncUnknownMotherAccountsToUnknownPool();
     await migrateExistingSub2apiSubmittedAccountsToSub2Pool();
     await syncProductPlusConfirmedFlags();
     await initializeBaseData();
@@ -4787,7 +4833,7 @@ async function markMotherBatchCredentialsExported(ids = []) {
 async function deactivateDownflowPoolRecord(tableName, filter = {}) {
     const id = Number(filter.id || filter.poolEmailId || filter.sourcePoolEmailId || 0);
     const email = String(filter.email || '').trim();
-    if (!['mother_account_pool', 'sub_account_pool', 'unverified_account_pool'].includes(tableName) || (!id && !email)) {
+    if (!['mother_account_pool', 'sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'].includes(tableName) || (!id && !email)) {
         return 0;
     }
     const where = [];
@@ -4809,6 +4855,47 @@ async function deactivateDownflowPoolRecord(tableName, filter = {}) {
         params
     );
     return Number(result?.affectedRows || 0);
+}
+
+async function deactivateConflictingDownflowPoolRecords(activeTableName, peerTableNames = []) {
+    const allowedTables = new Set(['mother_account_pool', 'sub_account_pool', 'unverified_account_pool', 'unknown_account_pool']);
+    const activeTable = String(activeTableName || '').trim();
+    if (!allowedTables.has(activeTable)) {
+        return 0;
+    }
+    const peers = Array.from(new Set((Array.isArray(peerTableNames) ? peerTableNames : [])
+        .map((item) => String(item || '').trim())
+        .filter((item) => allowedTables.has(item) && item !== activeTable)));
+    let deactivated = 0;
+    for (const peerTable of peers) {
+        const result = await runExecute(
+            `UPDATE ${peerTable} peer
+                JOIN ${activeTable} active_pool
+                  ON active_pool.is_active = 1
+                 AND (
+                        (active_pool.source_pool_email_id IS NOT NULL AND peer.source_pool_email_id = active_pool.source_pool_email_id)
+                        OR LOWER(peer.email) = LOWER(active_pool.email)
+                     )
+               SET peer.is_active = 0,
+                   peer.updated_at = CURRENT_TIMESTAMP
+             WHERE peer.is_active = 1`
+        );
+        deactivated += Number(result?.affectedRows || 0);
+    }
+    return deactivated;
+}
+
+async function deactivatePeerPoolsForSync(activeTableName, peerTableNames = [], filter = {}) {
+    const id = Number(filter.id || filter.poolEmailId || filter.sourcePoolEmailId || 0);
+    const email = String(filter.email || '').trim();
+    if (id > 0 || email) {
+        let deactivated = 0;
+        for (const peerTable of peerTableNames) {
+            deactivated += await deactivateDownflowPoolRecord(peerTable, { id, email });
+        }
+        return deactivated;
+    }
+    return deactivateConflictingDownflowPoolRecords(activeTableName, peerTableNames);
 }
 
 async function syncWeeklyMotherAccountsToMotherPool(filter = {}) {
@@ -4869,8 +4956,7 @@ async function syncWeeklyMotherAccountsToMotherPool(filter = {}) {
     );
     const affected = Number(result?.affectedRows || 0);
     if (affected > 0) {
-        await deactivateDownflowPoolRecord('sub_account_pool', { id, email });
-        await deactivateDownflowPoolRecord('unverified_account_pool', { id, email });
+        await deactivatePeerPoolsForSync('mother_account_pool', ['sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'], { id, email });
     }
     return affected;
 }
@@ -4933,8 +5019,7 @@ async function syncMonthlyMotherAccountsToSubPool(filter = {}) {
     );
     const affected = Number(result?.affectedRows || 0);
     if (affected > 0) {
-        await deactivateDownflowPoolRecord('mother_account_pool', { id, email });
-        await deactivateDownflowPoolRecord('unverified_account_pool', { id, email });
+        await deactivatePeerPoolsForSync('sub_account_pool', ['mother_account_pool', 'unverified_account_pool', 'unknown_account_pool'], { id, email });
     }
     return affected;
 }
@@ -4996,8 +5081,71 @@ async function syncUnverifiedMotherAccountsToUnverifiedPool(filter = {}) {
     );
     const affected = Number(result?.affectedRows || 0);
     if (affected > 0) {
-        await deactivateDownflowPoolRecord('mother_account_pool', { id, email });
-        await deactivateDownflowPoolRecord('sub_account_pool', { id, email });
+        await deactivatePeerPoolsForSync('unverified_account_pool', ['mother_account_pool', 'sub_account_pool', 'unknown_account_pool'], { id, email });
+    }
+    return affected;
+}
+
+async function syncUnknownMotherAccountsToUnknownPool(filter = {}) {
+    const id = Number(filter.id || filter.poolEmailId || filter.sourcePoolEmailId || 0);
+    const email = String(filter.email || '').trim();
+    const where = [
+        'pe.is_active = 1',
+        'COALESCE(pe.mother_registered, 0) = 1',
+        'COALESCE(pe.mother_login_verified, 0) = 1',
+        "LOWER(TRIM(COALESCE(pe.codex_usage_limit_type, ''))) NOT IN ('', 'monthly', 'weekly')",
+        'COALESCE(pe.codex_usage_limit_marked, 0) = 0',
+        "LENGTH(TRIM(COALESCE(pe.mother_password, ''))) > 0",
+        "LENGTH(TRIM(COALESCE(pe.mother_mfa_link, ''))) > 0",
+        `NOT EXISTS (
+             SELECT 1
+               FROM sub2_account_pool sub2_sync
+              WHERE sub2_sync.is_active = 1
+                AND (sub2_sync.source_pool_email_id = pe.id OR sub2_sync.email = pe.email)
+              LIMIT 1
+         )`
+    ];
+    const params = [];
+    if (id > 0) {
+        where.push('pe.id = ?');
+        params.push(id);
+    } else if (email) {
+        where.push('LOWER(pe.email) = LOWER(?)');
+        params.push(email);
+    }
+
+    const result = await runExecute(
+        `INSERT INTO unknown_account_pool (
+             source_pool_email_id, email, password, mfa_link,
+             usage_limit_type, usage_limit_marked, login_verified,
+             source_registered_at, is_active
+         )
+         SELECT pe.id,
+                pe.email,
+                LEFT(COALESCE(pe.mother_password, ''), 255),
+                pe.mother_mfa_link,
+                COALESCE(NULLIF(LOWER(TRIM(pe.codex_usage_limit_type)), ''), 'unknown'),
+                COALESCE(pe.codex_usage_limit_marked, 0),
+                1,
+                pe.mother_registered_at,
+                1
+           FROM pool_emails pe
+          WHERE ${where.join(' AND ')}
+         ON DUPLICATE KEY UPDATE
+             source_pool_email_id = VALUES(source_pool_email_id),
+             password = VALUES(password),
+             mfa_link = VALUES(mfa_link),
+             usage_limit_type = VALUES(usage_limit_type),
+             usage_limit_marked = VALUES(usage_limit_marked),
+             login_verified = 1,
+             source_registered_at = COALESCE(VALUES(source_registered_at), unknown_account_pool.source_registered_at),
+             is_active = 1,
+             updated_at = CURRENT_TIMESTAMP`,
+        params
+    );
+    const affected = Number(result?.affectedRows || 0);
+    if (affected > 0) {
+        await deactivatePeerPoolsForSync('unknown_account_pool', ['mother_account_pool', 'sub_account_pool', 'unverified_account_pool'], { id, email });
     }
     return affected;
 }
@@ -5096,7 +5244,7 @@ async function markMotherAccountCredentialsExported(ids = []) {
 }
 
 async function deactivateAccountPoolRows(tableName, ids = []) {
-    if (!['mother_account_pool', 'sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
+    if (!['mother_account_pool', 'sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'].includes(tableName)) {
         throw new Error('invalid account pool table');
     }
     const normalizedIds = Array.isArray(ids)
@@ -5172,7 +5320,7 @@ async function deactivateAccountPoolRows(tableName, ids = []) {
             downflowParams.push(...emails);
         }
         if (downflowWhere.length) {
-            for (const downflowTable of ['mother_account_pool', 'sub_account_pool', 'unverified_account_pool']) {
+            for (const downflowTable of ['mother_account_pool', 'sub_account_pool', 'unverified_account_pool', 'unknown_account_pool']) {
                 const downflowResult = await runExecute(
                     `UPDATE ${downflowTable}
                         SET is_active = 0,
@@ -5206,6 +5354,10 @@ async function deleteSubAccounts(ids = []) {
 
 async function deleteUnverifiedAccounts(ids = []) {
     return deactivateAccountPoolRows('unverified_account_pool', ids);
+}
+
+async function deleteUnknownAccounts(ids = []) {
+    return deactivateAccountPoolRows('unknown_account_pool', ids);
 }
 
 
@@ -5289,6 +5441,8 @@ function buildAccountPoolListWhere(alias, options = {}) {
         where.push(`LOWER(COALESCE(${a}.source_pool_type, '')) = 'sub'`);
     } else if (hasSourcePoolType && ['unverified', 'unverified_account', 'unverified_accounts'].includes(normalized.sourceType)) {
         where.push(`LOWER(COALESCE(${a}.source_pool_type, '')) = 'unverified'`);
+    } else if (hasSourcePoolType && ['unknown', 'unknown_account', 'unknown_accounts'].includes(normalized.sourceType)) {
+        where.push(`LOWER(COALESCE(${a}.source_pool_type, '')) = 'unknown'`);
     }
     return { ...normalized, whereSql: where.join('\n           AND '), params };
 }
@@ -5330,7 +5484,7 @@ function mapAccountPoolListRow(row = {}) {
 }
 
 async function listAccountPoolRows(tableName, alias, options = {}) {
-    if (!['sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
+    if (!['sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'].includes(tableName)) {
         throw new Error('invalid account pool table');
     }
     const query = buildAccountPoolListWhere(alias, { ...options, hasSourceAccountId: false, hasSourcePoolType: false, hasSubmitColumns: true });
@@ -5406,7 +5560,8 @@ async function listAccountPoolRows(tableName, alias, options = {}) {
 async function migrateExistingSub2apiSubmittedAccountsToSub2Pool() {
     const sources = [
         { table: 'sub_account_pool', type: 'sub' },
-        { table: 'unverified_account_pool', type: 'unverified' }
+        { table: 'unverified_account_pool', type: 'unverified' },
+        { table: 'unknown_account_pool', type: 'unknown' }
     ];
     let migrated = 0;
     let deactivated = 0;
@@ -5472,6 +5627,11 @@ async function listSubAccounts(options = {}) {
     return listAccountPoolRows('sub_account_pool', 'sa', options);
 }
 
+async function listUnknownAccounts(options = {}) {
+    await syncUnknownMotherAccountsToUnknownPool();
+    return listAccountPoolRows('unknown_account_pool', 'uk', options);
+}
+
 async function listSubAccountCredentialExportRows(ids = []) {
     const normalizedIds = normalizeAccountPoolIds(ids);
     if (!normalizedIds.length) {
@@ -5524,7 +5684,7 @@ async function markSubAccountCredentialsExported(ids = []) {
 }
 
 async function markAccountPoolSub2apiFailure(tableName, id, result = {}) {
-    if (!['sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
+    if (!['sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'].includes(tableName)) {
         throw new Error('invalid account pool table');
     }
     const normalizedId = Number(id);
@@ -5551,7 +5711,7 @@ async function markSubAccountSub2apiResult(id, result = {}) {
 }
 
 async function listSub2apiSubmittedAccountExportRows(tableName, ids = [], options = {}) {
-    if (!['sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
+    if (!['sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'].includes(tableName)) {
         throw new Error('invalid sub2api export account pool table');
     }
     const normalizedIds = normalizeAccountPoolIds(ids);
@@ -5643,6 +5803,42 @@ async function listUnverifiedAccountCredentialExportRows(ids = []) {
     }));
 }
 
+async function listUnknownAccountCredentialExportRows(ids = []) {
+    const normalizedIds = normalizeAccountPoolIds(ids);
+    if (!normalizedIds.length) {
+        return [];
+    }
+    const rows = await runQuery(
+        `SELECT id, email, password, mfa_link,
+                usage_limit_type, usage_limit_marked, login_verified,
+                source_registered_at, exported, exported_at,
+                sub2api_submitted, sub2api_submitted_at, sub2api_account_id
+           FROM unknown_account_pool
+          WHERE is_active = 1
+            AND COALESCE(login_verified, 0) = 1
+            AND LENGTH(TRIM(COALESCE(password, ''))) > 0
+            AND LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0
+            AND id IN (${normalizedIds.map(() => '?').join(', ')})
+          ORDER BY id ASC`,
+        normalizedIds
+    );
+    return rows.map((row) => ({
+        id: row.id,
+        email: row.email || '',
+        password: row.password || '',
+        mfaLink: row.mfa_link || '',
+        usageLimitType: row.usage_limit_type || 'unknown',
+        usageLimitMarked: Number(row.usage_limit_marked || 0) === 1,
+        loginVerified: Number(row.login_verified || 0) === 1,
+        sourceRegisteredAt: row.source_registered_at,
+        exported: Number(row.exported || 0) === 1,
+        exportedAt: row.exported_at,
+        sub2apiSubmitted: Number(row.sub2api_submitted || 0) === 1,
+        sub2apiSubmittedAt: row.sub2api_submitted_at,
+        sub2apiAccountId: row.sub2api_account_id || ''
+    }));
+}
+
 async function markUnverifiedAccountCredentialsExported(ids = []) {
     const normalizedIds = normalizeAccountPoolIds(ids);
     if (!normalizedIds.length) {
@@ -5658,6 +5854,21 @@ async function markUnverifiedAccountCredentialsExported(ids = []) {
     return Number(result?.affectedRows || 0);
 }
 
+async function markUnknownAccountCredentialsExported(ids = []) {
+    const normalizedIds = normalizeAccountPoolIds(ids);
+    if (!normalizedIds.length) {
+        return 0;
+    }
+    const result = await runExecute(
+        `UPDATE unknown_account_pool
+            SET exported = 1,
+                exported_at = CURRENT_TIMESTAMP
+          WHERE id IN (${normalizedIds.map(() => '?').join(', ')})`,
+        normalizedIds
+    );
+    return Number(result?.affectedRows || 0);
+}
+
 async function markUnverifiedAccountSub2apiResult(id, result = {}) {
     if (!result?.success) {
         return markAccountPoolSub2apiFailure('unverified_account_pool', id, result);
@@ -5665,8 +5876,19 @@ async function markUnverifiedAccountSub2apiResult(id, result = {}) {
     return moveUnverifiedAccountToSub2Pool(id, result);
 }
 
+async function markUnknownAccountSub2apiResult(id, result = {}) {
+    if (!result?.success) {
+        return markAccountPoolSub2apiFailure('unknown_account_pool', id, result);
+    }
+    return moveUnknownAccountToSub2Pool(id, result);
+}
+
 async function listUnverifiedAccountSub2apiSubmittedExportRows(ids = [], options = {}) {
     return listSub2apiSubmittedAccountExportRows('unverified_account_pool', ids, options);
+}
+
+async function listUnknownAccountSub2apiSubmittedExportRows(ids = [], options = {}) {
+    return listSub2apiSubmittedAccountExportRows('unknown_account_pool', ids, options);
 }
 
 function normalizeSub2AccountMoveMetadata(input = {}) {
@@ -5685,7 +5907,7 @@ function normalizeSub2AccountMoveMetadata(input = {}) {
 }
 
 async function moveAccountPoolRowToSub2Pool(tableName, sourceType, id, metadata = {}) {
-    if (!['sub_account_pool', 'unverified_account_pool'].includes(tableName)) {
+    if (!['sub_account_pool', 'unverified_account_pool', 'unknown_account_pool'].includes(tableName)) {
         throw new Error('invalid account pool table');
     }
     const normalizedId = Number(id);
@@ -5795,6 +6017,10 @@ async function moveSubAccountToSub2Pool(id, metadata = {}) {
 
 async function moveUnverifiedAccountToSub2Pool(id, metadata = {}) {
     return moveAccountPoolRowToSub2Pool('unverified_account_pool', 'unverified', id, metadata);
+}
+
+async function moveUnknownAccountToSub2Pool(id, metadata = {}) {
+    return moveAccountPoolRowToSub2Pool('unknown_account_pool', 'unknown', id, metadata);
 }
 
 async function listSub2Accounts(options = {}) {
@@ -7283,6 +7509,8 @@ async function markPoolEmailMotherBatchResult(input = {}) {
         await syncMonthlyMotherAccountsToSubPool({ id, email });
     } else if (affected > 0 && loginVerified === 1 && (limitType === 'weekly' || marked === 1)) {
         await syncWeeklyMotherAccountsToMotherPool({ id, email });
+    } else if (affected > 0 && loginVerified === 1 && passwordValue && mfaLinkValue) {
+        await syncUnknownMotherAccountsToUnknownPool({ id, email });
     } else if (affected > 0 && loginVerified === 0 && passwordValue && mfaLinkValue) {
         await syncUnverifiedMotherAccountsToUnverifiedPool({ id, email });
     }
@@ -8584,11 +8812,19 @@ module.exports = {
     markUnverifiedAccountSub2apiResult,
     listUnverifiedAccountSub2apiSubmittedExportRows,
     moveUnverifiedAccountToSub2Pool,
+    syncUnknownMotherAccountsToUnknownPool,
+    listUnknownAccounts,
+    listUnknownAccountCredentialExportRows,
+    markUnknownAccountCredentialsExported,
+    markUnknownAccountSub2apiResult,
+    listUnknownAccountSub2apiSubmittedExportRows,
+    moveUnknownAccountToSub2Pool,
     listSub2Accounts,
     listSub2AccountCredentialExportRows,
     markSub2AccountsExported,
     deleteSub2Accounts,
     deleteUnverifiedAccounts,
+    deleteUnknownAccounts,
     splitPoolEmails,
     deletePoolEmail,
     deactivatePoolEmails,

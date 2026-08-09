@@ -9238,17 +9238,26 @@ function sendAccountPoolListResponse(res, result, fallbackOptions = {}) {
 function normalizeSub2ApiSubmitSourceType(value) {
     const raw = String(value || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
     if (['unverified', 'unverified_account', 'unverified_accounts'].includes(raw)) return 'unverified';
+    if (['unknown', 'unknown_account', 'unknown_accounts'].includes(raw)) return 'unknown';
     return 'sub';
 }
 
 function getSub2ApiSubmitSourceLabel(sourceType) {
-    return normalizeSub2ApiSubmitSourceType(sourceType) === 'unverified' ? '未验登账号' : '子号账号';
+    const normalized = normalizeSub2ApiSubmitSourceType(sourceType);
+    if (normalized === 'unverified') return '未验登账号';
+    if (normalized === 'unknown') return '未知号池账号';
+    return '子号账号';
 }
 
 function getSub2ApiSubmitEmptyMessage(sourceType) {
-    return normalizeSub2ApiSubmitSourceType(sourceType) === 'unverified'
-        ? '选中的账号里没有可提交的未验登账号；需要注册/MFA 已完成并保存随机密码和 MFA'
-        : '选中的账号里没有可提交的子号；需要账号已完成密码、MFA，并通过全新登录验证';
+    const normalized = normalizeSub2ApiSubmitSourceType(sourceType);
+    if (normalized === 'unverified') {
+        return '选中的账号里没有可提交的未验登账号；需要注册/MFA 已完成并保存随机密码和 MFA';
+    }
+    if (normalized === 'unknown') {
+        return '选中的账号里没有可提交的未知号池账号；需要账号已完成密码、MFA，并通过全新登录验证';
+    }
+    return '选中的账号里没有可提交的子号；需要账号已完成密码、MFA，并通过全新登录验证';
 }
 
 function parseTaskSummaryByKind(task = {}, kind = '') {
@@ -9562,6 +9571,8 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
                         };
                         if (normalizedSourceType === 'unverified') {
                             await store.markUnverifiedAccountSub2apiResult(row.id, metadata);
+                        } else if (normalizedSourceType === 'unknown') {
+                            await store.markUnknownAccountSub2apiResult(row.id, metadata);
                         } else {
                             await store.markSubAccountSub2apiResult(row.id, metadata);
                         }
@@ -9574,6 +9585,8 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
                     lastError = message;
                     if (normalizedSourceType === 'unverified') {
                         await store.markUnverifiedAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
+                    } else if (normalizedSourceType === 'unknown') {
+                        await store.markUnknownAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
                     } else {
                         await store.markSubAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
                     }
@@ -9866,6 +9879,134 @@ app.delete('/api/admin/unverified-accounts', authenticateAdmin, async (req, res)
             message: result.deleted > 0
                 ? `已删除 ${result.deleted} 个未验登账号`
                 : '没有匹配到可删除的未验登账号'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/api/admin/unknown-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const options = normalizeAdminAccountListOptions(req.query || {});
+        const result = await store.listUnknownAccounts(options);
+        return sendAccountPoolListResponse(res, result, options);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/unknown-accounts/export', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        if (!ids.length) {
+            return res.status(400).json({
+                success: false,
+                message: '请先勾选要导出的未知号池账号'
+            });
+        }
+        const rows = await store.listUnknownAccountCredentialExportRows(ids);
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: '选中的账号里没有可导出的未知号池账号；需要账号已完成密码、MFA，并通过全新登录验证'
+            });
+        }
+        const lines = rows.map((row) => `${row.email}--${row.password}--${row.mfaLink}`);
+        const markedCount = await store.markUnknownAccountCredentialsExported(rows.map((row) => row.id));
+        const fileName = `未知号池邮箱-密码-MFA_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
+        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
+        res.setHeader('X-PPlus-Exported-Count', String(rows.length));
+        res.setHeader('X-PPlus-Requested-Count', String(ids.length));
+        res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, ids.length - rows.length)));
+        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
+        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.send(fileBuffer);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/unknown-accounts/sub2api-export', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        const exportAll = req.body?.all === true || String(req.body?.scope || '').trim().toLowerCase() === 'all';
+        if (!ids.length && !exportAll) {
+            return res.status(400).json({
+                success: false,
+                message: '请先勾选要导出的已提交 Sub2 未知号池账号，或选择导出全部已提交'
+            });
+        }
+        const rows = await store.listUnknownAccountSub2apiSubmittedExportRows(ids, { all: exportAll });
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: '没有可导出的已提交 Sub2 未知号池账号'
+            });
+        }
+        sendSub2SubmittedAccountExport(res, rows, {
+            requestedCount: exportAll ? rows.length : ids.length,
+            label: '未知号池'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/unknown-accounts/sub2api-submit', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要提交到 Sub2API 的未知号池账号' });
+        }
+        const rows = await store.listUnknownAccountCredentialExportRows(ids);
+        const launched = await startSub2ApiSubmitTask({
+            sourceType: 'unknown',
+            ids,
+            rows,
+            reqBody: req.body || {}
+        });
+        res.json({
+            success: true,
+            jobKey: launched.task.jobKey,
+            sourceType: launched.sourceType,
+            requested: ids.length,
+            matched: rows.length,
+            skipped: launched.skipped,
+            targetCount: launched.targetCount,
+            oauthMode: launched.oauthMode,
+            message: `Sub2API 后台提交任务已启动：未知号池账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可提交` : ''}`
+        });
+    } catch (error) {
+        const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
+        res.status(statusCode).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
+    }
+});
+
+app.delete('/api/admin/unknown-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = Array.isArray(req.body?.ids)
+            ? Array.from(new Set(req.body.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
+            : [];
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要删除的未知号池账号' });
+        }
+        const result = await store.deleteUnknownAccounts(ids);
+        res.json({
+            success: true,
+            ...result,
+            message: result.deleted > 0
+                ? `已删除 ${result.deleted} 个未知号池账号`
+                : '没有匹配到可删除的未知号池账号'
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
