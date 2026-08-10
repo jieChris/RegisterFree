@@ -386,9 +386,44 @@ async function saveFailureScreenshot(page, prefix = 'register_openai_error') {
 
     const screenshotDir = path.join(__dirname, 'debug_screenshots', '注册');
     fs.mkdirSync(screenshotDir, { recursive: true });
-    const screenshotPath = path.join(screenshotDir, `${prefix}_${Date.now()}.png`);
+    const safePrefix = sanitizeArtifactFileName(prefix);
+    const baseName = `${safePrefix}_${Date.now()}`;
+    const screenshotPath = path.join(screenshotDir, `${baseName}.png`);
+    const metaPath = path.join(screenshotDir, `${baseName}.json`);
     await page.screenshot({ path: screenshotPath, fullPage: true });
+    const metadata = { capturedAt: new Date().toISOString(), url: '', title: '', bodyText: '', viewport: null, visibleElements: [] };
+    try { metadata.url = page.url(); } catch (_) { }
+    try { metadata.title = await page.title(); } catch (_) { }
+    try { metadata.viewport = page.viewportSize(); } catch (_) { }
+    try {
+        const bodyText = await page.textContent('body', { timeout: 2500 }).catch(() => '');
+        metadata.bodyText = String(bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 6000);
+    } catch (_) { }
+    try {
+        metadata.visibleElements = await page.locator('button, a, input, textarea, select, [role="button"]').evaluateAll((nodes) => {
+            const pick = [];
+            for (const node of nodes) {
+                if (!node || !node.getBoundingClientRect) continue;
+                const rect = node.getBoundingClientRect();
+                const style = window.getComputedStyle(node);
+                if (!style || style.visibility === 'hidden' || style.display === 'none' || rect.width < 2 || rect.height < 2) continue;
+                const text = String(node.innerText || node.textContent || node.value || '').replace(/\s+/g, ' ').trim();
+                const label = String(node.getAttribute('aria-label') || node.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim();
+                pick.push({
+                    tag: String(node.tagName || '').toLowerCase(),
+                    type: String(node.getAttribute('type') || ''),
+                    name: String(node.getAttribute('name') || ''),
+                    text: text.slice(0, 120),
+                    label: label.slice(0, 120)
+                });
+                if (pick.length >= 24) break;
+            }
+            return pick;
+        }).catch(() => []);
+    } catch (_) { }
+    fs.writeFileSync(metaPath, JSON.stringify({ screenshotPath, ...metadata }, null, 2), 'utf8');
     console.log(`📸 [系统] 异常截图已保存: ${screenshotPath}`);
+    console.log(`🧾 [系统] 异常页面元信息已保存: ${metaPath}`);
     return screenshotPath;
 }
 
@@ -401,9 +436,14 @@ function sanitizeArtifactFileName(value) {
 }
 
 function writeRegisterSessionArtifact(email, sessionData, meta = {}) {
-    const artifactDir = path.join(__dirname, 'product_files', 'session');
+    const explicitPath = String(process.env.REGISTER_SESSION_ARTIFACT_PATH
+        || process.env.PPLUS_REGISTER_SESSION_ARTIFACT_PATH
+        || '').trim();
+    const artifactDir = explicitPath
+        ? path.dirname(explicitPath)
+        : path.join(__dirname, 'product_files', 'session');
     fs.mkdirSync(artifactDir, { recursive: true });
-    const artifactPath = path.join(artifactDir, `${sanitizeArtifactFileName(email)}.json`);
+    const artifactPath = explicitPath || path.join(artifactDir, `${sanitizeArtifactFileName(email)}.json`);
     const payload = {
         email,
         capturedAt: new Date().toISOString(),
@@ -967,6 +1007,27 @@ async function isFormValidationError(page) {
     }
 }
 
+async function isRegisterPasswordSubmitErrorPage(page) {
+    try {
+        const currentUrl = String(page.url() || '').toLowerCase();
+        const bodyText = String(await page.textContent('body', { timeout: 2000 }).catch(() => '') || '');
+        const normalized = bodyText.replace(/\s+/g, ' ').trim().toLowerCase();
+        const stillCreatePassword = currentUrl.includes('/create-account/password')
+            || normalized.includes('create a password')
+            || normalized.includes('create your password')
+            || normalized.includes('your password must contain');
+        return Boolean(stillCreatePassword && (
+            normalized.includes('failed to create account')
+            || normalized.includes('please try again')
+            || normalized.includes('could not create account')
+            || normalized.includes('unable to create account')
+            || normalized.includes('创建账号失败')
+        ));
+    } catch (_) {
+        return false;
+    }
+}
+
 async function isUserAlreadyExistsPage(page) {
     try {
         const url = page.url();
@@ -1211,6 +1272,11 @@ async function runRegistrationFlow() {
     // (静默) Banner
 
     const poolEmailId = Number(process.env.POOL_EMAIL_ID || 0) || 0;
+    const browserRegisterDbWriteEnabled = !['0', 'false', 'no', 'off'].includes(String(
+        process.env.PPLUS_BROWSER_REGISTER_DB_WRITE
+        ?? process.env.PPLUS_BROWSER_REGISTER_DIAGNOSTIC_DB_WRITE
+        ?? '1'
+    ).trim().toLowerCase());
     const rawPoolEmail = String(process.env.POOL_EMAIL || '').trim().toLowerCase();
     const poolImapPass = String(process.env.POOL_EMAIL_PASSWORD || '');
     const poolClientId = String(process.env.POOL_EMAIL_CLIENT_ID || '');
@@ -1241,11 +1307,13 @@ async function runRegistrationFlow() {
     };
 
     // 注册阶段使用独立代理配置：register_proxy 为空/direct 时走本机出口；支付阶段仍使用全局 proxy。
-    let proxyValue = '';
-    try {
-        proxyValue = await store.getActiveProxy('register_proxy');
-    } catch (e) {
-        console.warn(`⚠️  [系统] 无法从后端获取注册代理配置: ${e.message}`);
+    let proxyValue = String(process.env.BROWSER_REGISTER_PROXY || process.env.PPLUS_BROWSER_REGISTER_PROXY || '').trim();
+    if (!proxyValue) {
+        try {
+            proxyValue = await store.getActiveProxy('register_proxy');
+        } catch (e) {
+            console.warn(`⚠️  [系统] 无法从后端获取注册代理配置: ${e.message}`);
+        }
     }
 
     const poolEmailApiEnabled = String(process.env.POOL_EMAIL_API_ENABLED || '1') !== '0';
@@ -1585,6 +1653,30 @@ async function runRegistrationFlow() {
         // 在这些页面上即使 body 短暂出现风控关键词，也不应当作"超时错误页"恢复
         const isLegitProgressUrl = (url) => /\/(email-verification|verify-email|password|otp|two-factor|onboarding)\b/i.test(String(url || ''));
 
+        const strictRegisterPasswordBeforeOtp = !['0', 'false', 'no', 'off'].includes(
+            String(process.env.PPLUS_BROWSER_REGISTER_PASSWORD_BEFORE_EMAIL_OTP
+                || process.env.PPLUS_REGISTER_PASSWORD_BEFORE_EMAIL_OTP
+                || '1').trim().toLowerCase()
+        );
+        const skipSessionFetchAfterRegister = ['1', 'true', 'yes', 'on'].includes(
+            String(process.env.PPLUS_BROWSER_REGISTER_SKIP_SESSION_FETCH_AFTER_REGISTER
+                || process.env.PPLUS_BROWSER_REGISTER_SKIP_SESSION_FETCH
+                || '').trim().toLowerCase()
+        );
+        const configuredRegistrationPassword = String(
+            process.env.OPENAI_ACCOUNT_PASSWORD
+            || process.env.PPLUS_BROWSER_REGISTER_ACCOUNT_PASSWORD
+            || process.env.PPLUS_REGISTER_ACCOUNT_PASSWORD
+            || process.env.REGISTER_ACCOUNT_PASSWORD
+            || ''
+        ).trim();
+        let registrationPasswordSetBeforeOtp = false;
+        let generatedRegistrationPassword = configuredRegistrationPassword;
+        let passwordLoginSignUpFallbackCount = 0;
+        const maxPasswordLoginSignUpFallbacks = Math.max(1, Math.min(5, Number(
+            process.env.PPLUS_BROWSER_REGISTER_PASSWORD_LOGIN_SIGNUP_MAX || '3'
+        ) || 3));
+
         const isOperationTimedOutPage = async () => {
             try {
                 const currentUrl = page.url();
@@ -1600,6 +1692,28 @@ async function runRegistrationFlow() {
                     || bodyText.includes('糟糕，出错了')
                     || normalized.includes('oops, an error occurred')
                     || normalized.includes('unknown error:');
+            } catch (_) {
+                return false;
+            }
+        };
+
+
+        const isMissingSessionPage = async () => {
+            try {
+                const currentUrl = String(page.url() || '').toLowerCase();
+                if (isLegitProgressUrl(currentUrl)) {
+                    return false;
+                }
+                const titleText = String(await page.title().catch(() => '') || '').toLowerCase();
+                const bodyText = String(await page.textContent('body', { timeout: 2500 }).catch(() => '') || '');
+                const normalized = bodyText.replace(/\s+/g, ' ').trim().toLowerCase();
+                return currentUrl.includes('is_missing_session')
+                    || titleText.includes('your session has ended')
+                    || normalized.includes('your session has ended')
+                    || normalized.includes('continue by logging in')
+                    || normalized.includes('is_missing_session')
+                    || normalized.includes('missing session')
+                    || normalized.includes('log in to chatgpt');
             } catch (_) {
                 return false;
             }
@@ -1638,6 +1752,10 @@ async function runRegistrationFlow() {
         // 同一段流程中已尝试过的 OpenAI 临时错误页恢复次数；超过阈值再让父进程换号/换代理
         let operationTimedOutRecoverCount = 0;
         const MAX_OPERATION_TIMEOUT_RECOVERIES = 3;
+        let missingSessionRecoverCount = 0;
+        const MAX_MISSING_SESSION_RECOVERIES = Math.max(1, Math.min(8, Number(
+            process.env.PPLUS_BROWSER_REGISTER_MISSING_SESSION_MAX || '4'
+        ) || 4));
 
         const recoverOperationTimeout = async () => {
             await assertNotOpenAiDeviceVerificationPage(page);
@@ -1722,6 +1840,26 @@ async function runRegistrationFlow() {
             return true;
         };
 
+        const isPasswordLoginPageWithSignUp = async () => {
+            try {
+                const currentUrl = String(page.url() || '').toLowerCase();
+                const bodyText = String(await page.textContent('body', { timeout: 2000 }).catch(() => '') || '');
+                const normalized = bodyText.replace(/\s+/g, ' ').trim().toLowerCase();
+                const hasLoginPasswordInput = await page.locator('input[type="password"]:not([name="new-password"])').first().isVisible().catch(() => false);
+                const hasSignUpLink = await page.getByRole('link', { name: /^\s*sign\s*up\s*$/i }).first().isVisible().catch(() => false)
+                    || await page.locator('a[href="/create-account"], a[href*="/create-account"]').first().isVisible().catch(() => false)
+                    || /don.?t have an account\??\s*sign up/i.test(bodyText);
+                return Boolean(
+                    hasSignUpLink
+                    && (currentUrl.includes('/log-in/password')
+                        || hasLoginPasswordInput
+                        || normalized.includes('enter your password'))
+                );
+            } catch (_) {
+                return false;
+            }
+        };
+
         const waitForNextRegistrationStep = async (timeout = 15000) => {
             const deadline = Date.now() + timeout;
 
@@ -1732,7 +1870,22 @@ async function runRegistrationFlow() {
                     continue;
                 }
 
-                if (await page.locator('input[name="new-password"]').first().isVisible().catch(() => false)) {
+                if (await isMissingSessionPage()) {
+                    if (await recoverMissingSessionToCreateAccount('等待下一步_missing_session')) {
+                        return 'create_account_email';
+                    }
+                    return 'missing_session';
+                }
+
+                if (await isCreateAccountEmailPage()) {
+                    return 'create_account_email';
+                }
+
+                if (await isPasswordLoginPageWithSignUp()) {
+                    return 'login_password_sign_up';
+                }
+
+                if (await findVisibleRegistrationPasswordInput(0)) {
                     return 'password';
                 }
 
@@ -1803,10 +1956,33 @@ async function runRegistrationFlow() {
         };
 
         // 自动刷新辅助函数：如果页面内容过少（空白）或崩溃，则持续刷新直到成功或达到上限
+        const saveDiagnosticLiveScreenshot = async (label) => {
+            const enabled = String(process.env.PPLUS_BROWSER_REGISTER_DIAGNOSTIC || '').trim() === '1'
+                || String(process.env.PPLUS_SAVE_REGISTER_RETRY_SCREENSHOTS || '').trim() === '1';
+            if (!enabled) return null;
+            try {
+                return await saveFailureScreenshot(
+                    page,
+                    `register_openai_error_${sanitizeArtifactFileName(email)}_${sanitizeArtifactFileName(label)}`
+                );
+            } catch (captureErr) {
+                console.warn(`⚠️  [诊断] 保存真实页面截图失败 (${label}): ${captureErr?.message || captureErr}`);
+                return null;
+            }
+        };
+
         const ensurePageLoaded = async (selector, actionName = "未知步骤", maxReloads = 5, waitTimeout = 30000) => {
             for (let i = 0; i < maxReloads; i++) {
                 try {
                     await assertNotOpenAiDeviceVerificationPage(page);
+                    if (await isMissingSessionPage()) {
+                        if (await recoverMissingSessionToCreateAccount(`${actionName}_missing_session_attempt_${i + 1}`)) {
+                            if (selector) {
+                                await page.waitForSelector(selector, { visible: true, timeout: waitTimeout });
+                            }
+                            return true;
+                        }
+                    }
                     // 命中 OpenAI 临时错误页，先自动点击 Try again 恢复；恢复不成再交给父进程重试
                     if (await isAuthErrorPage()) {
                         if (await recoverOperationTimeout()) {
@@ -1838,6 +2014,9 @@ async function runRegistrationFlow() {
                     // 如果 body 只有几个字符，或者内容太短，判定为加载失败/空白
                     if (bodyText.trim().length < 50) {
                         console.warn(`⚠️  [Warn] 检测到页面可能为空白 (${actionName})，正在尝试第 ${i + 1} 次刷新...`);
+                        if (i >= maxReloads - 1) {
+                            await saveDiagnosticLiveScreenshot(`${actionName}_blank_attempt_${i + 1}`);
+                        }
                         await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {
                             // 如果 reload 失败（可能页面彻底死掉），尝试重新 goto
                             return page.goto(page.url(), { waitUntil: 'domcontentloaded' });
@@ -1853,6 +2032,19 @@ async function runRegistrationFlow() {
                     return true; // 成功加载
                 } catch (err) {
                     // OpenAI 鉴权出错页：先点 Try again，仍恢复不了再快速失败
+                    if (await isMissingSessionPage()) {
+                        if (await recoverMissingSessionToCreateAccount(`${actionName}_missing_session_catch_${i + 1}`)) {
+                            if (selector) {
+                                const visible = await page.locator(selector).first().isVisible().catch(() => false);
+                                if (visible) {
+                                    return true;
+                                }
+                                await page.waitForSelector(selector, { visible: true, timeout: waitTimeout });
+                                return true;
+                            }
+                            return true;
+                        }
+                    }
                     if (String(err?.message || '').includes('OpenAI 鉴权服务异常')
                         || (await isAuthErrorPage())) {
                         if (await recoverOperationTimeout()) {
@@ -1868,6 +2060,7 @@ async function runRegistrationFlow() {
                         throw new Error(`OpenAI 鉴权服务异常 (auth/error)，自动重试后仍未恢复，URL=${page.url()}`);
                     }
                     console.warn(`⚠️  [Warn] ${actionName} 等待超时或崩溃: ${err.message}，正在刷新...`);
+                    await saveDiagnosticLiveScreenshot(`${actionName}_wait_error_attempt_${i + 1}`);
                     if (await recoverOperationTimeout()) {
                         if (selector) {
                             const visible = await page.locator(selector).first().isVisible().catch(() => false);
@@ -1885,53 +2078,513 @@ async function runRegistrationFlow() {
                     await new Promise(r => setTimeout(r, 3000));
                 }
             }
+            await saveDiagnosticLiveScreenshot(`${actionName}_final_failure`);
             throw new Error(`${actionName} 失败：多次刷新或崩溃后页面仍无法正常显示`);
         };
 
-        await page.goto("https://auth.openai.com/log-in/password", { waitUntil: 'domcontentloaded', timeout: 30000 });
-        await ensurePageLoaded('a[data-dd-action-name="(Missing Session) Log in to ChatGPT"]', "登录入口加载");
+        const clickFirstVisibleLocator = async (locators, label) => {
+            for (const loc of locators) {
+                if (!loc) continue;
+                if (await loc.isVisible().catch(() => false)) {
+                    await loc.click({ force: true, timeout: 8000 }).catch(async () => {
+                        await loc.evaluate((node) => {
+                            if (node instanceof HTMLElement) node.click();
+                        }).catch(() => { });
+                    });
+                    console.log(`ℹ️  [恢复] 已点击 ${label}`);
+                    return true;
+                }
+            }
+            return false;
+        };
 
-        await sleep(Math.random() * 2000 + 1000);
-        await humanClick(page, 'a[data-dd-action-name="(Missing Session) Log in to ChatGPT"]');
+        const isCreateAccountEmailPage = async () => {
+            try {
+                if (await isPasswordLoginPageWithSignUp()) return false;
+                const currentUrl = String(page.url() || '').toLowerCase();
+                const hasEmailInput = await page.locator('input[type="email"]').first().isVisible().catch(() => false);
+                if (!hasEmailInput) return false;
+                const bodyText = String(await page.textContent('body', { timeout: 1500 }).catch(() => '') || '');
+                const normalized = bodyText.replace(/\s+/g, ' ').trim().toLowerCase();
+                return currentUrl.includes('/create-account')
+                    || normalized.includes('create an account')
+                    || normalized.includes('already have an account? log in')
+                    || normalized.includes('already have an account? login');
+            } catch (_) {
+                return false;
+            }
+        };
 
-        await ensurePageLoaded('a[href="/create-account"]', "注册链接加载", 5, 50000);
-        await sleep(Math.random() * 1500 + 500);
-        await humanClick(page, 'a[href="/create-account"]');
-        await recoverOperationTimeout();
 
+        const recoverMissingSessionToCreateAccount = async (label = 'missing-session恢复') => {
+            await assertNotOpenAiDeviceVerificationPage(page).catch(() => { });
+            if (!(await isMissingSessionPage())) {
+                return false;
+            }
+            if (missingSessionRecoverCount >= MAX_MISSING_SESSION_RECOVERIES) {
+                throw new Error(`OpenAI 注册入口持续 Your session has ended / missing_session，已恢复 ${missingSessionRecoverCount} 次仍无法创建注册会话`);
+            }
+            missingSessionRecoverCount += 1;
+            console.warn(`⚠️  [恢复] ${label}: 检测到 Your session has ended / missing_session，第 ${missingSessionRecoverCount}/${MAX_MISSING_SESSION_RECOVERIES} 次从 ChatGPT 登录入口重新建立注册会话。`);
+            await saveDiagnosticLiveScreenshot(`${label}_missing_session_before_recover_${missingSessionRecoverCount}`);
+
+            const settle = async (ms = 2200) => {
+                await page.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => { });
+                await page.waitForTimeout(ms);
+                await assertNotOpenAiDeviceVerificationPage(page).catch(() => { });
+            };
+            const signUpLocators = () => [
+                page.getByRole('link', { name: /^\s*sign\s*up\s*$/i }).first(),
+                page.getByRole('button', { name: /^\s*sign\s*up\s*$/i }).first(),
+                page.locator('a[href="/create-account"]').first(),
+                page.locator('a[href*="/create-account"]').first(),
+                page.locator('button:has-text("Sign up"), a:has-text("Sign up"), [role="button"]:has-text("Sign up")').first()
+            ];
+            const loginLocators = () => [
+                page.locator('a[data-dd-action-name*="Log in to ChatGPT" i]').first(),
+                page.getByRole('link', { name: /^\s*log\s*in\s*$/i }).first(),
+                page.getByRole('button', { name: /^\s*log\s*in\s*$/i }).first(),
+                page.locator('a[href*="/log-in"], a[href*="/auth/login"]').first(),
+                page.locator('button:has-text("Log in"), a:has-text("Log in"), [role="button"]:has-text("Log in")').first()
+            ];
+
+            // 先尝试按页面自身的 Log in 入口回到 ChatGPT 登录流，这一步通常会重新生成 auth session。
+            if (await clickFirstVisibleLocator(loginLocators(), 'Missing Session Log in')) {
+                await settle(2500);
+            }
+
+            if (await isCreateAccountEmailPage()) {
+                console.log('ℹ️  [恢复] missing-session 已恢复到 create-account 邮箱页。');
+                return true;
+            }
+
+            if (await clickFirstVisibleLocator(signUpLocators(), 'Sign up')) {
+                await settle(2500);
+                if (await isCreateAccountEmailPage()) {
+                    console.log('ℹ️  [恢复] 已通过登录页 Sign up 进入 create-account 邮箱页。');
+                    return true;
+                }
+            }
+
+            // 如果 auth.openai.com/create-account 是 missing_session，改从 chatgpt.com/auth/login 建立完整授权上下文。
+            console.log('ℹ️  [恢复] missing-session: 打开 ChatGPT auth/login 以重建注册会话。');
+            await page.goto('https://chatgpt.com/auth/login', { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => { });
+            await settle(3000);
+
+            if (await isMissingSessionPage()) {
+                await clickFirstVisibleLocator(loginLocators(), 'Missing Session Log in').catch(() => false);
+                await settle(2500);
+            }
+
+            if (await isCreateAccountEmailPage()) {
+                console.log('ℹ️  [恢复] ChatGPT auth/login 后已到 create-account 邮箱页。');
+                return true;
+            }
+
+            if (await clickFirstVisibleLocator(signUpLocators(), 'Sign up')) {
+                await settle(3000);
+                if (await isCreateAccountEmailPage()) {
+                    console.log('ℹ️  [恢复] ChatGPT auth/login -> Sign up 后已到 create-account 邮箱页。');
+                    return true;
+                }
+            }
+
+            // 最后兜底：在已经访问过 ChatGPT 登录入口后再直达 create-account，此时通常已经有 session。
+            await page.goto('https://auth.openai.com/create-account', { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => { });
+            await settle(2500);
+            if (await isCreateAccountEmailPage()) {
+                console.log('ℹ️  [恢复] 重新直达 create-account 后已进入邮箱页。');
+                return true;
+            }
+
+            await saveDiagnosticLiveScreenshot(`${label}_missing_session_recover_failed_${missingSessionRecoverCount}`);
+            return false;
+        };
+
+        const openCreateAccountEmailPage = async (label = '打开注册页', forceDirect = false) => {
+            if (!forceDirect && await isCreateAccountEmailPage()) {
+                return true;
+            }
+            console.log(`ℹ️  [恢复] ${label}: 直接打开 create-account 注册入口。`);
+            await page.goto('https://auth.openai.com/create-account', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => { });
+            await page.waitForTimeout(1500);
+            if (await isMissingSessionPage()) {
+                await recoverMissingSessionToCreateAccount(`${label}_direct_create_account`);
+            }
+            await recoverOperationTimeout().catch(() => { });
+            if (!(await isCreateAccountEmailPage())) {
+                const clickedSignUp = await clickFirstVisibleLocator([
+                    page.getByRole('link', { name: /^\s*sign\s*up\s*$/i }).first(),
+                    page.getByRole('button', { name: /^\s*sign\s*up\s*$/i }).first(),
+                    page.locator('a[href="/create-account"], a[href*="/create-account"]').first(),
+                    page.locator('button:has-text("Sign up"), a:has-text("Sign up"), [role="button"]:has-text("Sign up")').first()
+                ], 'Sign up');
+                if (clickedSignUp) {
+                    await page.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => { });
+                    await page.waitForTimeout(1800);
+                    if (await isMissingSessionPage()) {
+                        await recoverMissingSessionToCreateAccount(`${label}_after_signup_missing_session`);
+                    }
+                }
+            }
+            return await isCreateAccountEmailPage();
+        };
+
+        const submitCurrentEmailOnCreateAccountPage = async (label = '注册页') => {
+            if (!(await isCreateAccountEmailPage())) {
+                const opened = await openCreateAccountEmailPage(`${label}未在注册页`, true);
+                if (!opened && await isMissingSessionPage()) {
+                    await recoverMissingSessionToCreateAccount(`${label}_submit_before_email`);
+                }
+            }
+            await ensurePageLoaded('input[type="email"]', `${label}邮箱输入框加载`, 3, 30000);
+            if (!(await isCreateAccountEmailPage())) {
+                await saveDiagnosticLiveScreenshot(`${label}_not_create_account_before_email_submit`);
+                throw new Error(`${label}未进入 create-account 邮箱页，不能在登录密码页误提交`);
+            }
+            await recoverOperationTimeout();
+            await sleep(Math.random() * 1200 + 600);
+            await ensureInputValue(page, 'input[type="email"]', email, '邮箱输入框');
+            await sleep(Math.random() * 800 + 500);
+            await humanClick(page, 'button[type="submit"]');
+            await assertNotOpenAiDeviceVerificationPage(page);
+            await recoverOperationTimeout();
+            await page.waitForTimeout(1200);
+        };
+
+        const isCreateAccountPasswordPage = async () => {
+            try {
+                const currentUrl = String(page.url() || '').toLowerCase();
+                const bodyText = String(await page.textContent('body', { timeout: 1500 }).catch(() => '') || '');
+                const normalized = bodyText.replace(/\s+/g, ' ').trim().toLowerCase();
+                const hasPasswordInput = await page.locator('input[type="password"]').first().isVisible().catch(() => false);
+                if (!hasPasswordInput) return false;
+                if (currentUrl.includes('/create-account/password')) return true;
+                if (normalized.includes('create your password')
+                    || normalized.includes('create a password')
+                    || normalized.includes('set a password')
+                    || normalized.includes('choose a password')
+                    || normalized.includes('password must')) {
+                    return !normalized.includes('enter your password');
+                }
+                return false;
+            } catch (_) {
+                return false;
+            }
+        };
+
+        const findVisibleRegistrationPasswordInput = async (timeout = 0) => {
+            const selectors = [
+                'input[name="new-password"]:not([readonly]):not([disabled])',
+                'input[autocomplete="new-password"]:not([readonly]):not([disabled])',
+                'input[id*="new-password" i]:not([readonly]):not([disabled])',
+                'input[name="password"]:not([autocomplete="current-password"]):not([readonly]):not([disabled])',
+                'input[type="password"]:not([autocomplete="current-password"]):not([readonly]):not([disabled])'
+            ];
+            const scan = async () => {
+                const createPasswordContext = await isCreateAccountPasswordPage();
+                for (const selector of selectors) {
+                    const count = await page.locator(selector).count().catch(() => 0);
+                    for (let i = 0; i < count; i += 1) {
+                        const loc = page.locator(selector).nth(i);
+                        if (!(await loc.isVisible().catch(() => false))) continue;
+                        if (selector.includes('new-password') || createPasswordContext) {
+                            return loc;
+                        }
+                    }
+                }
+                return null;
+            };
+            if (!timeout || timeout <= 0) {
+                return await scan();
+            }
+            const deadline = Date.now() + timeout;
+            while (Date.now() < deadline) {
+                const found = await scan();
+                if (found) return found;
+                await page.waitForTimeout(500);
+            }
+            return null;
+        };
+
+        const tryOpenCreateAccountPasswordPage = async (label = '创建密码页兜底') => {
+            console.warn(`⚠️  [密码] ${label}: 尝试直接打开 create-account/password。`);
+            await saveDiagnosticLiveScreenshot(`${label}_before_direct_create_account_password`);
+            await page.goto('https://auth.openai.com/create-account/password', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => { });
+            await page.waitForTimeout(1800);
+            await recoverOperationTimeout().catch(() => { });
+            const state = await detectRegistrationState(15000);
+            console.log(`ℹ️  [密码] ${label}: create-account/password 后页面状态=${state}, url=${page.url()}`);
+            return state;
+        };
+
+        const detectRegistrationState = async (timeout = 15000) => {
+            const deadline = Date.now() + timeout;
+            while (Date.now() < deadline) {
+                await assertNotOpenAiDeviceVerificationPage(page);
+                await recoverOperationTimeout().catch(() => { });
+                if (await findVisibleRegistrationPasswordInput(0)) {
+                    return 'password';
+                }
+                const otpVisible = await Promise.race([
+                    findVisibleOtpSelector(page, 800).then(() => true).catch(() => false),
+                    page.waitForTimeout(800).then(() => false)
+                ]).catch(() => false);
+                if (otpVisible) {
+                    return 'otp';
+                }
+                if (await isCreateAccountEmailPage()) {
+                    return 'create_account_email';
+                }
+                if (await isPasswordLoginPageWithSignUp()) {
+                    return 'login_password_sign_up';
+                }
+                if (await page.locator('text=Verify you are human').first().isVisible().catch(() => false)) {
+                    return 'captcha';
+                }
+                await page.waitForTimeout(500);
+            }
+            return 'unknown';
+        };
+
+        const clickSignUpFromPasswordLoginIfPresent = async () => {
+            if (!(await isPasswordLoginPageWithSignUp())) {
+                return false;
+            }
+            if (passwordLoginSignUpFallbackCount >= maxPasswordLoginSignUpFallbacks) {
+                throw new Error(`已尝试 ${passwordLoginSignUpFallbackCount} 次从密码登录页点击 Sign up 回注册，仍无法进入注册链路`);
+            }
+            passwordLoginSignUpFallbackCount += 1;
+            console.warn(`⚠️  [恢复] 检测到 Enter your password 登录页，第 ${passwordLoginSignUpFallbackCount}/${maxPasswordLoginSignUpFallbacks} 次按手动流程点击 Sign up 回注册。`);
+            await saveDiagnosticLiveScreenshot(`password_login_before_sign_up_click_${passwordLoginSignUpFallbackCount}`);
+            const clicked = await clickFirstVisibleLocator([
+                page.getByRole('link', { name: /^\s*sign\s*up\s*$/i }).first(),
+                page.locator('a[href="/create-account"]').first(),
+                page.locator('a[href*="/create-account"]').first(),
+                page.locator('a:has-text("Sign up")').first()
+            ], 'Sign up');
+            if (!clicked) {
+                throw new Error('密码登录页存在 Sign up 文案，但未能点击 Sign up 链接');
+            }
+
+            let state = await detectRegistrationState(15000);
+            console.log(`ℹ️  [恢复] Sign up 后页面状态: ${state}, url=${page.url()}`);
+
+            // 手动可行的关键点：Sign up 后不要在登录密码页误提交，必须确认进入 create-account/密码/OTP 任一注册态。
+            // 如果点击没有带出注册态，再直接打开 create-account 作为兜底。
+            if (state === 'login_password_sign_up' || state === 'unknown' || state === 'missing_session') {
+                console.warn('⚠️  [恢复] 点击 Sign up 后仍未明确进入注册态，兜底直接打开 create-account 注册入口。');
+                await openCreateAccountEmailPage('Sign up点击后兜底', true);
+                state = await detectRegistrationState(12000);
+                console.log(`ℹ️  [恢复] 直达 create-account 后页面状态: ${state}, url=${page.url()}`);
+            }
+
+            if (state === 'create_account_email') {
+                await submitCurrentEmailOnCreateAccountPage(`Sign up恢复第${passwordLoginSignUpFallbackCount}次`);
+                state = await detectRegistrationState(20000);
+                console.log(`ℹ️  [恢复] create-account 邮箱提交后页面状态: ${state}, url=${page.url()}`);
+            }
+
+            if (state === 'login_password_sign_up' || state === 'unknown' || state === 'missing_session') {
+                // 这里模拟手动操作里的关键兜底：已经点过 Sign up 且已有注册会话后，
+                // 不在登录密码页停住，直接尝试 create-account/password，看是否能进入注册密码页。
+                state = await tryOpenCreateAccountPasswordPage(`Sign up恢复第${passwordLoginSignUpFallbackCount}次`);
+            }
+
+            return true;
+        };
+
+        const clickUsePasswordContinueIfPresent = async () => {
+            const candidates = [
+                page.getByRole('button', { name: /continue\s+with\s+password|use\s+password|使用密码继续|密码继续/i }).first(),
+                page.getByRole('link', { name: /continue\s+with\s+password|use\s+password|使用密码继续|密码继续/i }).first(),
+                page.locator('button:has-text("Continue with password"), a:has-text("Continue with password"), [role="button"]:has-text("Continue with password")').first(),
+                page.locator('button:has-text("Use password"), a:has-text("Use password"), [role="button"]:has-text("Use password")').first(),
+                page.locator('button:has-text("使用密码继续"), a:has-text("使用密码继续"), [role="button"]:has-text("使用密码继续")').first(),
+                page.locator('button:has-text("密码继续"), a:has-text("密码继续"), [role="button"]:has-text("密码继续")').first()
+            ];
+            const clicked = await clickFirstVisibleLocator(candidates, '使用密码继续/Continue with password');
+            if (!clicked) return false;
+            await page.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => { });
+            await page.waitForTimeout(2500);
+            return true;
+        };
+
+        const recoverPasswordBranchFromOtp = async (label = 'OTP页') => {
+            let currentStep = 'otp';
+            for (let attempt = 1; attempt <= 3; attempt += 1) {
+                console.warn(`⚠️  [密码] ${label}: OTP 页未确认已设置密码，第 ${attempt}/3 次尝试切换到“Continue with password”。`);
+                await saveDiagnosticLiveScreenshot(`${label}_otp_use_password_attempt_${attempt}`);
+                const clicked = await clickUsePasswordContinueIfPresent();
+                if (!clicked) {
+                    console.warn(`⚠️  [密码] ${label}: 当前 OTP 页未找到可点击的 Continue with password，尝试直接打开 create-account/password。`);
+                    currentStep = await tryOpenCreateAccountPasswordPage(`${label}_otp_no_use_password_attempt_${attempt}`);
+                } else {
+                    currentStep = await detectRegistrationState(45000);
+                }
+
+                if (currentStep === 'login_password_sign_up' || await isPasswordLoginPageWithSignUp()) {
+                    await clickSignUpFromPasswordLoginIfPresent();
+                    currentStep = await detectRegistrationState(45000);
+                }
+
+                if (currentStep === 'create_account_email') {
+                    await submitCurrentEmailOnCreateAccountPage(`${label}_recover_attempt_${attempt}`);
+                    currentStep = await detectRegistrationState(45000);
+                }
+
+                if (currentStep === 'password') {
+                    const filled = await fillRegistrationPasswordIfVisible();
+                    if (filled) {
+                        return await waitForNextRegistrationStep(45000);
+                    }
+                }
+
+                if (registrationPasswordSetBeforeOtp) {
+                    return await waitForNextRegistrationStep(30000);
+                }
+
+                if (currentStep !== 'otp' && currentStep !== 'unknown') {
+                    return currentStep;
+                }
+
+                await page.waitForTimeout(2500);
+                currentStep = await detectRegistrationState(8000);
+                if (currentStep === 'password') {
+                    const filled = await fillRegistrationPasswordIfVisible();
+                    if (filled) {
+                        return await waitForNextRegistrationStep(45000);
+                    }
+                }
+                if (registrationPasswordSetBeforeOtp) {
+                    return await waitForNextRegistrationStep(30000);
+                }
+            }
+            return currentStep;
+        };
+
+        const fillRegistrationPasswordIfVisible = async () => {
+            const passwordInput = await findVisibleRegistrationPasswordInput(8000);
+            if (!passwordInput) {
+                return false;
+            }
+            generatedRegistrationPassword = generatedRegistrationPassword || generateSafeAccountPassword(16);
+            console.log('🔒 [密码] 检测到注册创建密码页，正在先设置密码再进入 OTP。');
+            await sleep(Math.random() * 1200 + 700);
+            await clearAndType(page, passwordInput, generatedRegistrationPassword);
+            await sleep(Math.random() * 700 + 400);
+            const clickResult = await clickContinueButtonReliably(page, {
+                startUrl: page.url(),
+                maxAttempts: 3,
+                confirmTimeoutMs: 18000
+            });
+            if (!clickResult.ok) {
+                console.warn('⚠️  [密码] 点击 Continue 后未确认跳转，继续等待 OTP/下一步。');
+            }
+            await assertNotOpenAiDeviceVerificationPage(page);
+            await page.waitForTimeout(1500);
+            if (await isRegisterPasswordSubmitErrorPage(page)) {
+                await saveDiagnosticLiveScreenshot('register_password_submit_failed');
+                throw new Error('浏览器注册失败：创建密码提交后页面提示 Failed to create account，请换干净环境/代理或重试该邮箱。');
+            }
+            registrationPasswordSetBeforeOtp = true;
+            console.log('✅ [密码] 密码设置完成，继续等待邮箱 OTP。');
+            return true;
+        };
+
+        const enforcePasswordBeforeOtp = async (step, label = '邮箱提交后') => {
+            let currentStep = step;
+            if (currentStep === 'missing_session' || await isMissingSessionPage()) {
+                if (await recoverMissingSessionToCreateAccount(`${label}_enforce_missing_session`)) {
+                    currentStep = 'create_account_email';
+                }
+            }
+            if (currentStep === 'create_account_email') {
+                console.warn(`⚠️  [恢复] ${label}: 等待下一步时回到注册邮箱页，重新提交当前邮箱。`);
+                await submitCurrentEmailOnCreateAccountPage(`${label}_重新提交邮箱`);
+                currentStep = await waitForNextRegistrationStep(30000);
+            }
+            while (currentStep === 'login_password_sign_up' || await isPasswordLoginPageWithSignUp()) {
+                await clickSignUpFromPasswordLoginIfPresent();
+                currentStep = await waitForNextRegistrationStep(30000);
+                if (currentStep === 'login_password_sign_up' || await isPasswordLoginPageWithSignUp()) {
+                    await saveDiagnosticLiveScreenshot(`${label}_still_password_login_after_sign_up_${passwordLoginSignUpFallbackCount}`);
+                    currentStep = await tryOpenCreateAccountPasswordPage(`${label}_still_password_login_after_sign_up_${passwordLoginSignUpFallbackCount}`);
+                    if (currentStep !== 'login_password_sign_up' && !(await isPasswordLoginPageWithSignUp())) {
+                        break;
+                    }
+                    if (passwordLoginSignUpFallbackCount >= maxPasswordLoginSignUpFallbacks) {
+                        throw new Error(`点击 Sign up 并重新提交邮箱 ${passwordLoginSignUpFallbackCount} 次后仍进入密码登录页，当前账号/环境暂未进入注册链路`);
+                    }
+                    console.warn('⚠️  [恢复] Sign up 后仍回到密码页，不立即判定已注册，继续按注册入口重试。');
+                    continue;
+                }
+                break;
+            }
+
+            if (currentStep === 'otp' && strictRegisterPasswordBeforeOtp && !registrationPasswordSetBeforeOtp) {
+                console.warn('⚠️  [密码] 已到 OTP 页但本流程要求先设置密码，尝试点击“Continue with password/使用密码继续”。');
+                currentStep = await recoverPasswordBranchFromOtp(label);
+            }
+
+            if (currentStep === 'password') {
+                await fillRegistrationPasswordIfVisible();
+                currentStep = await waitForNextRegistrationStep(30000);
+            }
+
+            while (currentStep === 'login_password_sign_up' || await isPasswordLoginPageWithSignUp()) {
+                await clickSignUpFromPasswordLoginIfPresent();
+                currentStep = await waitForNextRegistrationStep(30000);
+                if (currentStep === 'login_password_sign_up' || await isPasswordLoginPageWithSignUp()) {
+                    await saveDiagnosticLiveScreenshot(`${label}_still_password_login_after_second_sign_up_${passwordLoginSignUpFallbackCount}`);
+                    currentStep = await tryOpenCreateAccountPasswordPage(`${label}_still_password_login_after_second_sign_up_${passwordLoginSignUpFallbackCount}`);
+                    if (currentStep !== 'login_password_sign_up' && !(await isPasswordLoginPageWithSignUp())) {
+                        break;
+                    }
+                    if (passwordLoginSignUpFallbackCount >= maxPasswordLoginSignUpFallbacks) {
+                        throw new Error(`Sign up 恢复 ${passwordLoginSignUpFallbackCount} 次后仍进入密码登录页，当前账号/环境暂未进入注册链路`);
+                    }
+                    continue;
+                }
+                break;
+            }
+
+            if (currentStep === 'otp' && strictRegisterPasswordBeforeOtp && !registrationPasswordSetBeforeOtp) {
+                currentStep = await recoverPasswordBranchFromOtp(`${label}_final`);
+            }
+            if (currentStep === 'otp' && strictRegisterPasswordBeforeOtp && !registrationPasswordSetBeforeOtp) {
+                await saveDiagnosticLiveScreenshot(`${label}_otp_without_password_option`);
+                throw new Error('浏览器注册失败：必须在邮箱验证码前完成密码设置；已多次尝试“Continue with password/使用密码继续”和注册密码页兜底但仍停留在 OTP 页面。');
+            }
+            return currentStep;
+        };
+
+        await openCreateAccountEmailPage('初始注册入口', true);
         console.log("📧 ℹ️  [Info] 正在输入邮箱...");
-
-        await ensurePageLoaded('input[type="email"]', "邮箱输入框加载");
-        await recoverOperationTimeout();
-        await sleep(Math.random() * 1500 + 1000);
-        await ensureInputValue(page, 'input[type="email"]', email, '邮箱输入框');
-
-        await sleep(Math.random() * 1000 + 800); // 拟人提交前停顿
-        await humanClick(page, 'button[type="submit"]');
+        await submitCurrentEmailOnCreateAccountPage('初始注册入口');
         await assertNotOpenAiDeviceVerificationPage(page);
 
         console.log("⏳ [等待] 正在检测下一步流程（验证码 / 创建密码 / 合并页）...");
         await recoverOperationTimeout();
-        const nextStep = await waitForNextRegistrationStep(20000);
+        let nextStep = await waitForNextRegistrationStep(20000);
+        nextStep = await enforcePasswordBeforeOtp(nextStep, '邮箱提交后');
 
-        if (nextStep === 'password') {
-            console.log("🔒 [Step 4.5] 检测到创建密码页面，正在生成随机密码...");
-            const randomPassword = generateSafeAccountPassword(16);
-            await sleep(Math.random() * 1500 + 1000);
-            await humanType(page, 'input[name="new-password"]', randomPassword);
-            await sleep(Math.random() * 1000 + 500);
-            await humanClick(page, 'button[type="submit"]');
-            await assertNotOpenAiDeviceVerificationPage(page);
-            console.log("✅ [密码] 密码设置完成，正在进入验证码阶段...");
-        } else if (nextStep === 'captcha') {
+        if (nextStep === 'captcha') {
             console.log("⚠️ [挑战] 触发了真人验证，请手动处理或检查代理...");
         }
 
         console.log("🔑 [Step 5] 正在从邮箱获取验证码...");
 
         // 进入 OTP 阶段前先确诊：若仍处于 Operation timed out / 连接关闭页 / 已注册错误页，提前抛错避免空等
+        if (await isPasswordLoginPageWithSignUp()) {
+            nextStep = await enforcePasswordBeforeOtp('login_password_sign_up', 'OTP前');
+        }
         if (await isUserAlreadyExistsPage(page)) {
             throw new Error(USER_ALREADY_EXISTS_ERROR);
+        }
+        if (await isRegisterPasswordSubmitErrorPage(page)) {
+            await saveDiagnosticLiveScreenshot('register_password_submit_failed_before_otp');
+            throw new Error('浏览器注册失败：创建密码提交后页面提示 Failed to create account，未进入 OTP。');
         }
         await assertNotOpenAiDeviceVerificationPage(page);
         if (await isOperationTimedOutPage()) {
@@ -2160,57 +2813,63 @@ async function runRegistrationFlow() {
             }
         }
 
-        console.log("🎟️ [Step 7] 正在获取 Session 信息...");
-        // 等待 session 接口完成，如果返回空白则重试
         let sessionData = null;
         const sessionAddonEnabled = String(process.env.REGISTER_SESSION_ADDON_MODE || '').trim() === '1';
         let sessionArtifactPath = '';
-        for (let i = 0; i < 5; i++) {
-            try {
-                // 确保已经在 chatgpt.com 域名下再访问 api
-                if (!page.url().includes('chatgpt.com')) {
-                    await page.goto("https://chatgpt.com", { waitUntil: 'networkidle' });
-                }
-                const fetchedSession = await fetchFullSessionData(page);
-                if (fetchedSession.data && fetchedSession.data.accessToken) {
-                    sessionData = fetchedSession.data;
-                    if (sessionAddonEnabled && !sessionArtifactPath) {
-                        sessionArtifactPath = writeRegisterSessionArtifact(email, sessionData, {
-                            source: fetchedSession.source,
-                            httpStatus: fetchedSession.status
-                        });
-                        console.log(`📦 [Session] 完整 Session 数据已保存: ${sessionArtifactPath}`);
+        let sessionFetchSkippedAfterRegister = false;
+        if (skipSessionFetchAfterRegister) {
+            sessionFetchSkippedAfterRegister = true;
+            console.log('🎟️ [Step 7] 已按母号批量注册策略跳过注册阶段 Session/accessToken 获取；后续 MFA/验登阶段再刷新 session。');
+        } else {
+            console.log("🎟️ [Step 7] 正在获取 Session 信息...");
+            // 等待 session 接口完成，如果返回空白则重试
+            for (let i = 0; i < 5; i++) {
+                try {
+                    // 确保已经在 chatgpt.com 域名下再访问 api
+                    if (!page.url().includes('chatgpt.com')) {
+                        await page.goto("https://chatgpt.com", { waitUntil: 'networkidle' });
                     }
-                    break;
-                }
-                await page.goto("https://chatgpt.com/api/auth/session", { waitUntil: 'networkidle', timeout: 30000 });
-                const content = await page.textContent('body');
-                if (content && content.includes('accessToken')) {
-                    sessionData = JSON.parse(content);
-                    if (sessionAddonEnabled && !sessionArtifactPath) {
-                        sessionArtifactPath = writeRegisterSessionArtifact(email, sessionData, {
-                            source: 'navigate_body',
-                            httpStatus: null
-                        });
-                        console.log(`📦 [Session] 完整 Session 数据已保存: ${sessionArtifactPath}`);
+                    const fetchedSession = await fetchFullSessionData(page);
+                    if (fetchedSession.data && fetchedSession.data.accessToken) {
+                        sessionData = fetchedSession.data;
+                        if (sessionAddonEnabled && !sessionArtifactPath) {
+                            sessionArtifactPath = writeRegisterSessionArtifact(email, sessionData, {
+                                source: fetchedSession.source,
+                                httpStatus: fetchedSession.status
+                            });
+                            console.log(`📦 [Session] 完整 Session 数据已保存: ${sessionArtifactPath}`);
+                        }
+                        break;
                     }
-                    break;
+                    await page.goto("https://chatgpt.com/api/auth/session", { waitUntil: 'networkidle', timeout: 30000 });
+                    const content = await page.textContent('body');
+                    if (content && content.includes('accessToken')) {
+                        sessionData = JSON.parse(content);
+                        if (sessionAddonEnabled && !sessionArtifactPath) {
+                            sessionArtifactPath = writeRegisterSessionArtifact(email, sessionData, {
+                                source: 'navigate_body',
+                                httpStatus: null
+                            });
+                            console.log(`📦 [Session] 完整 Session 数据已保存: ${sessionArtifactPath}`);
+                        }
+                        break;
+                    }
+                    console.warn(`⚠️  [Warn] Session 页面内容异常，正在尝试刷新...`);
+                } catch (e) {
+                    console.warn(`⚠️  [Warn] 获取 Session 异常 (${i + 1}/5): ${e.message}`);
                 }
-                console.warn(`⚠️  [Warn] Session 页面内容异常，正在尝试刷新...`);
-            } catch (e) {
-                console.warn(`⚠️  [Warn] 获取 Session 异常 (${i + 1}/5): ${e.message}`);
+                await page.reload({ waitUntil: 'networkidle' }).catch(() => { });
+                await new Promise(r => setTimeout(r, 3000));
             }
-            await page.reload({ waitUntil: 'networkidle' }).catch(() => { });
-            await new Promise(r => setTimeout(r, 3000));
+
+            if (!sessionData || !sessionData.accessToken) {
+                throw new Error("无法获取有效的 Access Token (页面多次刷新无响应)");
+            }
+
+            console.log(`🎟️  Access Token 已获取`);
         }
 
-        if (!sessionData || !sessionData.accessToken) {
-            throw new Error("无法获取有效的 Access Token (页面多次刷新无响应)");
-        }
-
-        console.log(`🎟️  Access Token 已获取`);
-
-        if (poolEmailId) {
+        if (poolEmailId && browserRegisterDbWriteEnabled) {
             try {
                 await store.markPoolEmailRegistered(poolEmailId);
                 console.log(`[邮箱池] 已标记为已注册 id=${poolEmailId}`);
@@ -2278,25 +2937,59 @@ async function runRegistrationFlow() {
 
         console.log("🎉 [Success] 注册流程全部完成！");
 
+        let storageStatePath = String(process.env.REGISTER_STORAGE_STATE_PATH
+            || process.env.PPLUS_REGISTER_STORAGE_STATE_PATH
+            || process.env.PPLUS_BROWSER_REGISTER_STORAGE_STATE_PATH
+            || '').trim();
+        if (storageStatePath) {
+            try {
+                fs.mkdirSync(path.dirname(storageStatePath), { recursive: true });
+                await context.storageState({ path: storageStatePath });
+                const state = JSON.parse(fs.readFileSync(storageStatePath, 'utf8'));
+                if (sessionData && sessionData.accessToken) {
+                    state._pplus_accessToken = sessionData.accessToken;
+                } else {
+                    delete state._pplus_accessToken;
+                }
+                state._pplusCapturedAt = new Date().toISOString();
+                state._pplusEmail = email;
+                state._pplusSessionFetchSkippedAfterRegister = Boolean(sessionFetchSkippedAfterRegister);
+                fs.writeFileSync(storageStatePath, JSON.stringify(state, null, 2), 'utf8');
+                console.log(`💾 [Session] 浏览器 storageState 已保存: ${storageStatePath}`);
+            } catch (stateErr) {
+                console.warn(`⚠️  [Session] 保存浏览器 storageState 失败: ${stateErr.message}`);
+                storageStatePath = '';
+            }
+        }
+
         await browser.close();
         // 把邮箱来源/JWT/API base 一起回传，让 oauth_login 用同一个邮箱后端拿验证码
         return {
             email,
-            accessToken: sessionData.accessToken,
+            password: generatedRegistrationPassword || '',
+            accessToken: sessionData?.accessToken || '',
             prebuiltPayPalUrl,
+            storageStatePath,
             sessionArtifactPath,
-            sessionData: sessionAddonEnabled ? sessionData : undefined,
+            sessionData: sessionAddonEnabled && sessionData ? sessionData : undefined,
+            sessionFetchSkippedAfterRegister,
+            registrationCompleted: true,
+            registerPasswordVerified: Boolean(registrationPasswordSetBeforeOtp),
+            passwordSetBeforeMfa: Boolean(registrationPasswordSetBeforeOtp),
+            passwordSetDuringRegistration: Boolean(registrationPasswordSetBeforeOtp),
+            passwordSetBeforeEmailOtp: Boolean(registrationPasswordSetBeforeOtp),
             emailSource: useCloudMail ? 'cloudmail' : emailSource,
             cloudmailEnabled: useCloudMail,
             inboxJwt: inboxJwt || '',
             inboxApiBase: useInbox ? inboxApiBase : '',
-            poolEmailApiUrl: usePoolEmailApi ? poolEmailApiUrl : ''
+            poolEmailApiUrl: usePoolEmailApi ? poolEmailApiUrl : '',
+            poolEmailId
         };
     } catch (e) {
         const isUserExists = String(e?.message || '').includes(USER_ALREADY_EXISTS_ERROR)
             || String(e?.message || '').includes('user_already_exists');
 
-        if (poolEmailId) {
+        if (poolEmailId && browserRegisterDbWriteEnabled) {
             if (isUserExists) {
                 // 这个邮箱在 OpenAI 上已有账号了，永远过不了注册——直接标记为已注册，避免后续再被抢占
                 console.warn(`[邮箱池] ${email} 已被注册过 (user_already_exists)，标记为已注册并跳过`);
@@ -2308,7 +3001,7 @@ async function runRegistrationFlow() {
             }
         }
         try {
-            await saveFailureScreenshot(page);
+            await saveFailureScreenshot(page, `register_openai_error_${sanitizeArtifactFileName(email)}`);
         } catch (_) { }
 
         if (DEBUG_PAUSE_ON_ERROR_MS > 0 && browser && page && !page.isClosed()) {

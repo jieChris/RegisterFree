@@ -356,6 +356,7 @@ let activeMotherBatchRegisterJob = null;
 let activeMfaPendingCompletionJob = null;
 let activeUnverifiedReverifyJob = null;
 let activeSub2ApiSubmitJob = null;
+let activeSubAccountSessionFetchJob = null;
 const autoProductProtocolRepairQueue = new Map();
 let autoProductProtocolRepairTimer = null;
 let autoProductProtocolRepairDraining = false;
@@ -2827,7 +2828,7 @@ async function sendTaskSnapshot(ws, jobKey) {
     if (task.raw_output) {
         try {
             const parsed = JSON.parse(task.raw_output);
-            if (parsed && typeof parsed === 'object' && ['mother_batch_register', 'mfa_pending_complete', 'unverified_reverify', 'sub2api_submit'].includes(parsed.kind)) {
+            if (parsed && typeof parsed === 'object' && ['mother_batch_register', 'mfa_pending_complete', 'unverified_reverify', 'sub2api_submit', 'sub_account_session_fetch'].includes(parsed.kind)) {
                 summary = parsed;
             }
         } catch (_) {
@@ -6088,7 +6089,9 @@ function createSub2ApiOAuthFingerprint({ email = '', id = '' } = {}) {
 function runSub2ApiOAuthBrowserChild(flowConfig = {}) {
     return new Promise((resolve, reject) => {
         const scriptPath = path.join(__dirname, 'sub2api-oauth-submit.js');
-        const runDir = path.join(__dirname, 'logs', 'sub2api_oauth');
+        const isSessionFetch = String(flowConfig.mode || flowConfig.flowType || flowConfig.flow_type || '').trim() === 'session_fetch';
+        const runDir = path.join(__dirname, 'logs', isSessionFetch ? 'sub_account_session_fetch' : 'sub2api_oauth');
+        const childLabel = isSessionFetch ? 'Session/AT 获取' : 'Sub2API OAuth';
         fs.mkdirSync(runDir, { recursive: true });
         const fileName = `flow_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.json`;
         const configPath = path.join(runDir, fileName);
@@ -6108,7 +6111,7 @@ function runSub2ApiOAuthBrowserChild(flowConfig = {}) {
         const timeoutMs = Math.max(60000, Number(flowConfig.timeoutMs || 8 * 60 * 1000) || 8 * 60 * 1000);
         const timer = setTimeout(() => {
             if (settled) return;
-            errorMessage = 'Sub2API OAuth 浏览器子进程超时';
+            errorMessage = `${childLabel} 浏览器子进程超时`;
             child.kill('SIGKILL');
         }, timeoutMs + 30000);
         const finish = (fn, value) => {
@@ -6162,6 +6165,21 @@ function getSub2ApiOAuthStorageStatePath(email) {
     } catch (_) {
         return '';
     }
+}
+
+function getSubAccountSessionFetchArtifactPath(email) {
+    const safeEmail = sanitizeSessionArtifactFileName(email);
+    const dir = path.join(__dirname, 'logs', 'sub_account_sessions');
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, `${safeEmail}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.json`);
+}
+
+function getSubAccountSessionFetchStorageStatePath(email) {
+    const safeEmail = String(email || '').trim();
+    if (!safeEmail) return '';
+    const dir = path.join(__dirname, 'logs', 'sub_account_session_fetch', 'state');
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, `${sanitizeSessionArtifactFileName(safeEmail)}.json`);
 }
 
 function normalizeSub2ApiOAuthSubmitMode(value) {
@@ -7320,7 +7338,7 @@ const MOTHER_BATCH_REGISTER_MAX_COUNT = Math.max(1, Number(process.env.MOTHER_BA
 const MOTHER_BATCH_REGISTER_MAX_CONCURRENCY = Math.max(1, Math.min(20, Number(process.env.MOTHER_BATCH_REGISTER_MAX_CONCURRENCY || 5) || 5));
 const MOTHER_BATCH_REGISTER_MAX_EXTRA_ATTEMPTS = Math.max(0, Math.min(200, Number(process.env.MOTHER_BATCH_REGISTER_MAX_EXTRA_ATTEMPTS || 10) || 10));
 const MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES = Math.max(1, Number(process.env.MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES || 30) || 30);
-const MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES = Math.max(0, Math.min(20, Number(process.env.MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES || 5) || 5));
+const MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES = Math.max(0, Math.min(20, Number(process.env.MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES || 10) || 10));
 const MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS = Math.max(
     10 * 60 * 1000,
     Math.min(3 * 60 * 60 * 1000, Number(process.env.MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS || 60 * 60 * 1000) || 60 * 60 * 1000)
@@ -7398,8 +7416,65 @@ function isMotherBatchRegisterEmailApiRateLimitFailure(error) {
         );
 }
 
+function motherBatchRegisterFailureTextForClassification(error) {
+    const parts = [String(error?.message || ''), String(error?.stack || '')];
+    if (typeof error === 'string') {
+        parts.push(error);
+    }
+    const result = error?.result;
+    if (result && typeof result === 'object') {
+        const registrationAlreadyCompleted = Boolean(
+            result.registrationCompleted
+            || result.mfaBound
+            || String(result.partialSuccessCode || '').includes('registered_mfa_bound')
+            || String(result.partialSuccessCode || '').includes('registered_mfa_bound_unverified')
+        );
+        parts.push(
+            String(result.error || ''),
+            !registrationAlreadyCompleted ? String(result.failureCategory || '') : '',
+            (!registrationAlreadyCompleted && result.registerFailureCfBlocked) ? 'register_failure_screenshot_cf_blocked' : '',
+            String(result.partialSuccessCode || ''),
+            String(result.tracePath || ''),
+            String(result.passwordRequiredCleanRetryError || '')
+        );
+        // 注册未完成前的诊断截图如果落在 CF 页面，说明本轮出口/环境质量不适合继续消耗邮箱。
+        // 注册/MFA 已完成后的验登类截图不作为重跑同邮箱的依据，避免重复注册已创建账号。
+        if (!registrationAlreadyCompleted) {
+            const shot = result.registerFailureScreenshot;
+            if (shot && typeof shot === 'object') {
+                parts.push(
+                    shot.cfBlocked ? 'register_failure_screenshot_cf_blocked' : '',
+                    String(shot.blockedReason || ''),
+                    String(shot.title || ''),
+                    String(shot.finalUrl || ''),
+                    String(shot.bodyPreview || ''),
+                    String(shot.error || '')
+                );
+            }
+        }
+    }
+    return parts.filter(Boolean).join('\n');
+}
+
+
+function isMotherBatchUserAlreadyExistsFailure(error) {
+    const raw = motherBatchRegisterFailureTextForClassification(error);
+    const text = raw.toLowerCase();
+    if (!text) {
+        return false;
+    }
+    return text.includes('user_already_exists')
+        || text.includes('account already exists for this email address or phone number')
+        || text.includes('account already exists')
+        || text.includes('already exists for this email')
+        || text.includes('email already exists')
+        || raw.includes('该邮箱已被注册')
+        || raw.includes('账号已存在')
+        || raw.includes('账户已存在');
+}
+
 function isMotherBatchRegisterProxyFailure(error) {
-    const raw = String(error?.message || error?.stack || error || '');
+    const raw = motherBatchRegisterFailureTextForClassification(error);
     const text = raw.toLowerCase();
     if (!text) {
         return false;
@@ -7407,6 +7482,13 @@ function isMotherBatchRegisterProxyFailure(error) {
     // 添加密码提交后已经进入“是否生效待确认”状态时，不再按代理失败重跑同一个邮箱。
     // 否则会用同一 SMSBower mailId 重新 HTTP 注册，快速耗尽验证码次数。
     if (isMotherBatchRegisterAddPasswordUnconfirmedFailure(error)) {
+        return false;
+    }
+    if (
+        isMotherBatchRegisterEmailOtpNoCodeFailure(error)
+        || isMotherBatchRegisterSmsbowerCodeLimitFailure(error)
+        || isMotherBatchRegisterEmailApiRateLimitFailure(error)
+    ) {
         return false;
     }
     // Add password 阶段命中 Cloudflare 时，HTTP 注册通常已经成功；如果按“代理失败”重跑同一邮箱，
@@ -7425,10 +7507,17 @@ function isMotherBatchRegisterProxyFailure(error) {
         return true;
     }
     const challengeKeywords = [
+        'register_failure_screenshot_cf_blocked',
         'cloudflare challenge',
         'cloudflare/安全验证',
         'challenge-error-text',
         'enable javascript and cookies to continue',
+        'performing security verification',
+        'security service to protect against malicious bots',
+        'verify you are not a bot',
+        'verify you are human',
+        'just a moment',
+        'ray id:',
         'verification successful. waiting for chatgpt.com to respond',
         '__cf_chl',
         'cf_chl'
@@ -7908,6 +7997,15 @@ function isMotherBatchRegisteredButUnverifiedResult(partialResult = null, fallba
         && !Boolean(result.freshLoginVerified);
 }
 
+function isMotherBatchRegisterOnlyResult(result = null) {
+    if (!result || typeof result !== 'object') {
+        return false;
+    }
+    const partialCode = String(result.partialSuccessCode || '').trim().toLowerCase();
+    return Boolean(result.registerOnly || result.registrationOnly)
+        && (Boolean(result.registrationCompleted) || partialCode === 'register_only_otp_completed');
+}
+
 async function checkpointMotherBatchPartialResult({ task, slot, partialResult, fallbackPassword = '', reason = '' }) {
     const checkpoint = extractMotherBatchPartialCheckpoint(partialResult, fallbackPassword);
     if (!checkpoint.registered && !checkpoint.password && !checkpoint.mfaLink && !checkpoint.loginVerified) {
@@ -7949,12 +8047,18 @@ async function runMotherBatchRegisterSingle({
     logPrefix = '',
     registerProxyPick = null,
     resumeExisting = false,
-    flowLabel = '母号注册'
+    allowRegisterOnlyOtpFallback = false,
+    flowLabel = '母号注册',
+    registrationMode = 'http'
 }) {
     const resultDir = path.join(__dirname, 'logs', 'mother_batch_register');
     fs.mkdirSync(resultDir, { recursive: true });
     const resultPath = path.join(resultDir, `${slot.email}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.json`);
     const pythonBin = process.env.PYTHON_BIN || process.env.PYTHON || 'python3';
+    const normalizedRegistrationMode = String(registrationMode || '').trim().toLowerCase() === 'browser' ? 'browser' : 'http';
+    const browserHeadful = normalizedRegistrationMode === 'browser'
+        ? await getBrowserHeadfulEnv()
+        : (process.env.HEADFUL || '0');
     let registerProxy = '';
     let registerProxyLabel = '';
     if (registerProxyPick && Object.prototype.hasOwnProperty.call(registerProxyPick, 'proxy')) {
@@ -7977,6 +8081,12 @@ async function runMotherBatchRegisterSingle({
     ];
     if (enableMfa) {
         args.push('--enable-mfa');
+    }
+    if (allowRegisterOnlyOtpFallback) {
+        args.push('--allow-register-only-otp-fallback');
+    }
+    if (normalizedRegistrationMode === 'browser') {
+        args.push('--register-mode', 'browser');
     }
     logTask(
         task.jobKey,
@@ -8017,7 +8127,11 @@ async function runMotherBatchRegisterSingle({
                 PPLUS_HTTP_REGISTER_EMAIL_API_429_GLOBAL_BACKOFF: process.env.PPLUS_HTTP_REGISTER_EMAIL_API_429_GLOBAL_BACKOFF || '1',
                 MOTHER_BATCH_REGISTER_PROXY: registerProxy,
                 OPENAI_HTTP_REGISTER_PROXY_URL: registerProxy,
-                OAI_HTTP_REGISTER_PROXY_URL: registerProxy
+                OAI_HTTP_REGISTER_PROXY_URL: registerProxy,
+                MOTHER_BATCH_REGISTRATION_MODE: normalizedRegistrationMode,
+                PPLUS_MOTHER_BATCH_REGISTRATION_MODE: normalizedRegistrationMode,
+                HEADFUL: browserHeadful,
+                PPLUS_MOTHER_BATCH_BROWSER_HEADFUL: browserHeadful
             },
             stdio: ['ignore', 'pipe', 'pipe']
         });
@@ -8328,6 +8442,10 @@ async function startMotherBatchRegisterTask(options = {}) {
     const autoAcquireEmailApi = mode === 'auto' && (options.autoAcquireEmailApi === true || String(options.autoAcquireEmailApi || '').trim() === '1');
     const autoAcquireEmailApiProvider = normalizeMotherBatchAutoEmailApiProvider(options.autoAcquireEmailApiProvider || options.emailApiProvider || 'smsbower');
     const enableMfa = normalizeMotherBatchEnableMfa(options.enableMfa);
+    const requestedRegistrationMode = String(options.registrationMode || options.motherBatchRegistrationMode || '').trim().toLowerCase();
+    const registrationModeDefault = String(requestedRegistrationMode || process.env.MOTHER_BATCH_REGISTRATION_MODE || process.env.PPLUS_MOTHER_BATCH_REGISTRATION_MODE || process.env.REGISTRATION_MODE || 'browser');
+    const registrationModeConfig = requestedRegistrationMode || await store.getAppConfigValue('mother_batch_registration_mode', registrationModeDefault).catch(() => registrationModeDefault);
+    const registrationMode = String(registrationModeConfig || '').trim().toLowerCase() === 'http' ? 'http' : 'browser';
     const registerFlowText = enableMfa ? '基础注册 + 可选 MFA 验登' : '基础注册（不添加 MFA）';
     const maxAttempts = mode === 'continuous'
         ? targetCount
@@ -8336,7 +8454,7 @@ async function startMotherBatchRegisterTask(options = {}) {
         tokenPreview: 'MOTHER_BATCH_REGISTER',
         cdkCode: `MOTHER_BATCH_REGISTER:${mode === 'continuous' ? 'C' : 'A'}:${targetCount || 0}:W${concurrency}`,
         status: 'running',
-        message: `母号批量注册任务准备启动（${registerFlowText}）`,
+        message: `母号批量注册任务准备启动（${registerFlowText} · ${registrationMode === 'browser' ? '浏览器注册' : 'HTTP注册'}）`,
         progress: 1
     });
 
@@ -8347,6 +8465,8 @@ async function startMotherBatchRegisterTask(options = {}) {
     let monthlyIgnoredCount = 0;
     let failedCount = 0;
     let registeredUnverifiedCount = 0;
+    let registerOnlyCount = 0;
+    let unknownAccountCount = 0;
     let activeCount = 0;
     let noMoreSlots = false;
     let codeResourceWaitCount = 0;
@@ -8396,8 +8516,8 @@ async function startMotherBatchRegisterTask(options = {}) {
         const total = Math.max(0, Number(success || 0) + Number(failed || 0));
         return total > 0 ? roundOne((Number(success || 0) / total) * 100) : null;
     };
-    const getMotherBatchRegisteredCompletionCount = () => successCount + registeredUnverifiedCount;
-    const getMotherBatchProcessedCompletionCount = () => successCount + failedCount + registeredUnverifiedCount;
+    const getMotherBatchRegisteredCompletionCount = () => successCount + registeredUnverifiedCount + registerOnlyCount + unknownAccountCount;
+    const getMotherBatchProcessedCompletionCount = () => successCount + failedCount + registeredUnverifiedCount + registerOnlyCount + unknownAccountCount;
     const buildMotherBatchStats = () => {
         const now = Date.now();
         const cutoff = now - 60 * 60 * 1000;
@@ -8406,9 +8526,11 @@ async function startMotherBatchRegisterTask(options = {}) {
         const success1h = countType(recent, 'success');
         const failed1h = countType(recent, 'failure');
         const registeredUnverified1h = countType(recent, 'registered_unverified');
+        const registerOnly1h = countType(recent, 'register_only');
+        const unknownAccount1h = countType(recent, 'unknown_account');
         const proxySkipped1h = countType(recent, 'proxy_skipped');
-        const completed1h = success1h + failed1h + registeredUnverified1h;
-        const totalCompleted = successCount + failedCount + registeredUnverifiedCount;
+        const completed1h = success1h + failed1h + registeredUnverified1h + registerOnly1h + unknownAccount1h;
+        const totalCompleted = successCount + failedCount + registeredUnverifiedCount + registerOnlyCount + unknownAccountCount;
         const elapsedSeconds = Math.max(0, Math.floor((now - taskStartedAtMs) / 1000));
         const elapsedHours = Math.max(1 / 3600, elapsedSeconds / 3600);
         return {
@@ -8423,6 +8545,8 @@ async function startMotherBatchRegisterTask(options = {}) {
                 success: successCount,
                 failed: failedCount,
                 registeredUnverified: registeredUnverifiedCount,
+                registerOnly: registerOnlyCount,
+                unknownAccount: unknownAccountCount,
                 active: activeCount,
                 successRate: calcRate(successCount, failedCount),
                 avgCompletedPerHour: roundOne(totalCompleted / elapsedHours),
@@ -8432,6 +8556,8 @@ async function startMotherBatchRegisterTask(options = {}) {
                 success: success1h,
                 failed: failed1h,
                 registeredUnverified: registeredUnverified1h,
+                registerOnly: registerOnly1h,
+                unknownAccount: unknownAccount1h,
                 completed: completed1h,
                 successRate: calcRate(success1h, failed1h),
                 proxySkipped: proxySkipped1h,
@@ -8462,6 +8588,7 @@ async function startMotherBatchRegisterTask(options = {}) {
         maxAttempts,
         enableMfa,
         registerFlowText,
+        registrationMode,
         autoAcquireEmailApi,
         autoAcquireEmailApiProvider,
         apiAutoAcquireAttemptCount,
@@ -8491,6 +8618,8 @@ async function startMotherBatchRegisterTask(options = {}) {
         monthlyIgnoredCount,
         failedCount,
         registeredUnverifiedCount,
+        registerOnlyCount,
+        unknownAccountCount,
         consecutiveFailureCount,
         consecutiveFailureExcludedCount,
         smsbowerCodeLimitExcludedCount,
@@ -8698,17 +8827,20 @@ async function startMotherBatchRegisterTask(options = {}) {
                             slot,
                             password,
                             enableMfa,
+                            allowRegisterOnlyOtpFallback: false,
                             onStop: () => { aborted = true; },
                             childSet: activeChildren,
                             logPrefix,
-                            registerProxyPick: proxyPick
+                            registerProxyPick: proxyPick,
+                            registrationMode
                         });
                         await recordMotherBatchRegisterProxyOutcome(proxyPick, 'success', 'mother_batch_register_success');
                         unclaimProxyExitIp(proxyPick);
                         await releaseMotherBatchRegisterProxy(proxyPick);
                         break;
                     } catch (error) {
-                        const shouldSwitchProxy = Boolean(proxyPick?.proxy) && isMotherBatchRegisterProxyFailure(error);
+                        const alreadyExistsFailure = isMotherBatchUserAlreadyExistsFailure(error);
+                        const shouldSwitchProxy = !alreadyExistsFailure && Boolean(proxyPick?.proxy) && isMotherBatchRegisterProxyFailure(error);
                         const checkpoint = await checkpointMotherBatchPartialResult({
                             task,
                             slot,
@@ -8745,6 +8877,35 @@ async function startMotherBatchRegisterTask(options = {}) {
                         }
                         throw error;
                     }
+                }
+                if (isMotherBatchRegisterOnlyResult(result)) {
+                    const registerOnlyReason = String(result.registerOnlyReason || result.partialSuccessCode || '').trim();
+                    await runMotherBatchDbOperationWithRetry(`标记仅注册账号 ${slot.email}`, () => store.markPoolEmailRegisterOnlyResult({
+                        id: slot.id,
+                        email: slot.email,
+                        codeUrl: slot.password,
+                        storageStatePath: result.storageStatePath || '',
+                        sessionArtifactPath: result.sessionArtifactPath || '',
+                        tracePath: result.otpOnlyTracePath || result.tracePath || '',
+                        reason: registerOnlyReason
+                    }));
+                    registerOnlyCount += 1;
+                    consecutiveFailureCount = 0;
+                    recordMotherBatchOutcome('register_only', { email: slot.email, detail: registerOnlyReason || 'otp_only' });
+                    skippedIds.add(Number(slot.id));
+                    slot.registered = true;
+                    results.push({
+                        email: slot.email,
+                        enableMfa,
+                        registerOnly: true,
+                        registrationCompleted: true,
+                        reason: registerOnlyReason,
+                        resultPath: result.resultPath || ''
+                    });
+                    const registerOnlyText = `，已通过直接 OTP 完成仅注册并下放“仅注册号池”，不计入邮箱失败/连续失败（当前连续失败 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES}）`;
+                    logTask(task.jobKey, `母号仅注册完成 W${workerIndex} ${slot.email}: ${registerOnlyReason || 'otp_only'}${registerOnlyText}`, 'warn');
+                    await updateProgress(`母号仅注册完成 ${slot.email}${registerOnlyText}`);
+                    return;
                 }
                 const finalPassword = String(result.password || password || '').trim();
                 if (!isMotherBatchRandomPassword(finalPassword)) {
@@ -8858,6 +9019,50 @@ async function startMotherBatchRegisterTask(options = {}) {
                         'warn'
                     );
                     await updateProgress(`母号注册完成但未验登 ${slot.email}: ${lastError}${unverifiedText}`);
+                    if (mode !== 'continuous' && attemptCount >= maxAttempts && getMotherBatchRegisteredCompletionCount() < targetCount) {
+                        noMoreSlots = true;
+                    }
+                    return;
+                }
+                if (isMotherBatchUserAlreadyExistsFailure(error)) {
+                    const alreadyExistsResult = error.result || {};
+                    failedCount += 1;
+                    consecutiveFailureCount += 1;
+                    recordMotherBatchOutcome('failure', { email: slot.email, detail: 'user_already_exists' });
+                    skippedIds.add(Number(slot.id));
+                    const failureMark = await runMotherBatchDbOperationWithRetry(`标记已注册邮箱永久失败 ${slot.email}`, () => store.markPoolEmailMotherBatchFailure({
+                        id: slot.id,
+                        error: lastError,
+                        permanent: true,
+                        noCooldown: true
+                    })).catch(async () => {
+                        await store.releasePoolEmailReservation(slot.id).catch(() => { });
+                        return { cooldownMinutes: 0, permanent: true };
+                    });
+                    results.push({
+                        email: slot.email,
+                        enableMfa,
+                        userAlreadyExists: true,
+                        permanentFailure: true,
+                        error: lastError,
+                        resultPath: alreadyExistsResult.resultPath || error.resultPath || ''
+                    });
+                    const alreadyExistsText = `，OpenAI 返回 user_already_exists，已标记为注册失败且不再自动注册（无冷却、不回流候选），连续失败 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES}`;
+                    logTask(task.jobKey, `母号注册失败 W${workerIndex} ${slot.email}: ${lastError}${alreadyExistsText}`, 'error');
+                    await updateProgress(`母号注册失败 ${slot.email}: ${lastError}${alreadyExistsText}`);
+                    if (consecutiveFailureCount >= MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES) {
+                        consecutiveFailureStop = true;
+                        aborted = true;
+                        noMoreSlots = true;
+                        const stopMessage = `母号注册连续失败 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES} 次，已停止本次注册进程；最后错误：${String(lastError || '').slice(0, 160)}`;
+                        logTask(task.jobKey, stopMessage, 'error');
+                        for (const child of Array.from(activeChildren)) {
+                            try {
+                                child.kill('SIGTERM');
+                            } catch (_) { }
+                        }
+                        await updateProgress(stopMessage);
+                    }
                     if (mode !== 'continuous' && attemptCount >= maxAttempts && getMotherBatchRegisteredCompletionCount() < targetCount) {
                         noMoreSlots = true;
                     }
@@ -9029,8 +9234,8 @@ async function startMotherBatchRegisterTask(options = {}) {
 
         try {
             await updateProgress(mode === 'continuous'
-                ? `母号持续注册任务已启动，按当前邮箱池可用 ${targetCount} 个执行，并发 ${concurrency}，流程：${registerFlowText}`
-                : `母号批量注册任务已启动，并发 ${concurrency}，流程：${registerFlowText}${autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`);
+                ? `母号持续注册任务已启动，按当前邮箱池可用 ${targetCount} 个执行，并发 ${concurrency}，流程：${registerFlowText} · ${registrationMode === 'browser' ? '浏览器注册' : 'HTTP注册'}`
+                : `母号批量注册任务已启动，并发 ${concurrency}，流程：${registerFlowText} · ${registrationMode === 'browser' ? '浏览器注册' : 'HTTP注册'}${autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`);
             await Promise.all(Array.from({ length: concurrency }, (_, index) => worker(index + 1)));
             const finalStatus = aborted || getMotherBatchRegisteredCompletionCount() <= 0 ? 'failed' : 'success';
             const proxyInfraText = proxyInfrastructureFailureCount
@@ -9042,17 +9247,23 @@ async function startMotherBatchRegisterTask(options = {}) {
             const registeredUnverifiedText = registeredUnverifiedCount
                 ? `，注册完成但未验登 ${registeredUnverifiedCount}`
                 : '';
+            const registerOnlyText = registerOnlyCount
+                ? `，仅注册 ${registerOnlyCount}`
+                : '';
+            const unknownAccountText = unknownAccountCount
+                ? `，未知号池 ${unknownAccountCount}`
+                : '';
             const proxyIpProbeText = MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_ENABLED
                 ? `，代理IP校验 ${proxyIpProbeSuccessCount} 成功/${proxyIpProbeFailureCount} 失败，IP使用/冷却跳过 ${proxyExitIpCooldownSkipCount}`
                 : '';
             const finalMessage = aborted
                 ? (consecutiveFailureStop
-                    ? `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}因连续 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES} 次失败已停止：成功 ${successCount}${registeredUnverifiedText}，失败 ${failedCount}；最后错误：${String(lastError || '').slice(0, 120)}`
-                    : `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}已停止：成功 ${successCount}${registeredUnverifiedText}，失败 ${failedCount}${proxyInfraText}${emailApiRateLimitText}${proxyIpProbeText}`)
+                    ? `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}因连续 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES} 次失败已停止：成功 ${successCount}${registeredUnverifiedText}${registerOnlyText}${unknownAccountText}，失败 ${failedCount}；最后错误：${String(lastError || '').slice(0, 120)}`
+                    : `${mode === 'continuous' ? '母号持续注册' : '母号批量注册'}已停止：成功 ${successCount}${registeredUnverifiedText}${registerOnlyText}${unknownAccountText}，失败 ${failedCount}${proxyInfraText}${emailApiRateLimitText}${proxyIpProbeText}`)
                 : (getMotherBatchRegisteredCompletionCount() > 0
-                    ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}已验登成功 ${successCount}${registeredUnverifiedText}，失败 ${failedCount}，流程：${registerFlowText}${proxyInfraText}${emailApiRateLimitText}${proxyIpProbeText}${enableMfa ? `，weekly 标记 ${weeklyMarkedCount}，monthly 忽略 ${monthlyIgnoredCount}` : ''}${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}`
+                    ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}已验登成功 ${successCount}${registeredUnverifiedText}${registerOnlyText}${unknownAccountText}，失败 ${failedCount}，流程：${registerFlowText} · ${registrationMode === 'browser' ? '浏览器注册' : 'HTTP注册'}${proxyInfraText}${emailApiRateLimitText}${proxyIpProbeText}${enableMfa ? `，weekly 标记 ${weeklyMarkedCount}，monthly 忽略 ${monthlyIgnoredCount}` : ''}${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}`
                     : (failedCount > 0
-                        ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 0${registeredUnverifiedText}，失败 ${failedCount}${proxyInfraText}${emailApiRateLimitText}${proxyIpProbeText}，已对失败邮箱设置冷却${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}；最后错误：${String(lastError || '').slice(0, 120)}`
+                        ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 0${registeredUnverifiedText}${registerOnlyText}${unknownAccountText}，失败 ${failedCount}${proxyInfraText}${emailApiRateLimitText}${proxyIpProbeText}，已对失败邮箱设置冷却${apiAutoAcquireAttemptCount ? `，自动请求邮箱 ${apiAutoAcquireSuccessCount}/${apiAutoAcquireAttemptCount}` : ''}；最后错误：${String(lastError || '').slice(0, 120)}`
                         : (proxyInfrastructureFailureCount > 0
                             ? `${mode === 'continuous' ? `母号持续注册完成：本次邮箱池 ${targetCount} 个，` : '母号批量注册完成：'}成功 0，代理/网络失败跳过 ${proxyInfrastructureFailureCount} 次，未计入邮箱失败${emailApiRateLimitText}${proxyIpProbeText}；最后错误：${String(lastError || '').slice(0, 120)}`
                             : (emailApiRateLimitSkipCount > 0
@@ -9080,6 +9291,7 @@ async function startMotherBatchRegisterTask(options = {}) {
         currentPoolCount: mode === 'continuous' ? continuousPoolEmailIdSet.size : null,
         enableMfa,
         registerFlowText,
+        registrationMode,
         autoAcquireEmailApi,
         autoAcquireEmailApiProvider
     };
@@ -9916,6 +10128,65 @@ app.delete('/api/admin/mfa-pending-accounts', authenticateAdmin, async (req, res
     }
 });
 
+app.get('/api/admin/register-only-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const base = normalizeAdminAccountListOptions(req.query || {});
+        const result = await store.listRegisterOnlyAccounts(base);
+        return sendAccountPoolListResponse(res, result, base);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/register-only-accounts/export', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        const exportAll = req.body?.all === true || String(req.body?.scope || '').trim().toLowerCase() === 'all' || !ids.length;
+        const rows = await store.listRegisterOnlyAccountExportRows(ids, { all: exportAll, allowEmptyAll: true });
+        if (!rows.length) {
+            return res.status(400).json({
+                success: false,
+                message: exportAll ? '仅注册号池里没有可导出的账号' : '请先勾选要导出的仅注册账号'
+            });
+        }
+        const markedCount = await store.markRegisterOnlyAccountExported(rows.map((row) => row.id));
+        const lines = rows.map((row) => row.email);
+        const fileName = `仅注册邮箱_${new Date().toISOString().slice(0, 10)}_${Date.now()}.txt`;
+        const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
+        res.setHeader('X-PPlus-Exported-Count', String(rows.length));
+        res.setHeader('X-PPlus-Requested-Count', String(exportAll ? rows.length : ids.length));
+        res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, Number(exportAll ? rows.length : ids.length) - rows.length)));
+        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
+        res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.send(fileBuffer);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.delete('/api/admin/register-only-accounts', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要删除的仅注册账号' });
+        }
+        const result = await store.deleteRegisterOnlyAccounts(ids);
+        res.json({
+            success: true,
+            ...result,
+            message: result.deleted > 0
+                ? `已删除 ${result.deleted} 个仅注册账号`
+                : '没有匹配到可删除的仅注册账号'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
 app.post('/api/admin/pool-emails/mother-batch-register', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
@@ -9936,9 +10207,18 @@ app.post('/api/admin/pool-emails/mother-batch-register', authenticateAdmin, asyn
         const autoAcquireEmailApi = mode === 'auto' && (req.body?.autoAcquireEmailApi === true || String(req.body?.autoAcquireEmailApi || '').trim() === '1');
         const autoAcquireEmailApiProvider = normalizeMotherBatchAutoEmailApiProvider(req.body?.autoAcquireEmailApiProvider || req.body?.emailApiProvider || 'smsbower');
         const enableMfa = normalizeMotherBatchEnableMfa(req.body?.enableMfa);
+        const requestedRegistrationMode = String(req.body?.registrationMode || req.body?.motherBatchRegistrationMode || '').trim().toLowerCase();
+        const registrationModeDefault = String(process.env.MOTHER_BATCH_REGISTRATION_MODE || process.env.PPLUS_MOTHER_BATCH_REGISTRATION_MODE || process.env.REGISTRATION_MODE || 'browser');
+        const savedRegistrationMode = await store.getAppConfigValue('mother_batch_registration_mode', registrationModeDefault).catch(() => registrationModeDefault);
+        const registrationMode = requestedRegistrationMode === 'http'
+            ? 'http'
+            : (requestedRegistrationMode === 'browser'
+                ? 'browser'
+                : (String(savedRegistrationMode || '').trim().toLowerCase() === 'http' ? 'http' : 'browser'));
         await Promise.all([
             store.setAppConfigValue('mother_batch_register_count', String(count)),
             store.setAppConfigValue('mother_batch_register_concurrency', String(concurrency)),
+            store.setAppConfigValue('mother_batch_registration_mode', registrationMode),
             store.setAppConfigValue('mother_batch_auto_request_api', autoAcquireEmailApi ? '1' : '0'),
             store.setAppConfigValue('mother_batch_auto_request_api_provider', autoAcquireEmailApiProvider),
             store.setAppConfigValue('mother_batch_enable_mfa', enableMfa ? '1' : '0'),
@@ -9948,6 +10228,7 @@ app.post('/api/admin/pool-emails/mother-batch-register', authenticateAdmin, asyn
             mode,
             count,
             concurrency,
+            registrationMode,
             autoAcquireEmailApi,
             autoAcquireEmailApiProvider,
             enableMfa
@@ -9959,10 +10240,11 @@ app.post('/api/admin/pool-emails/mother-batch-register', authenticateAdmin, asyn
             count: launched.targetCount,
             concurrency,
             enableMfa: launched.enableMfa,
+            registrationMode: launched.registrationMode,
             registerFlowText: launched.registerFlowText,
             message: launched.mode === 'continuous'
-                ? `母号持续注册任务已启动，按当前邮箱池可用 ${launched.targetCount} 个执行，并发 ${concurrency}，流程：${launched.registerFlowText}`
-                : `母号批量注册任务已启动，目标 ${launched.targetCount} 个，并发 ${concurrency}，流程：${launched.registerFlowText}${launched.autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(launched.autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`
+                ? `母号持续注册任务已启动，按当前邮箱池可用 ${launched.targetCount} 个执行，并发 ${concurrency}，流程：${launched.registerFlowText} · ${launched.registrationMode === 'browser' ? '浏览器注册' : 'HTTP注册'}`
+                : `母号批量注册任务已启动，目标 ${launched.targetCount} 个，并发 ${concurrency}，流程：${launched.registerFlowText} · ${launched.registrationMode === 'browser' ? '浏览器注册' : 'HTTP注册'}${launched.autoAcquireEmailApi ? `，邮箱不足时自动通过 ${formatMotherBatchAutoEmailApiProvider(launched.autoAcquireEmailApiProvider)} 每次请求 1 个新邮箱` : ''}`
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -10783,6 +11065,290 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
 }
 
 
+async function loadSubAccountSessionFetchRuntimeConfig(reqBody = {}) {
+    const tigerConfig = await getStoredTigerSmsConfig();
+    const oauthTimeoutMs = Math.max(60000, Number(reqBody?.timeoutMs || reqBody?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000);
+    const oauthHeadful = String(reqBody?.headful || '').trim() === '1' || reqBody?.headful === true;
+    return { tigerConfig, oauthTimeoutMs, oauthHeadful };
+}
+
+function dateFromJwtNumeric(value) {
+    const n = Number(value || 0);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return new Date(n > 20000000000 ? n : n * 1000);
+}
+
+function parseSessionJsonText(value) {
+    const text = String(value || '').trim();
+    if (!text) return null;
+    try { return JSON.parse(text); } catch (_) { return null; }
+}
+
+async function fetchOneSubAccountSession(row, context = {}) {
+    if (!row || !row.email) {
+        throw new Error('账号行为空，无法取 Session/AT');
+    }
+    const tigerConfig = context.tigerConfig || {};
+    const oauthProxy = await getSub2ApiOAuthSubmitProxy(context.usedProxyKeys || new Set());
+    const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
+    const sessionArtifactPath = getSubAccountSessionFetchArtifactPath(row.email);
+    const storageStatePath = getSubAccountSessionFetchStorageStatePath(row.email) || getSub2ApiOAuthStorageStatePath(row.email);
+    const flowConfig = {
+        mode: 'session_fetch',
+        email: row.email,
+        password: row.password,
+        mfaLink: row.mfaLink,
+        mfaSecret: row.mfaLink,
+        storageStatePath,
+        sessionArtifactPath,
+        proxy: oauthProxy.proxy,
+        proxySourceKey: oauthProxy.sourceKey,
+        proxyReusedInBatch: oauthProxy.reused,
+        fingerprint: oauthFingerprint,
+        fingerprintFlow: oauthFingerprint.flowName,
+        tiger: {
+            apiKey: tigerConfig.apiKey || '',
+            baseUrl: tigerConfig.baseUrl || DEFAULT_TIGER_SMS_BASE_URL,
+            serviceCode: tigerConfig.serviceCode || '',
+            country: tigerConfig.country || '6',
+            maxPrice: tigerConfig.maxPrice || ''
+        },
+        timeoutMs: context.oauthTimeoutMs,
+        headful: context.oauthHeadful
+    };
+    const childResult = await runSub2ApiOAuthBrowserChild(flowConfig);
+    const result = childResult.result || {};
+    let sessionData = result.sessionData || result.session || null;
+    if (!sessionData && result.sessionArtifactPath) {
+        const artifact = readJsonFileSafe(result.sessionArtifactPath);
+        sessionData = getSessionPayloadFromArtifact(artifact);
+    }
+    if (!sessionData && sessionArtifactPath) {
+        const artifact = readJsonFileSafe(sessionArtifactPath);
+        sessionData = getSessionPayloadFromArtifact(artifact);
+    }
+    const accessToken = firstNonEmptyString(
+        result.accessToken,
+        result.access_token,
+        extractAccessTokenFromSessionArtifact(sessionData || {}),
+        extractAccessTokenFromSessionArtifact(readJsonFileSafe(result.sessionArtifactPath || sessionArtifactPath) || {})
+    );
+    if (!sessionData || typeof sessionData !== 'object') {
+        throw new Error('Session/AT 获取成功标记异常：未读取到完整 session JSON');
+    }
+    if (!accessToken) {
+        throw new Error('Session/AT 获取失败：session 中未找到 access token');
+    }
+    const jwtPayload = decodeJwtPayload(accessToken);
+    return {
+        id: row.id,
+        email: row.email,
+        success: true,
+        message: '已获取 Session 和 AccessToken',
+        sessionData,
+        accessToken,
+        accessTokenIssuedAt: dateFromJwtNumeric(jwtPayload.iat),
+        accessTokenExpiresAt: dateFromJwtNumeric(jwtPayload.exp),
+        storageStatePath: result.storageStatePath || storageStatePath,
+        sessionArtifactPath: result.sessionArtifactPath || sessionArtifactPath,
+        proxySource: oauthProxy.proxy ? (oauthProxy.sourceKey || 'proxy') : 'direct',
+        proxyReused: Boolean(oauthProxy.reused),
+        proxyReusedInBatch: Boolean(oauthProxy.reused),
+        fingerprintId: oauthFingerprint.profileId,
+        tokenLength: accessToken.length,
+        sessionLength: JSON.stringify(sessionData).length
+    };
+}
+
+async function startSubAccountSessionFetchTask({ ids = [], rows = [], reqBody = {} } = {}) {
+    if (activeSubAccountSessionFetchJob?.jobKey) {
+        throw createAdminRouteError(409, `已有 Session/AT 获取任务正在运行：${activeSubAccountSessionFetchJob.jobKey}`);
+    }
+    if (!rows.length) {
+        throw createAdminRouteError(400, '选中的月限账号里没有可取 Session/AT 的账号；需要已验登且保存密码和 MFA');
+    }
+    const runtime = await loadSubAccountSessionFetchRuntimeConfig(reqBody);
+    const requestedMap = new Set(rows.map((row) => Number(row.id)));
+    const initialSkipped = ids.filter((id) => !requestedMap.has(Number(id))).length;
+    const targetCount = rows.length;
+    const cdkCode = `SUB_ACCOUNT_SESSION_FETCH:${targetCount}`;
+    const task = await store.createTaskLog({
+        tokenPreview: 'SUB_ACCOUNT_SESSION_FETCH',
+        cdkCode,
+        status: 'running',
+        progress: 0
+    });
+    const usedProxyKeys = new Set();
+    const results = [];
+    const startedAt = Date.now();
+    let attemptCount = 0;
+    let successCount = 0;
+    let failedCount = 0;
+    let skipped = initialSkipped;
+    let activeCount = 0;
+    let aborted = false;
+    let lastError = '';
+
+    const buildSummary = () => ({
+        kind: 'sub_account_session_fetch',
+        targetCount,
+        requestedCount: ids.length,
+        attemptCount,
+        successCount,
+        failedCount,
+        skipped,
+        activeCount,
+        aborted,
+        oauthHeadful: runtime.oauthHeadful,
+        usedProxyCount: usedProxyKeys.size,
+        lastError,
+        stats: buildSub2ApiSubmitStats({ startedAt, targetCount, attemptCount, successCount, failedCount, skipped, activeCount }),
+        results
+    });
+    const updateProgress = async (message, progress = null, status = 'running') => {
+        const completedCount = Math.max(0, successCount + failedCount + Math.max(0, skipped - initialSkipped));
+        const computed = progress == null
+            ? Math.max(1, Math.min(99, Math.round((completedCount / Math.max(1, targetCount)) * 100)))
+            : Math.max(0, Math.min(100, Number(progress) || 0));
+        const summary = buildSummary();
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
+        await store.updateTaskLog(task.jobKey, {
+            status,
+            message: String(message || '').slice(0, 255),
+            progress: computed,
+            cdkCode,
+            rawOutput: JSON.stringify(summary)
+        }).catch(() => { });
+        broadcastToTask(task.jobKey, {
+            jobKey: task.jobKey,
+            status,
+            message,
+            progress: computed,
+            cdkCode,
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
+        });
+    };
+
+    registerAdminGenerationStop(task.jobKey, () => { aborted = true; });
+    activeSubAccountSessionFetchJob = {
+        jobKey: task.jobKey,
+        stop: () => {
+            aborted = true;
+            requestAdminGenerationStop(task.jobKey);
+        }
+    };
+
+    (async () => {
+        try {
+            logTask(task.jobKey, `Session/AT 获取任务启动：月限账号 ${targetCount} 个，每个账号独立指纹/代理会话`);
+            await updateProgress(`Session/AT 获取任务已启动：月限账号 ${targetCount} 个`, 1, 'running');
+            for (const row of rows) {
+                if (aborted) break;
+                activeCount = 1;
+                attemptCount += 1;
+                await updateProgress(`Session/AT 获取中 (${attemptCount}/${targetCount})：${row.email}`);
+                try {
+                    const item = await fetchOneSubAccountSession(row, { ...runtime, usedProxyKeys });
+                    await store.moveSubAccountToSessionPool(row.id, item);
+                    successCount += 1;
+                    results.push({
+                        id: item.id,
+                        email: item.email,
+                        success: true,
+                        message: item.message,
+                        tokenLength: item.tokenLength,
+                        sessionLength: item.sessionLength,
+                        proxySource: item.proxySource,
+                        proxyReused: item.proxyReused,
+                        fingerprintId: item.fingerprintId,
+                        sessionArtifactPath: item.sessionArtifactPath,
+                        storageStatePath: item.storageStatePath
+                    });
+                    logTask(task.jobKey, `[Session/AT] ${row.email} 获取成功，tokenLength=${item.tokenLength}，proxy=${item.proxySource || 'direct'}，fingerprint=${item.fingerprintId || '-'}`);
+                } catch (error) {
+                    const message = redactTigerSmsSecret(error.message || String(error || ''));
+                    lastError = message;
+                    await store.markSubAccountSessionFetchFailure(row.id, message).catch(() => { });
+                    failedCount += 1;
+                    results.push({ id: row.id, email: row.email, success: false, message });
+                    logTask(task.jobKey, `[Session/AT] ${row.email} 获取失败：${message}`, 'warn');
+                } finally {
+                    activeCount = 0;
+                }
+                await updateProgress(`Session/AT 获取进度：成功 ${successCount}，失败 ${failedCount}，跳过 ${skipped}`);
+            }
+            const finalStatus = aborted ? 'maintenance' : (successCount > 0 ? 'success' : 'failed');
+            const finalMessage = aborted
+                ? `Session/AT 获取任务已停止：成功 ${successCount} 个，失败 ${failedCount} 个，跳过 ${skipped} 个`
+                : `Session/AT 获取完成：成功 ${successCount} 个，失败 ${failedCount} 个${skipped ? `，跳过 ${skipped} 个不可获取` : ''}`;
+            await updateProgress(finalMessage, 100, finalStatus);
+        } catch (error) {
+            lastError = redactTigerSmsSecret(error.message || String(error || ''));
+            failedCount = failedCount || targetCount;
+            activeCount = 0;
+            await updateProgress(`Session/AT 获取任务异常：${lastError}`, 100, 'failed');
+            logTask(task.jobKey, `Session/AT 获取任务异常：${lastError}`, 'error');
+        } finally {
+            unregisterAdminGenerationStop(task.jobKey);
+            if (activeSubAccountSessionFetchJob?.jobKey === task.jobKey) {
+                activeSubAccountSessionFetchJob = null;
+            }
+        }
+    })().catch((error) => {
+        console.error(`[Session/AT Fetch ${task.jobKey}] background loop crashed:`, error);
+    });
+
+    return {
+        task,
+        targetCount,
+        skipped: initialSkipped,
+        headful: runtime.oauthHeadful
+    };
+}
+
+function sendSubAccountSessionExport(res, rows = [], { requestedCount = 0, exportType = 'session', markedCount = null } = {}) {
+    const type = String(exportType || 'session').trim().toLowerCase();
+    let contentType = 'text/plain; charset=utf-8';
+    let suffix = '完整Session';
+    let lines = [];
+    if (type === 'at') {
+        suffix = 'AccessToken';
+        lines = rows.map((row) => row.accessToken || '').filter(Boolean);
+    } else if (type === 'email_at') {
+        suffix = '邮箱-AccessToken';
+        lines = rows.map((row) => row.accessToken ? `${row.email}--${row.accessToken}` : '').filter(Boolean);
+    } else {
+        suffix = '完整Session_JSONL';
+        contentType = 'application/x-ndjson; charset=utf-8';
+        lines = rows.map((row) => {
+            const parsed = parseSessionJsonText(row.sessionJson);
+            return JSON.stringify({
+                email: row.email,
+                password: row.password,
+                mfaLink: row.mfaLink || '',
+                accessToken: row.accessToken || '',
+                accessTokenIssuedAt: formatSub2SubmittedExportDate(row.accessTokenIssuedAt),
+                accessTokenExpiresAt: formatSub2SubmittedExportDate(row.accessTokenExpiresAt),
+                fetchedAt: formatSub2SubmittedExportDate(row.fetchedAt),
+                session: parsed || row.sessionJson || ''
+            });
+        });
+    }
+    const fileName = `月限SessionAT_${suffix}_${new Date().toISOString().slice(0, 10)}_${Date.now()}.${type === 'session' ? 'jsonl' : 'txt'}`;
+    const fileBuffer = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
+    res.setHeader('X-PPlus-Exported-Count', String(rows.length));
+    res.setHeader('X-PPlus-Requested-Count', String(requestedCount || rows.length));
+    res.setHeader('X-PPlus-Skipped-Count', String(Math.max(0, Number(requestedCount || rows.length) - rows.length)));
+    if (markedCount != null) {
+        res.setHeader('X-PPlus-Marked-Exported', String(markedCount));
+    }
+    res.setHeader('Content-Disposition', `attachment; filename=${encodeURIComponent(fileName)}`);
+    res.setHeader('Content-Type', contentType);
+    res.send(fileBuffer);
+}
+
+
 app.get('/api/admin/unverified-accounts', authenticateAdmin, async (req, res) => {
     try {
         await ensureStoreReady();
@@ -10964,6 +11530,149 @@ app.post('/api/admin/unverified-accounts/sub2api-submit', authenticateAdmin, asy
     } catch (error) {
         const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
         res.status(statusCode).json({ success: false, message: redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || ''))) });
+    }
+});
+
+
+app.post('/api/admin/sub-accounts/session-fetch', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要取 Session/AT 的月限账号' });
+        }
+        const rows = await store.listSubAccountSessionFetchRows(ids);
+        const launched = await startSubAccountSessionFetchTask({ ids, rows, reqBody: req.body || {} });
+        res.json({
+            success: true,
+            jobKey: launched.task.jobKey,
+            requested: ids.length,
+            matched: rows.length,
+            skipped: launched.skipped,
+            targetCount: launched.targetCount,
+            headful: launched.headful,
+            message: `Session/AT 获取后台任务已启动：月限账号 ${launched.targetCount} 个${launched.skipped ? `，跳过 ${launched.skipped} 个不可获取账号` : ''}`
+        });
+    } catch (error) {
+        const statusCode = Math.max(400, Math.min(599, Number(error.statusCode || 500) || 500));
+        res.status(statusCode).json({ success: false, message: redactTigerSmsSecret(error.message || String(error || '')) });
+    }
+});
+
+app.get('/api/admin/sub-account-session-fetch-active', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        let jobKey = String(activeSubAccountSessionFetchJob?.jobKey || '').trim();
+        let task = jobKey ? await store.getTaskStatus(jobKey).catch(() => null) : null;
+        if (!task || TERMINAL_TASK_STATUSES.has(String(task.status || ''))) {
+            const latest = await store.getLatestSubAccountSessionFetchTask({ runningOnly: true }).catch(() => null);
+            if (latest?.job_key || latest?.jobKey) {
+                jobKey = String(latest.job_key || latest.jobKey || '').trim();
+                task = latest;
+            }
+        }
+        if (!jobKey || !task || String(task.status || '') !== 'running') {
+            return res.json({ success: true, active: false, message: '当前没有运行中的 Session/AT 获取任务' });
+        }
+        const summary = parseTaskSummaryByKind(task, 'sub_account_session_fetch');
+        const transportSummary = prepareMotherBatchSummaryForTransport(summary);
+        return res.json({
+            success: true,
+            active: true,
+            jobKey,
+            canStop: activeSubAccountSessionFetchJob?.jobKey === jobKey,
+            status: task.status || 'running',
+            message: task.message || 'Session/AT 获取任务运行中',
+            progress: Number(task.progress || 0),
+            cdkCode: task.cdk_code || null,
+            summary: transportSummary,
+            stats: transportSummary?.stats || null
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: redactTigerSmsSecret(error.message || String(error || '')) });
+    }
+});
+
+app.post('/api/admin/sub-account-session-fetch-stop', authenticateAdmin, async (req, res) => {
+    try {
+        const jobKey = String(req.body?.jobKey || activeSubAccountSessionFetchJob?.jobKey || '').trim();
+        if (!jobKey) {
+            return res.json({ success: true, stopped: 0, message: '当前没有运行中的 Session/AT 获取任务' });
+        }
+        const ok = requestAdminGenerationStop(jobKey);
+        if (activeSubAccountSessionFetchJob?.jobKey === jobKey && typeof activeSubAccountSessionFetchJob.stop === 'function') {
+            activeSubAccountSessionFetchJob.stop();
+        }
+        res.json({
+            success: true,
+            stopped: ok ? 1 : 0,
+            jobKey,
+            message: ok ? '已发送停止 Session/AT 获取任务指令；当前账号执行完后会停止后续账号' : '未找到运行中的 Session/AT 获取任务'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: redactTigerSmsSecret(error.message || String(error || '')) });
+    }
+});
+
+app.get('/api/admin/sub-account-sessions', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const options = normalizeAdminAccountListOptions(req.query || {});
+        const result = await store.listSubAccountSessions(options);
+        return sendAccountPoolListResponse(res, result, options);
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/api/admin/sub-account-sessions/export', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        const exportType = ['at', 'email_at'].includes(String(req.body?.exportType || req.body?.export_type || '').trim().toLowerCase())
+            ? String(req.body?.exportType || req.body?.export_type).trim().toLowerCase()
+            : 'session';
+        const scope = String(req.body?.scope || '').trim().toLowerCase();
+        const exportAll = req.body?.all === true || scope === 'all';
+        if (!ids.length && !exportAll) {
+            return res.status(400).json({ success: false, message: '请先勾选要导出的 Session/AT 记录，或选择导出全部' });
+        }
+        const rows = await store.listSubAccountSessionExportRows(ids, {
+            all: exportAll,
+            allowEmptyAll: exportAll,
+            exportType,
+            status: req.body?.status || 'all',
+            keyword: req.body?.keyword || ''
+        });
+        if (!rows.length) {
+            return res.status(400).json({ success: false, message: exportType === 'session' ? '没有可导出的完整 Session' : '没有可导出的 AccessToken' });
+        }
+        const markedCount = await store.markSubAccountSessionsExported(rows.map((row) => row.id), exportType);
+        sendSubAccountSessionExport(res, rows, {
+            requestedCount: exportAll ? rows.length : ids.length,
+            exportType,
+            markedCount
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.delete('/api/admin/sub-account-sessions', authenticateAdmin, async (req, res) => {
+    try {
+        await ensureStoreReady();
+        const ids = normalizeAdminNumericIds(req.body?.ids);
+        if (!ids.length) {
+            return res.status(400).json({ success: false, message: '请先勾选要删除的 Session/AT 记录' });
+        }
+        const result = await store.deleteSubAccountSessions(ids);
+        res.json({
+            success: true,
+            ...result,
+            message: result.deleted > 0 ? `已删除 ${result.deleted} 条 Session/AT 记录` : '没有匹配到可删除的 Session/AT 记录'
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 });
 

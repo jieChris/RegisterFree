@@ -449,6 +449,222 @@ async function handlePhoneVerification(page, cfg = {}) {
     }
 }
 
+function sanitizeSessionArtifactName(value) {
+    return String(value || 'artifact')
+        .trim()
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .replace(/\s+/g, '_')
+        .slice(0, 180) || 'artifact';
+}
+
+function findTokenFieldRecursive(value, keys) {
+    if (!value || typeof value !== 'object') return '';
+    if (Array.isArray(value)) {
+        for (const child of value) {
+            const found = findTokenFieldRecursive(child, keys);
+            if (found) return found;
+        }
+        return '';
+    }
+    for (const key of keys) {
+        const token = value[key];
+        if (typeof token === 'string' && token.trim()) return token.trim();
+    }
+    for (const child of Object.values(value)) {
+        const found = findTokenFieldRecursive(child, keys);
+        if (found) return found;
+    }
+    return '';
+}
+
+function extractAccessTokenFromSessionData(data) {
+    return findTokenFieldRecursive(data, ['accessToken', 'access_token', 'chatgpt_session_access_token', 'activation_account_token', 'at', 'acctk']);
+}
+
+async function fetchChatGptSessionData(page) {
+    try {
+        const result = await page.evaluate(async () => {
+            const resp = await fetch('https://chatgpt.com/api/auth/session', {
+                credentials: 'include',
+                cache: 'no-store'
+            });
+            const text = await resp.text();
+            return { ok: resp.ok, status: resp.status, text };
+        });
+        let parsed = null;
+        try { parsed = JSON.parse(String(result?.text || '{}')); } catch (_) { parsed = null; }
+        return {
+            ok: Boolean(result?.ok),
+            status: Number(result?.status || 0),
+            text: String(result?.text || ''),
+            data: parsed
+        };
+    } catch (error) {
+        return { ok: false, status: 0, text: '', data: null, error: error.message || String(error || '') };
+    }
+}
+
+function writeSessionArtifact(cfg = {}, sessionData = {}, meta = {}) {
+    const email = String(cfg.email || '').trim();
+    const explicitPath = String(cfg.sessionArtifactPath || cfg.session_artifact_path || '').trim();
+    const artifactDir = explicitPath
+        ? path.dirname(explicitPath)
+        : path.join(__dirname, 'logs', 'sub_account_sessions');
+    fs.mkdirSync(artifactDir, { recursive: true });
+    const artifactPath = explicitPath || path.join(artifactDir, `${sanitizeSessionArtifactName(email)}_${Date.now()}.json`);
+    fs.writeFileSync(artifactPath, JSON.stringify({
+        email,
+        capturedAt: new Date().toISOString(),
+        ...meta,
+        session: sessionData || {}
+    }, null, 2), 'utf8');
+    return artifactPath;
+}
+
+async function runChatGptSessionFetchBrowserFlow(cfg = {}) {
+    const email = String(cfg.email || '').trim();
+    const password = String(cfg.password || '');
+    if (!email) throw new Error('缺少登录邮箱');
+    if (!password) throw new Error('缺少登录密码');
+    const mfaSecret = normalizeTotpSecret(cfg.mfaSecret || cfg.mfa_secret || cfg.mfaLink || cfg.mfa_link || '');
+    const timeoutMs = Math.max(60000, Number(cfg.timeoutMs || 5 * 60 * 1000) || 5 * 60 * 1000);
+    const deadline = Date.now() + timeoutMs;
+    let browser;
+
+    const launchOptions = {
+        headless: String(cfg.headful ?? process.env.HEADFUL ?? '').trim() !== '1'
+    };
+    const chromiumChannel = String(cfg.chromiumChannel || cfg.chromium_channel || process.env.CHROMIUM_CHANNEL || '').trim();
+    if (chromiumChannel) launchOptions.channel = chromiumChannel;
+    const proxy = parseProxyUrl(cfg.proxy || cfg.proxyUrl || process.env.SUB_SESSION_FETCH_PROXY || process.env.SUB2API_OAUTH_PROXY || process.env.PROXY || '');
+    if (proxy) launchOptions.proxy = proxy;
+    const isolationDir = String(cfg.isolationDir || '').trim();
+    if (isolationDir) {
+        fs.mkdirSync(isolationDir, { recursive: true });
+        launchOptions.downloadsPath = path.join(isolationDir, 'downloads');
+        fs.mkdirSync(launchOptions.downloadsPath, { recursive: true });
+    }
+
+    try {
+        log(`🎟️ [Session] 打开 ChatGPT 登录页，账号 ${email}`, cfg);
+        browser = await chromium.launch(launchOptions);
+        const context = await browser.newContext(normalizeBrowserFingerprint(cfg.fingerprint || {}));
+        const page = await context.newPage();
+        const startUrl = String(cfg.startUrl || cfg.start_url || 'https://chatgpt.com/auth/login').trim() || 'https://chatgpt.com/auth/login';
+        await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(async () => {
+            await page.goto('https://chatgpt.com', { waitUntil: 'domcontentloaded', timeout: 45000 });
+        });
+
+        let emailSubmitted = false;
+        let passwordSubmitted = false;
+        let mfaSubmittedAt = 0;
+        let lastBodyText = '';
+        let lastSessionStatus = 0;
+        let lastSessionText = '';
+
+        while (Date.now() < deadline) {
+            const url = String(page.url() || '');
+            const text = await visibleText(page);
+            lastBodyText = text;
+
+            if (/continue on another device|scan the qr code|access to your camera/i.test(text)) {
+                throw new Error('OpenAI 触发设备/二维码验证，需要换代理或人工处理');
+            }
+
+            if (await isPhoneVerificationPage(page)) {
+                if (!cfg?.tiger?.apiKey) {
+                    throw new Error('取 Session 时遇到手机号验证，但 Tiger SMS 未配置');
+                }
+                await handlePhoneVerification(page, cfg);
+                continue;
+            }
+
+            if (/chatgpt\.com/i.test(url)) {
+                const fetched = await fetchChatGptSessionData(page);
+                lastSessionStatus = fetched.status;
+                lastSessionText = fetched.text;
+                const token = extractAccessTokenFromSessionData(fetched.data || {});
+                if (token) {
+                    const sessionArtifactPath = writeSessionArtifact(cfg, fetched.data, {
+                        source: 'session_fetch_browser',
+                        httpStatus: fetched.status,
+                        proxySourceKey: cfg.proxySourceKey || '',
+                        fingerprintFlow: cfg.fingerprintFlow || cfg?.fingerprint?.flowName || ''
+                    });
+                    let storageStatePath = String(cfg.storageStatePath || cfg.storage_state_path || '').trim();
+                    if (storageStatePath) {
+                        fs.mkdirSync(path.dirname(storageStatePath), { recursive: true });
+                        const state = await context.storageState({ path: storageStatePath });
+                        state._pplus_accessToken = token;
+                        state._pplusEmail = email;
+                        state._pplusCapturedAt = new Date().toISOString();
+                        fs.writeFileSync(storageStatePath, JSON.stringify(state, null, 2), 'utf8');
+                    }
+                    log('✅ [Session] 已获取完整 Session 和 AccessToken', cfg);
+                    return {
+                        email,
+                        accessToken: token,
+                        sessionData: fetched.data,
+                        sessionArtifactPath,
+                        storageStatePath
+                    };
+                }
+            }
+
+            const emailInput = await firstVisible(page, [
+                'input[type="email"]',
+                'input[name="username"]',
+                'input[name*="email" i]',
+                'input[autocomplete="username"]'
+            ], 800);
+            if (emailInput && !emailSubmitted) {
+                log('🔐 [Session] 填写邮箱...', cfg);
+                await fillInput(emailInput, email);
+                emailSubmitted = true;
+                await submitForm(page);
+                continue;
+            }
+
+            const passwordInput = await firstVisible(page, [
+                'input[type="password"]',
+                'input[name*="password" i]',
+                'input[id*="password" i]',
+                'input[autocomplete*="password" i]'
+            ], 800);
+            if (passwordInput && !passwordSubmitted) {
+                log('🔐 [Session] 填写密码...', cfg);
+                await fillInput(passwordInput, password);
+                passwordSubmitted = true;
+                await submitForm(page);
+                continue;
+            }
+
+            const otpInput = await findOtpInput(page, 800);
+            if (otpInput && mfaSecret && isMfaPromptText(text, url) && Date.now() - mfaSubmittedAt > 15000) {
+                const code = await generateTotpCode(mfaSecret);
+                log('🔐 [Session] 检测到 MFA，提交 TOTP...', cfg);
+                await fillInput(otpInput, code);
+                mfaSubmittedAt = Date.now();
+                await submitForm(page);
+                continue;
+            }
+
+            const emailStillVisible = await firstVisible(page, ['input[type="email"]'], 200);
+            if (!emailStillVisible && emailSubmitted) emailSubmitted = false;
+            const passwordStillVisible = await firstVisible(page, ['input[type="password"]'], 200);
+            if (!passwordStillVisible && passwordSubmitted) passwordSubmitted = false;
+
+            await page.waitForLoadState('domcontentloaded', { timeout: 1500 }).catch(() => { });
+            await page.waitForTimeout(1000);
+        }
+
+        const sessionHint = lastSessionStatus ? `session status=${lastSessionStatus}, body=${String(lastSessionText || '').slice(0, 180)}` : '';
+        throw new Error(`取 Session 浏览器流程超时，最后页面: ${String(lastBodyText || '').slice(0, 260)} ${sessionHint}`.trim());
+    } finally {
+        if (browser) await browser.close().catch(() => { });
+    }
+}
+
 async function runSub2apiOAuthBrowserFlow(cfg = {}) {
     const authUrl = String(cfg.authUrl || cfg.auth_url || '').trim();
     if (!authUrl) throw new Error('缺少 Sub2API auth_url');
@@ -600,7 +816,10 @@ if (require.main === module) {
     let cfg = {};
     try {
         cfg = loadConfigFromArg();
-        runSub2apiOAuthBrowserFlow(cfg)
+        const runner = String(cfg.mode || cfg.flowType || cfg.flow_type || '').trim() === 'session_fetch'
+            ? runChatGptSessionFetchBrowserFlow
+            : runSub2apiOAuthBrowserFlow;
+        runner(cfg)
             .then((result) => {
                 if (process.send) {
                     process.send({ type: 'result', result });
@@ -631,5 +850,7 @@ module.exports = {
     normalizeTotpSecret,
     generateTotpCode,
     extractOAuthCallback,
-    runSub2apiOAuthBrowserFlow
+    extractAccessTokenFromSessionData,
+    runSub2apiOAuthBrowserFlow,
+    runChatGptSessionFetchBrowserFlow
 };

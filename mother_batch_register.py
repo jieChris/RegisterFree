@@ -19,6 +19,7 @@ import socket
 import string
 import struct
 import subprocess
+import shutil
 import sys
 import time
 import urllib.error
@@ -291,6 +292,235 @@ def write_json(path, payload):
     p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
+def should_capture_register_failure_screenshot(error_text='', result=None):
+    """母号注册链路失败默认保存截图；可用环境变量关闭。"""
+    return str(os.environ.get('PPLUS_REGISTER_FAILURE_SCREENSHOT', '1') or '').strip().lower() not in {'0', 'false', 'no', 'off'}
+
+
+def real_register_screenshot_only_enabled():
+    """浏览器注册失败时默认只使用 register_openai.js 保存的现场截图，不再生成诊断报告图。"""
+    raw = os.environ.get('PPLUS_REGISTER_TRUE_SCREENSHOT_ONLY')
+    if raw is None or str(raw).strip() == '':
+        return True
+    return str(raw or '').strip().lower() not in {'0', 'false', 'no', 'off'}
+
+
+def looks_like_cf_blocked(text):
+    low = str(text or '').lower()
+    return any(marker in low for marker in (
+        'cloudflare',
+        'cf-browser-verification',
+        'cf-challenge',
+        'turnstile',
+        'verify you are human',
+        'verification is taking longer',
+        'checking your browser',
+        '请确认你是真人',
+        '请验证你是真人',
+        '安全验证',
+    ))
+
+
+def find_latest_real_register_screenshot(email):
+    """查找 register_openai.js 在失败现场保存的真实浏览器截图。"""
+    raw_email = str(email or '').strip()
+    screenshot_dir = Path.cwd() / 'debug_screenshots' / '注册'
+    if not raw_email or not screenshot_dir.exists():
+        return None
+    candidates = []
+    names = []
+    try:
+        names.append(account_safe_name(raw_email))
+    except Exception:
+        pass
+    try:
+        names.append(re.sub(r'[^A-Za-z0-9_.@+-]+', '_', raw_email))
+    except Exception:
+        pass
+    names.append(raw_email)
+    seen = set()
+    for name in names:
+        safe = str(name or '').strip()
+        if not safe or safe in seen:
+            continue
+        seen.add(safe)
+        for pattern in (
+            f'register_openai_error_{safe}_*.png',
+            f'register_openai_error_{safe}.png',
+            f'browser_register_error_{safe}_*.png',
+            f'browser_register_error_{safe}.png',
+        ):
+            candidates.extend(screenshot_dir.glob(pattern))
+    candidates = [item for item in candidates if item.is_file()]
+    if not candidates:
+        return None
+    latest = max(candidates, key=lambda item: item.stat().st_mtime)
+    meta_path = latest.with_suffix('.json')
+    meta = load_json(meta_path) if meta_path.exists() else {}
+    body = str(meta.get('bodyText') or meta.get('bodyPreview') or '')
+    title = str(meta.get('title') or '')
+    url = str(meta.get('url') or meta.get('finalUrl') or '')
+    result = {
+        'success': True,
+        'screenshotPath': str(latest),
+        'metaPath': str(meta_path) if meta_path.exists() else '',
+        'finalUrl': url,
+        'title': title,
+        'bodyPreview': body[:1200],
+        'realBrowserScreenshot': True,
+        'diagnosticReport': False,
+        'source': 'register_openai_failure_screenshot',
+        'capturedAt': str(meta.get('capturedAt') or ''),
+        'cfBlocked': looks_like_cf_blocked(' '.join([url, title, body])),
+    }
+    return result
+
+
+def find_last_trace_url(trace_path):
+    path = Path(trace_path or '')
+    if not path.exists():
+        return ''
+    candidates = []
+    try:
+        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()[-240:]
+    except Exception:
+        return ''
+    url_re = re.compile(r'https?://[^\s"\'<>]+', re.I)
+    keys = re.compile(r'(?:url|uri|continue|location)', re.I)
+
+    def visit(value, key_hint=''):
+        if isinstance(value, str):
+            for match in url_re.findall(value):
+                cleaned = match.rstrip(').,;')
+                if re.search(r'(^|//)(?:auth\.openai\.com|chatgpt\.com|[^/]*\.openai\.com)', cleaned, re.I):
+                    candidates.append(cleaned)
+            if key_hint and re.match(r'^https?://', value, re.I):
+                candidates.append(value.strip())
+        elif isinstance(value, list):
+            for item in value:
+                visit(item, key_hint)
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                visit(v, str(k) if keys.search(str(k)) else '')
+
+    for line in reversed(lines):
+        try:
+            visit(json.loads(line))
+        except Exception:
+            visit(line)
+        if candidates:
+            break
+    for candidate in candidates:
+        if '[REDACTED]' not in candidate and '[JWT' not in candidate and '[AUTH' not in candidate:
+            return candidate
+    return ''
+
+
+async def capture_register_failure_screenshot(args, paths, result=None, error_text=''):
+    """注册/补密码失败时保存一张可在“报错截图”页面查看的截图。
+
+    browser 注册链路自身会在异常现场调用 page.screenshot()，文件名为
+    register_openai_error_<email>_*.png。生产批量任务之前还会再跑
+    register_failure_screenshot.js 生成一张诊断报告图，导致前端看到的不是现场截图。
+    这里改为默认优先返回真实现场截图；只有显式关闭 true-screenshot-only 时才回退诊断报告图。
+    """
+    if not should_capture_register_failure_screenshot(error_text, result):
+        return None
+    real = find_latest_real_register_screenshot(getattr(args, 'email', ''))
+    if real:
+        log('注册失败真实浏览器截图已关联，可在后台“报错截图 -> 注册”中查看: ' + str(real.get('screenshotPath') or ''))
+        return real
+    if real_register_screenshot_only_enabled():
+        log('未找到 register_openai.js 保存的真实浏览器截图；已按真实截图优先策略跳过诊断报告图生成。')
+        return None
+    script = Path.cwd() / 'register_failure_screenshot.js'
+    if not script.exists():
+        log('注册失败截图脚本不存在，跳过。')
+        return None
+    try:
+        safe_email = account_safe_name(args.email)
+    except Exception:
+        safe_email = re.sub(r'[^A-Za-z0-9_.@+-]+', '_', str(getattr(args, 'email', '') or 'unknown'))
+    stamp = f'{int(time.time() * 1000)}_{random.randrange(36**6):06x}'
+    screenshot_dir = Path.cwd() / 'debug_screenshots' / '注册'
+    screenshot_path = screenshot_dir / f'register_failure_{safe_email}_{stamp}.png'
+    meta_path = screenshot_dir / f'register_failure_{safe_email}_{stamp}.json'
+    config_path = Path.cwd() / 'logs' / 'mother_batch_register' / f'register-failure-screenshot-{safe_email}-{stamp}.config.json'
+    result_dict = result if isinstance(result, dict) else {}
+    bridge_result = result_dict.get('bridgeResult') if isinstance(result_dict.get('bridgeResult'), dict) else {}
+    bridge_details = bridge_result.get('details') if isinstance(bridge_result.get('details'), dict) else {}
+    trace_path = str(
+        result_dict.get('tracePath')
+        or result_dict.get('otpOnlyTracePath')
+        or bridge_result.get('tracePath')
+        or bridge_details.get('tracePath')
+        or paths.get('trace')
+        or paths.get('otp_only_trace')
+        or ''
+    )
+    storage_state_path = str(
+        result_dict.get('storageStatePath')
+        or bridge_result.get('storageStatePath')
+        or bridge_details.get('storageStatePath')
+        or paths.get('storage_state')
+        or ''
+    )
+    target_url = find_last_trace_url(trace_path) or 'https://auth.openai.com/create-account'
+    payload = {
+        'email': args.email,
+        'password': str(getattr(args, 'password', '') or ''),
+        'codeUrl': args.code_url,
+        'proxyUrl': proxy_url(args),
+        'storageStatePath': storage_state_path,
+        'tracePath': trace_path,
+        'targetUrl': target_url,
+        'screenshotPath': str(screenshot_path),
+        'metaPath': str(meta_path),
+        'reason': 'mother_batch_register_failure',
+        'error': str(error_text or ''),
+        'resultSummary': safe_summary(result or {}, limit=2400),
+        'userAgent': str(getattr(args, 'cf_ares_user_agent', '') or ''),
+        'gotoTimeoutMs': int(float(os.environ.get('PPLUS_REGISTER_FAILURE_SCREENSHOT_GOTO_TIMEOUT_MS', '45000') or '45000')),
+        'waitMs': int(float(os.environ.get('PPLUS_REGISTER_FAILURE_SCREENSHOT_WAIT_MS', '4500') or '4500')),
+    }
+    write_json(config_path, payload)
+    node_bin = os.environ.get('NODE_BIN') or os.environ.get('NODE') or 'node'
+    env = {
+        **os.environ,
+        'NODE_ENV': os.environ.get('NODE_ENV', 'production'),
+        'HEADFUL': os.environ.get('PPLUS_REGISTER_FAILURE_SCREENSHOT_HEADFUL', '0'),
+    }
+    proc = await asyncio.create_subprocess_exec(
+        node_bin,
+        str(script),
+        '--config',
+        str(config_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        cwd=str(Path.cwd()),
+        env=env,
+    )
+    public_result = None
+    assert proc.stdout
+    async for raw in proc.stdout:
+        line = raw.decode('utf-8', 'replace').rstrip('\n')
+        if line.startswith('__PPLUS_REGISTER_FAILURE_SCREENSHOT__'):
+            try:
+                public_result = json.loads(line[len('__PPLUS_REGISTER_FAILURE_SCREENSHOT__'):])
+            except Exception:
+                public_result = {'success': False, 'error': 'parse_failed'}
+            continue
+        log('[注册失败截图] ' + line)
+    rc = await proc.wait()
+    if not isinstance(public_result, dict):
+        public_result = {'success': False, 'error': f'screenshot_exit_{rc}', 'screenshotPath': str(screenshot_path), 'metaPath': str(meta_path)}
+    if public_result.get('success'):
+        log('注册失败截图已保存，可在后台“报错截图 -> 注册”中查看: ' + str(public_result.get('screenshotPath') or screenshot_path))
+    else:
+        log('注册失败截图未成功保存: ' + safe_summary(public_result, limit=800))
+    return public_result
+
+
 def get_register_password_step_status(trace_path):
     """返回是否在邮箱验证码前真实完成注册密码步骤。"""
     path = Path(trace_path)
@@ -348,6 +578,44 @@ def get_register_password_step_status(trace_path):
         detail = skipped_reason or last_password_error or 'password_submit_not_observed'
         return {'completed': False, 'detail': detail}
     return {'completed': True, 'detail': 'password_submit_observed'}
+
+
+def should_fallback_to_register_only_otp(password_detail):
+    """密码注册分支无法确认写入时，允许降级为 OTP-only 仅注册。"""
+    low = str(password_detail or '').strip().lower()
+    if not low:
+        return False
+    positive_markers = (
+        'passwordless_login_existing_account_password_not_set',
+        'invalid_auth_step',
+        'password_before_otp_not_applied',
+        'password_before_otp_not_confirmed_by_email_otp_send',
+        'password_before_email_otp_not_completed',
+        'password_submit_no_next_step',
+        'still_password_step',
+        'submit_password_failed',
+        'invalid_authorization_step',
+        'http_register_password_before_otp_submit_failed',
+    )
+    negative_markers = (
+        'password_page_challenge_blocked',
+        'challenge_blocked',
+        'session_ended',
+        'trace_missing',
+        'email_otp_no_code',
+        'email_api_rate_limited',
+        'smsbower',
+        'proxy',
+        'timeout',
+    )
+    return any(marker in low for marker in positive_markers) and not any(marker in low for marker in negative_markers)
+
+
+def register_only_otp_fallback_enabled(args):
+    """仅注册 OTP 降级默认关闭；需要环境变量和 CLI 参数同时打开才允许。"""
+    return bool(getattr(args, 'allow_register_only_otp_fallback', False)) and is_truthy(
+        os.environ.get('PPLUS_REGISTER_ONLY_OTP_FALLBACK_ENABLED') or '0'
+    )
 
 
 def get_mfa_login_step_status(trace_path):
@@ -834,6 +1102,29 @@ def is_register_missing_access_token_result(result):
     )
 
 
+def is_register_password_before_otp_required_result(result):
+    """HTTP 桥接层返回“必须先设置密码”失败时，允许上层决定是否降级 OTP-only。"""
+    if not isinstance(result, dict):
+        return False
+    parts = [
+        str(result.get('errorCode') or ''),
+        str(result.get('stage') or ''),
+        str(result.get('message') or ''),
+    ]
+    details = result.get('details')
+    if isinstance(details, dict):
+        parts.extend([
+            str(details.get('passwordBeforeEmailOtpReason') or ''),
+            str(details.get('continueUrl') or ''),
+        ])
+    text = '\n'.join(parts).lower()
+    return (
+        'password_before_email_otp_required' in text
+        or 'submit_password_before_email_otp' in text
+        or '必须在邮箱验证码前选择' in text
+    )
+
+
 async def recover_register_missing_access_token(args, paths, result, attempts=None):
     """注册桥接已完成但 session/accessToken 暂未落地时，延迟刷新并补写 token。
 
@@ -889,10 +1180,11 @@ async def recover_register_missing_access_token(args, paths, result, attempts=No
     return result
 
 
-async def run_register_bridge(args, paths):
-    log('步骤1：HTTP 注册。')
+async def run_register_bridge(args, paths, *, password_before_email_otp=True, return_password_required_failure=False):
+    log('步骤1：HTTP 注册。' if password_before_email_otp else '步骤1B：直接 OTP 注册/登录回退。')
     pxy = proxy_url(args)
     log('注册代理模式: ' + ('proxy(register_proxy)' if pxy else 'direct'))
+    password_before_email_otp = bool(password_before_email_otp)
     env = os.environ.copy()
     env.update({
         'PYTHONUTF8': '1',
@@ -904,7 +1196,9 @@ async def run_register_bridge(args, paths):
         'PPLUS_HTTP_REGISTER_OTP_INTERVAL_SECONDS': str(args.otp_interval_seconds),
         'AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE': env.get('AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE', 'chrome136') or 'chrome136',
         'AIO_HTTP_REGISTER_DIRECT_CREATE_ACCOUNT': env.get('AIO_HTTP_REGISTER_DIRECT_CREATE_ACCOUNT', '0') or '0',
-        'PPLUS_REGISTER_PASSWORD_BEFORE_EMAIL_OTP': '1',
+        'PPLUS_REGISTER_PASSWORD_BEFORE_EMAIL_OTP': '1' if password_before_email_otp else '0',
+        'PPLUS_HTTP_REGISTER_OTP_ONLY_FALLBACK': '0' if password_before_email_otp else '1',
+        'PPLUS_HTTP_REGISTER_ALLOW_PASSWORDLESS_LOGIN': env.get('PPLUS_HTTP_REGISTER_ALLOW_PASSWORDLESS_LOGIN', '0') if password_before_email_otp else '1',
         'OPENAI_HTTP_REGISTER_PROXY_URL': pxy,
         'OAI_HTTP_REGISTER_PROXY_URL': pxy,
         'MOTHER_BATCH_REGISTER_PROXY': pxy,
@@ -956,6 +1250,19 @@ async def run_register_bridge(args, paths):
     log(f'注册桥接结果: rc={rc}, success={result.get("success")}, stage={result.get("stage")}')
     if rc != 0 or not result.get('success'):
         result = await recover_register_missing_access_token(args, paths, result)
+    if (
+        password_before_email_otp
+        and not result.get('success')
+        and is_register_password_before_otp_required_result(result)
+    ):
+        if return_password_required_failure:
+            result['passwordRequiredFailureReturnedForCleanRetry'] = True
+            write_json(paths['bridge_result'], result)
+            log('HTTP 注册密码前置分支失败；先返回上层，准备换干净环境用同一邮箱重试一次密码注册。')
+            return result
+        if register_only_otp_fallback_enabled(args):
+            log('HTTP 注册密码前置分支失败，但已显式启用仅注册 OTP 回退；返回上层执行直接 OTP 注册。')
+            return result
     if (rc != 0 and not result.get('sessionRecoveredAfterMissingAccessToken')) or not result.get('success'):
         if pxy and is_register_missing_access_token_result(result):
             raise RuntimeError('REGISTER_PROXY_SESSION_MISSING_ACCESS_TOKEN ' + safe_summary(result))
@@ -963,6 +1270,133 @@ async def run_register_bridge(args, paths):
     if smsbower_code_limit_seen and str(os.environ.get('PPLUS_MOTHER_BATCH_SKIP_ADD_PASSWORD_ON_SMSBOWER_LIMIT', '1')).strip().lower() not in {'0', 'false', 'no', 'off'}:
         raise RuntimeError('SMSBOWER_CODE_LIMIT_BEFORE_ADD_PASSWORD HTTP 注册阶段 SMSBower mailId 已达到可收验证码次数上限，跳过添加密码以避免必然失败')
     return result
+
+
+async def run_browser_register_bridge(args, paths):
+    """使用真实 Playwright 浏览器执行注册，失败时由 register_openai.js 保存现场截图。"""
+    log('步骤1：浏览器注册（真实页面，可保存现场错误截图）。')
+    pxy = proxy_url(args)
+    log('浏览器注册代理模式: ' + ('proxy(register_proxy)' if pxy else 'direct'))
+    node_bin = os.environ.get('NODE_BIN') or os.environ.get('NODE') or 'node'
+    result_path = Path(paths['bridge_result'])
+    try:
+        result_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    headful = str(
+        os.environ.get('PPLUS_MOTHER_BATCH_BROWSER_HEADFUL')
+        or os.environ.get('HEADFUL')
+        or os.environ.get('BROWSER_HEADFUL')
+        or '0'
+    ).strip()
+    headful_enabled = headful.lower() in {'1', 'true', 'yes', 'on'}
+    env = os.environ.copy()
+    env.update({
+        'NODE_ENV': env.get('NODE_ENV', 'production'),
+        'EMAIL_SOURCE': 'pool',
+        'POOL_EMAIL_ID': str(int(getattr(args, 'pool_email_id', 0) or -9007199254740991)),
+        'POOL_EMAIL': args.email,
+        'POOL_EMAIL_PASSWORD': args.code_url,
+        'POOL_EMAIL_API_ENABLED': '1',
+        'OPENAI_ACCOUNT_PASSWORD': args.password,
+        'PPLUS_BROWSER_REGISTER_ACCOUNT_PASSWORD': args.password,
+        'PPLUS_REGISTER_ACCOUNT_PASSWORD': args.password,
+        'REGISTER_STORAGE_STATE_PATH': str(paths['storage_state']),
+        'PPLUS_REGISTER_STORAGE_STATE_PATH': str(paths['storage_state']),
+        'REGISTER_SESSION_ARTIFACT_PATH': str(paths['session_artifact']),
+        'PPLUS_REGISTER_SESSION_ARTIFACT_PATH': str(paths['session_artifact']),
+        'REGISTER_SESSION_ADDON_MODE': '1',
+        'PPLUS_BROWSER_REGISTER_SKIP_SESSION_FETCH_AFTER_REGISTER': '1',
+        'PRECREATE_PAYPAL_URL': '0',
+        'REQUIRE_PRECREATE_PAYPAL_URL': '0',
+        'PPLUS_BROWSER_REGISTER_DB_WRITE': '0',
+        'PPLUS_BROWSER_REGISTER_DIAGNOSTIC_DB_WRITE': '0',
+        'PPLUS_BROWSER_REGISTER_PASSWORD_BEFORE_EMAIL_OTP': '1',
+        'PPLUS_REGISTER_PASSWORD_BEFORE_EMAIL_OTP': '1',
+        'BROWSER_REGISTER_RESULT_PATH': str(result_path),
+        'HEADFUL': '1' if headful_enabled else '0',
+        'DEBUG_PAUSE_ON_ERROR_MS': env.get('DEBUG_PAUSE_ON_ERROR_MS', '0'),
+    })
+    if pxy:
+        env.update({
+            'BROWSER_REGISTER_PROXY': pxy,
+            'PPLUS_BROWSER_REGISTER_PROXY': pxy,
+            'MOTHER_BATCH_REGISTER_PROXY': pxy,
+            'OPENAI_HTTP_REGISTER_PROXY_URL': pxy,
+            'OAI_HTTP_REGISTER_PROXY_URL': pxy,
+        })
+    browser_cmd = [
+        node_bin,
+        str(Path.cwd() / 'mother_browser_register_bridge.js'),
+        '--result-path',
+        str(result_path),
+    ]
+    if headful_enabled and not str(env.get('DISPLAY') or '').strip():
+        xvfb_bin = shutil.which(str(os.environ.get('XVFB_RUN_BIN') or 'xvfb-run'))
+        if xvfb_bin:
+            browser_cmd = [xvfb_bin, '-a', '-s', '-screen 0 1365x900x24'] + browser_cmd
+            log('浏览器注册有头模式：未检测到 DISPLAY，已通过 xvfb-run 虚拟显示启动。')
+        else:
+            env['HEADFUL'] = '0'
+            headful_enabled = False
+            log('浏览器注册有头模式：未检测到 DISPLAY 且 xvfb-run 不存在，已自动降级为 headless 真实浏览器截图模式。')
+    proc = await asyncio.create_subprocess_exec(
+        *browser_cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        cwd=str(Path.cwd()),
+        env=env,
+    )
+    assert proc.stdout
+    public_result = None
+    async for raw in proc.stdout:
+        line = raw.decode('utf-8', 'replace').rstrip('\n')
+        if line.startswith('__BROWSER_REGISTER_RESULT__'):
+            try:
+                public_result = json.loads(line[len('__BROWSER_REGISTER_RESULT__'):])
+                log('__BROWSER_REGISTER_RESULT__' + json.dumps({
+                    'success': public_result.get('success'),
+                    'stage': public_result.get('stage'),
+                    'errorCode': public_result.get('errorCode'),
+                    'message': redact(public_result.get('message')),
+                    'email': public_result.get('email'),
+                    'storageStatePath': public_result.get('storageStatePath'),
+                    'sessionArtifactPath': public_result.get('sessionArtifactPath'),
+                    'hasAccessToken': bool(public_result.get('accessToken') and public_result.get('accessToken') != '[REDACTED]'),
+                    'passwordSetBeforeEmailOtp': bool(public_result.get('passwordSetBeforeEmailOtp')),
+                }, ensure_ascii=False))
+            except Exception:
+                log('__BROWSER_REGISTER_RESULT__[PARSE_FAILED]')
+            continue
+        log(line)
+    rc = await proc.wait()
+    result = load_json(result_path)
+    if not isinstance(result, dict) or not result:
+        result = public_result if isinstance(public_result, dict) else {}
+    result.setdefault('browserRegister', True)
+    result.setdefault('storageStatePath', str(paths['storage_state']))
+    result.setdefault('sessionArtifactPath', str(paths['session_artifact']))
+    result.setdefault('tracePath', '')
+    result.setdefault('password', args.password)
+    write_json(result_path, result)
+    log(f'浏览器注册结果: rc={rc}, success={result.get("success")}, stage={result.get("stage")}')
+    if rc != 0 or not result.get('success'):
+        raise RuntimeError('BROWSER_REGISTER_FAILED ' + safe_summary(result))
+    return result
+
+
+def browser_register_password_step_status(result):
+    if not isinstance(result, dict):
+        return {'completed': False, 'detail': 'browser_register_result_missing'}
+    completed = bool(
+        result.get('passwordSetBeforeEmailOtp')
+        or result.get('registerPasswordVerified')
+        or (result.get('passwordSetBeforeMfa') and result.get('passwordSetDuringRegistration'))
+    )
+    return {
+        'completed': completed,
+        'detail': 'browser_register_password_before_email_otp' if completed else 'browser_register_password_submit_not_observed'
+    }
 
 
 def cf_ares_warmup_enabled():
@@ -1159,6 +1593,191 @@ def is_existing_password_without_current_error(text):
     return 'existing_password_current_password_missing' in value
 
 
+def is_add_password_cf_challenge_error(text):
+    """识别添加密码/新环境重登阶段遇到的 Cloudflare/安全验证。"""
+    value = str(text or '').lower()
+    return any(marker in value for marker in (
+        'add_password_challenge_blocked',
+        'http_auth_challenge_blocked',
+        'challenge_blocked',
+        'cloudflare',
+        '__cf_chl',
+        'cf_chl',
+        'challenge-error-text',
+        'enable javascript and cookies',
+        'enable javascript and cookies to continue',
+        'just a moment',
+        'verification successful. waiting for chatgpt.com to respond',
+        'cf验证',
+        '安全验证页面',
+        '安全验证',
+    ))
+
+
+def add_password_cf_limit():
+    try:
+        value = int(os.environ.get('PPLUS_ADD_PASSWORD_CF_RELOGIN_LIMIT', '3') or '3')
+    except Exception:
+        value = 3
+    return max(1, min(10, value))
+
+
+def random_desktop_user_agent():
+    """为 CF 后的新浏览器环境准备一个常见桌面 UA，避免复用同一指纹。"""
+    major = random.choice([136, 137, 138, 139])
+    build = random.randrange(6600, 7300)
+    patch = random.randrange(20, 180)
+    templates = [
+        f'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.{build}.{patch} Safari/537.36',
+        f'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.{build}.{patch} Safari/537.36',
+        f'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.{build}.{patch} Safari/537.36',
+    ]
+    return random.choice(templates)
+
+
+def account_safe_name(email):
+    return re.sub(r'[^A-Za-z0-9_.@+-]+', '_', str(email or '').strip().lower() or 'account')
+
+
+def rotate_add_password_artifact_paths(args, paths, *, label='retry'):
+    """每次重试写入独立结果/state，避免复用上一次失败产物。"""
+    manual_dir = Path(paths.get('password_set_result') or (Path.cwd() / 'logs' / 'mother_batch_register' / 'password-set.json')).parent
+    safe_email = account_safe_name(args.email)
+    stamp = f'{int(time.time() * 1000)}_{random.randrange(36**6):06x}'
+    clean_label = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(label or 'retry'))
+    paths['password_set_config'] = manual_dir / f'password-set-{safe_email}-{clean_label}-{stamp}.config.json'
+    paths['password_set_result'] = manual_dir / f'password-set-{safe_email}-{clean_label}-{stamp}.json'
+    paths['password_set_state'] = manual_dir / f'password-set-{safe_email}-{clean_label}-{stamp}.state.json'
+    for key in ('password_set_config', 'password_set_result', 'password_set_state'):
+        try:
+            Path(paths[key]).parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+
+def build_passwordless_login_paths(args, paths, *, label='passwordless'):
+    """为同账号新环境 OTP/passwordless 登录生成全新的 state/trace/result 路径。"""
+    base = Path.cwd()
+    safe_email = account_safe_name(args.email)
+    stamp = f'{int(time.time() * 1000)}_{random.randrange(36**6):06x}'
+    clean_label = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(label or 'passwordless'))
+    out = dict(paths)
+    out.update({
+        'storage_state': base / 'logs' / 'http_register' / 'state' / f'{safe_email}.{clean_label}.{stamp}.json',
+        'trace': base / 'logs' / 'http_register' / 'trace' / f'{safe_email}_{clean_label}_{stamp}.jsonl',
+        'bridge_result': base / 'logs' / 'http_register' / 'result' / f'{safe_email}_{clean_label}_{stamp}.json',
+        'session_artifact': base / 'product_files' / 'session' / f'{safe_email}.{clean_label}.{stamp}.json',
+    })
+    for key in ('storage_state', 'trace', 'bridge_result', 'session_artifact'):
+        try:
+            Path(out[key]).parent.mkdir(parents=True, exist_ok=True)
+            Path(out[key]).unlink(missing_ok=True)
+        except Exception:
+            pass
+    return out
+
+
+def password_required_clean_retry_enabled():
+    return str(os.environ.get('PPLUS_REGISTER_PASSWORD_REQUIRED_CLEAN_RETRY', '1') or '').strip().lower() not in {
+        '0', 'false', 'no', 'off'
+    }
+
+
+async def run_password_registration_with_clean_retry(args, paths, result=None):
+    """密码注册遇到 password-before-email-OTP 强制失败时，换干净环境重试一次。"""
+    first_result = await run_register_bridge(
+        args,
+        paths,
+        password_before_email_otp=True,
+        return_password_required_failure=True,
+    )
+    if first_result.get('success') or not is_register_password_before_otp_required_result(first_result):
+        return first_result
+
+    if not password_required_clean_retry_enabled():
+        raise RuntimeError('REGISTER_PASSWORD_BEFORE_EMAIL_OTP_FAILED ' + safe_summary(first_result))
+
+    first_trace = str(paths.get('trace') or '')
+    first_state = str(paths.get('storage_state') or '')
+    first_result_path = str(paths.get('bridge_result') or '')
+    first_session_artifact = str(paths.get('session_artifact') or '')
+    log('遇到“必须在邮箱验证码前选择使用密码继续并完成密码设置”，不降级 OTP；换一个干净 HTTP 注册环境，用同一邮箱重新走一次密码注册。')
+
+    if isinstance(result, dict):
+        result['passwordRequiredCleanRetryAttempted'] = True
+        result['passwordRequiredCleanRetryFirstTracePath'] = first_trace
+        result['passwordRequiredCleanRetryFirstStorageStatePath'] = first_state
+        result['passwordRequiredCleanRetryFirstResultPath'] = first_result_path
+        result['passwordRequiredCleanRetryFirstSessionArtifactPath'] = first_session_artifact
+        result['passwordRequiredCleanRetryFirstResult'] = first_result
+        result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        write_json(args.result_path, result)
+
+    retry_paths = build_passwordless_login_paths(args, paths, label='password-required-clean-retry')
+    for key in ('storage_state', 'trace', 'bridge_result', 'session_artifact'):
+        paths[key] = retry_paths[key]
+    if isinstance(result, dict):
+        result['storageStatePath'] = str(paths['storage_state'])
+        result['tracePath'] = str(paths['trace'])
+        result['sessionArtifactPath'] = str(paths['session_artifact'])
+        result['passwordRequiredCleanRetryTracePath'] = str(paths['trace'])
+        result['passwordRequiredCleanRetryStorageStatePath'] = str(paths['storage_state'])
+        result['passwordRequiredCleanRetryResultPath'] = str(paths['bridge_result'])
+        result['passwordRequiredCleanRetrySessionArtifactPath'] = str(paths['session_artifact'])
+        result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        write_json(args.result_path, result)
+
+    try:
+        retry_result = await run_register_bridge(
+            args,
+            paths,
+            password_before_email_otp=True,
+            return_password_required_failure=False,
+        )
+    except Exception as retry_error:
+        if isinstance(result, dict):
+            result['passwordRequiredCleanRetryFailed'] = True
+            result['passwordRequiredCleanRetryError'] = redact(repr(retry_error))
+            result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            write_json(args.result_path, result)
+        raise
+
+    retry_result['passwordRequiredCleanRetryAttempted'] = True
+    retry_result['passwordRequiredCleanRetryFirstTracePath'] = first_trace
+    retry_result['passwordRequiredCleanRetryTracePath'] = str(paths['trace'])
+    write_json(paths['bridge_result'], retry_result)
+    if isinstance(result, dict):
+        result['passwordRequiredCleanRetrySucceeded'] = True
+        result['passwordRequiredCleanRetryResult'] = retry_result
+        result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        write_json(args.result_path, result)
+    return retry_result
+
+
+async def run_passwordless_login_new_environment(args, paths, *, label='passwordless', reason=''):
+    """丢弃当前浏览器/storage 环境，通过邮箱 OTP 重新登录同一账号。"""
+    login_paths = build_passwordless_login_paths(args, paths, label=label)
+    reason_text = str(reason or '').strip()
+    log('新环境重登：使用全新 storage_state/trace，通过邮箱 OTP 重新登录当前账号' + (f'（{reason_text[:180]}）' if reason_text else '') + '。')
+    result = await run_register_bridge(args, login_paths, password_before_email_otp=False)
+    mark_email_codes_from_result(result, 'passwordless_new_environment_login')
+    if not bool(result.get('success')):
+        raise RuntimeError('PASSWORDLESS_NEW_ENV_LOGIN_FAILED ' + safe_summary(result))
+    paths['storage_state'] = login_paths['storage_state']
+    paths['trace'] = login_paths['trace']
+    paths['bridge_result'] = login_paths['bridge_result']
+    paths['session_artifact'] = login_paths['session_artifact']
+    paths['passwordless_relogin_state'] = login_paths['storage_state']
+    paths['passwordless_relogin_trace'] = login_paths['trace']
+    paths['passwordless_relogin_result'] = login_paths['bridge_result']
+    if str(os.environ.get('PPLUS_ADD_PASSWORD_CF_RELOGIN_RANDOM_UA', '1') or '').strip().lower() not in {'0', 'false', 'no', 'off'}:
+        setattr(args, 'cf_ares_user_agent', random_desktop_user_agent())
+        log('新环境重登完成：后续添加密码将使用新的浏览器上下文和随机桌面 UA。')
+    else:
+        log('新环境重登完成：后续添加密码将使用新的浏览器上下文。')
+    return result
+
+
 async def verify_password_after_add_password_timeout(args, paths, last_error):
     """添加密码提交后遇到 Operation timed out 时，先验证密码是否其实已经生效。
 
@@ -1249,13 +1868,33 @@ async def verify_existing_target_password(args, paths, last_error):
 async def run_security_add_password(args, paths):
     log('步骤2：打开 Security 页面设置 12 位随机字母数字密码。')
     node_bin = os.environ.get('NODE_BIN') or os.environ.get('NODE') or 'node'
-    max_attempts = 3
+    try:
+        max_attempts = int(os.environ.get('PPLUS_ADD_PASSWORD_NORMAL_RETRY_LIMIT', '3') or '3')
+    except Exception:
+        max_attempts = 3
+    max_attempts = max(1, min(8, max_attempts))
+    cf_limit = add_password_cf_limit()
     last_error = ''
     final = None
-    for attempt in range(1, max_attempts + 1):
-        if attempt > 1:
-            log(f'添加密码页面未稳定打开，使用同一登录态重试第 {attempt}/{max_attempts} 次。')
+    normal_attempt = 0
+    cf_count = 0
+    total_runs = 0
+
+    while normal_attempt < max_attempts:
+        normal_attempt += 1
+        total_runs += 1
+        if total_runs > 1:
+            if cf_count:
+                log(f'添加密码：已换新环境，继续原流程第 {normal_attempt}/{max_attempts} 次（CF {cf_count}/{cf_limit}）。')
+            else:
+                log(f'添加密码页面未稳定打开，使用同一登录态重试第 {normal_attempt}/{max_attempts} 次。')
             await asyncio.sleep(4)
+        if total_runs > 1:
+            rotate_add_password_artifact_paths(args, paths, label=f'cf{cf_count}-try{normal_attempt}')
+        try:
+            Path(paths['password_set_result']).unlink(missing_ok=True)
+        except Exception:
+            pass
         config = {
             'email': args.email,
             'password': args.password,
@@ -1314,15 +1953,57 @@ async def run_security_add_password(args, paths):
             'error': last_error,
             'state': final.get('storageStatePath') or str(paths['password_set_state']),
             'usedEmailCodeCount': len(final.get('usedEmailCodes') or []),
-            'attempt': attempt,
+            'attempt': normal_attempt,
+            'run': total_runs,
+            'cfCount': cf_count,
         }, ensure_ascii=False))
         if rc == 0 and final.get('success'):
+            effective_state = Path(final.get('storageStatePath') or paths['password_set_state'])
+            paths['password_effective_state'] = effective_state
+            paths['mfa_base_state'] = effective_state
+            paths['recent_state'] = effective_state
             return final
+
+        if is_add_password_cf_challenge_error(last_error):
+            cf_count += 1
+            if cf_count >= cf_limit:
+                raise RuntimeError(f'ADD_PASSWORD_CF_CHALLENGE_FAILED 连续 {cf_count}/{cf_limit} 次遇到 Cloudflare/安全验证，判定失败：{last_error[:900]}')
+            log(f'添加密码遇到 Cloudflare/安全验证，第 {cf_count}/{cf_limit} 次；直接换一个全新登录环境重新登录该账号后继续原流程。')
+            while cf_count < cf_limit:
+                try:
+                    await run_passwordless_login_new_environment(
+                        args,
+                        paths,
+                        label=f'cf-relogin-{cf_count}',
+                        reason=last_error,
+                    )
+                    normal_attempt = 0
+                    break
+                except Exception as relog_error:
+                    relog_text = redact(relog_error)
+                    last_error = relog_text
+                    if is_add_password_cf_challenge_error(relog_text):
+                        cf_count += 1
+                        if cf_count >= cf_limit:
+                            raise RuntimeError(f'ADD_PASSWORD_CF_CHALLENGE_FAILED 连续 {cf_count}/{cf_limit} 次遇到 Cloudflare/安全验证，判定失败：{last_error[:900]}')
+                        log(f'新环境重登也遇到 Cloudflare/安全验证，第 {cf_count}/{cf_limit} 次；继续换下一个全新环境。')
+                        continue
+                    raise RuntimeError('ADD_PASSWORD_CF_RELOGIN_FAILED ' + relog_text[:1200])
+            continue
+
         recovered = await verify_password_after_add_password_timeout(args, paths, last_error)
         if recovered and recovered.get('success'):
+            effective_state = Path(recovered.get('storageStatePath') or paths.get('recent_state') or paths.get('password_set_state'))
+            paths['password_effective_state'] = effective_state
+            paths['mfa_base_state'] = effective_state
+            paths['recent_state'] = effective_state
             return recovered
         recovered_existing = await verify_existing_target_password(args, paths, last_error)
         if recovered_existing and recovered_existing.get('success'):
+            effective_state = Path(recovered_existing.get('storageStatePath') or paths.get('recent_state') or paths.get('password_set_state'))
+            paths['password_effective_state'] = effective_state
+            paths['mfa_base_state'] = effective_state
+            paths['recent_state'] = effective_state
             return recovered_existing
         if is_add_password_proxy_timeout_error(last_error):
             last_error = 'ADD_PASSWORD_UNCONFIRMED_AFTER_TIMEOUT ' + str(last_error or '')[:900]
@@ -1481,6 +2162,29 @@ async def session_token_from_state(storage_state_path, proxy=''):
             pass
 
 
+
+async def ensure_recent_login_before_mfa(args, paths, state, result, *, reason='before_mfa'):
+    state_path = paths.get('mfa_base_state') or paths.get('recent_state') or paths.get('storage_state') or ''
+    pxy = proxy_url(args)
+    token = None
+    try:
+        token = await session_token_from_state(state_path, pxy)
+    except Exception as token_error:
+        log('MFA 前 session token 检查失败，将改用密码登录刷新 recent-auth: ' + redact(token_error))
+    token = token or dig_token(state) or dig_token(load_json(paths.get('session_artifact') or ''))
+    if token:
+        return state
+    log('MFA 前未命中可用 accessToken/recent-auth；注册阶段已跳过 session 获取，现在进入 MFA 阶段，用已设置密码重新登录刷新登录态。')
+    refreshed_state = await run_recent_login(args, paths)
+    paths['mfa_base_state'] = paths['recent_state']
+    result['recentLoginStatePath'] = str(paths['recent_state'])
+    result['recentAuthRefreshedBeforeMfa'] = True
+    result['recentAuthRefreshReason'] = reason
+    result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    write_json(args.result_path, result)
+    return refreshed_state
+
+
 async def enable_mfa(args, paths, state, bridge_result):
     log('可选 MFA：开启 Authenticator app MFA。')
     state_path = paths.get('mfa_base_state') or paths.get('recent_state') or paths.get('storage_state') or ''
@@ -1595,7 +2299,10 @@ async def main():
     parser.add_argument('--resume-password-known', action='store_true', help='checkpoint 中已有已验证/已设置的当前密码')
     parser.add_argument('--mfa-link', default='', help='checkpoint 中已保存的 MFA 链接')
     parser.add_argument('--enable-mfa', action='store_true', help='注册完成后继续添加 Authenticator MFA 并验证可登录')
+    parser.add_argument('--allow-register-only-otp-fallback', action='store_true', help='注册阶段密码写入无法确认时，降级为直接 OTP 仅注册并返回 registerOnly 结果')
+    parser.add_argument('--register-mode', choices=['http', 'browser'], default=os.environ.get('MOTHER_BATCH_REGISTRATION_MODE') or os.environ.get('PPLUS_MOTHER_BATCH_REGISTRATION_MODE') or 'http', help='母号批量注册阶段使用 HTTP 桥接或真实浏览器')
     args = parser.parse_args()
+    args.register_mode = 'browser' if str(args.register_mode or '').strip().lower() == 'browser' else 'http'
     args.email = str(args.email or '').strip().lower()
     args.code_url = ensure_url(args.code_url)
     args.initial_password = str(args.password or '').strip() or gen_password(12)
@@ -1612,7 +2319,9 @@ async def main():
     paths = {
         'storage_state': base / 'logs' / 'http_register' / 'state' / f'{args.email}.json',
         'trace': base / 'logs' / 'http_register' / 'trace' / f'{args.email}_{stamp}.jsonl',
+        'otp_only_trace': base / 'logs' / 'http_register' / 'trace' / f'{args.email}_{stamp}_otp_only.jsonl',
         'bridge_result': base / 'logs' / 'http_register' / 'result' / f'{args.email}_{stamp}.json',
+        'otp_only_bridge_result': base / 'logs' / 'http_register' / 'result' / f'{args.email}_{stamp}_otp_only.json',
         'session_artifact': base / 'product_files' / 'session' / f'{args.email}.json',
         'password_set_config': manual_dir / f'password-set-{args.email}-{stamp}.config.json',
         'password_set_result': manual_dir / f'password-set-{args.email}-{stamp}.json',
@@ -1635,7 +2344,9 @@ async def main():
         'codeUrl': args.code_url,
         'storageStatePath': str(paths['storage_state']),
         'tracePath': str(paths['trace']),
+        'otpOnlyTracePath': str(paths['otp_only_trace']),
         'sessionArtifactPath': str(paths['session_artifact']),
+        'registrationMode': args.register_mode,
         'passwordSetResultPath': str(paths['password_set_result']),
         'passwordSetStatePath': str(paths['password_set_state']),
         'cfAresWarmupResultPath': str(paths['cf_ares_warmup_result']),
@@ -1668,7 +2379,10 @@ async def main():
         if args.enable_mfa:
             log('最终密码使用 12 位随机字母+数字；链路顺序为注册完成后再开启 MFA 并验证可登录。')
         else:
-            log('最终密码使用 12 位随机字母+数字；基础链路为提取邮箱 -> HTTP 注册 -> 使用密码继续 -> 输入邮箱验证码 -> 注册完毕。')
+            if args.register_mode == 'browser':
+                log('最终密码使用 12 位随机字母+数字；基础链路为提取邮箱 -> 浏览器注册 -> 使用密码继续 -> 输入邮箱验证码 -> 注册完毕。')
+            else:
+                log('最终密码使用 12 位随机字母+数字；基础链路为提取邮箱 -> HTTP 注册 -> 使用密码继续 -> 输入邮箱验证码 -> 注册完毕。')
 
         checkpoint_mfa_link = str(getattr(args, 'mfa_link', '') or '').strip()
         checkpoint_mfa_secret = extract_mfa_secret_from_link_or_value(checkpoint_mfa_link)
@@ -1694,11 +2408,21 @@ async def main():
             if checkpoint_mfa_secret:
                 result['checkpointMfaLinkPresent'] = True
         else:
-            bridge_result = await run_register_bridge(args, paths)
+            if args.register_mode == 'browser':
+                bridge_result = await run_browser_register_bridge(args, paths)
+            else:
+                bridge_result = await run_password_registration_with_clean_retry(args, paths, result)
             result['bridgeResult'] = bridge_result
+            result['storageStatePath'] = str(bridge_result.get('storageStatePath') or paths['storage_state'])
+            result['tracePath'] = str(bridge_result.get('tracePath') or paths['trace'])
+            result['sessionArtifactPath'] = str(bridge_result.get('sessionArtifactPath') or paths['session_artifact'])
+            result['browserRegister'] = bool(bridge_result.get('browserRegister'))
+            if bool(bridge_result.get('registrationCompleted')):
+                result['registrationCompleted'] = True
+                result['registrationCompletedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             write_json(args.result_path, result)
-            password_status = get_register_password_step_status(paths['trace'])
+            password_status = browser_register_password_step_status(bridge_result) if args.register_mode == 'browser' else get_register_password_step_status(paths['trace'])
             result['registerPasswordStep'] = password_status
 
         if password_status.get('completed'):
@@ -1719,16 +2443,122 @@ async def main():
             result['passwordSetDuringRegistration'] = False
             result['passwordRegistrationRequired'] = True
             password_detail = str(password_status.get('detail') or 'password_submit_not_observed')
-            log(
-                ('checkpoint 仅确认账号已创建' if args.resume_registered else '注册流程未在邮箱验证码前完成密码设置')
-                + f'：{password_detail}，拒绝在注册完成后再补设置密码。'
-            )
-            raise RuntimeError(f'REGISTER_PASSWORD_BEFORE_EMAIL_OTP_FAILED {password_detail}')
+            if (
+                register_only_otp_fallback_enabled(args)
+                and not args.resume_registered
+                and should_fallback_to_register_only_otp(password_detail)
+            ):
+                log(
+                    '注册流程未能确认密码写入：'
+                    + f'{password_detail}；按策略降级为直接 OTP 仅注册，成功后进入“仅注册号池”。'
+                )
+                otp_paths = dict(paths)
+                otp_paths['trace'] = paths['otp_only_trace']
+                otp_paths['bridge_result'] = paths['otp_only_bridge_result']
+                otp_bridge_result = await run_register_bridge(args, otp_paths, password_before_email_otp=False)
+                result['otpOnlyFallback'] = True
+                result['registerOnly'] = True
+                result['registrationOnly'] = True
+                result['registerOnlyReason'] = password_detail
+                result['otpOnlyFallbackBridgeResult'] = otp_bridge_result
+                result['otpOnlyTracePath'] = str(otp_paths['trace'])
+                result['bridgeResult'] = otp_bridge_result
+                result['tracePath'] = str(otp_paths['trace'])
+                result['storageStatePath'] = str(otp_paths['storage_state'])
+                result['sessionArtifactPath'] = str(otp_paths['session_artifact'])
+                result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                write_json(args.result_path, result)
+                if not bool(otp_bridge_result.get('success')):
+                    raise RuntimeError(
+                        'REGISTER_ONLY_OTP_FALLBACK_FAILED '
+                        + str(otp_bridge_result.get('message') or otp_bridge_result.get('errorCode') or 'unknown')
+                    )
+                result.update({
+                    'success': True,
+                    'password': '',
+                    'attemptedPassword': args.password,
+                    'registrationCompleted': True,
+                    'registrationCompletedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'partialSuccessCode': 'register_only_otp_completed',
+                    'registerOnlyCompletedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'registerPasswordVerified': False,
+                    'passwordAddedViaSecurity': False,
+                    'passwordSetBeforeMfa': False,
+                    'passwordSetDuringRegistration': False,
+                    'mfaSkipped': True,
+                    'mfaSkippedByRegisterOnlyFallback': True,
+                    'freshLoginVerified': False,
+                    'usageLimitType': 'register_only',
+                    'usageLimitMarked': False,
+                    'savedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                })
+                write_json(args.result_path, result)
+                latest = manual_dir / f'latest-{safe_email}.json'
+                write_json(latest, result)
+                log('直接 OTP 仅注册完成；未保存账号密码/MFA，交由后端下放“仅注册号池”。')
+                public_result = dict(result)
+                public_result.pop('bridgeResult', None)
+                public_result.pop('otpOnlyFallbackBridgeResult', None)
+                public_result.pop('mfaSecret', None)
+                public_result.pop('codeUrl', None)
+                public_result.pop('usage', None)
+                print('__MOTHER_BATCH_RESULT__' + json.dumps(public_result, ensure_ascii=False), flush=True)
+                return
+            if args.resume_registered:
+                log(
+                    'checkpoint 仅确认账号已创建但没有已验证密码：'
+                    + f'{password_detail}；先换新环境通过邮箱 OTP 登录，再进入 Security 添加 12 位随机密码。'
+                )
+                resume_login_result = await run_passwordless_login_new_environment(
+                    args,
+                    paths,
+                    label='resume-register-only',
+                    reason='checkpoint_registered_without_password',
+                )
+                result['resumePasswordlessLoginResult'] = resume_login_result
+                bridge_result = resume_login_result
+                result['bridgeResult'] = resume_login_result
+                result['tracePath'] = str(paths['trace'])
+                result['storageStatePath'] = str(paths['storage_state'])
+                result['sessionArtifactPath'] = str(paths['session_artifact'])
+                result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                write_json(args.result_path, result)
+                if cf_ares_warmup_enabled():
+                    await run_cf_ares_warmup(args, paths, input_state_path=paths['storage_state'])
+                add_password_result = await run_security_add_password(args, paths)
+                result['passwordAddResult'] = add_password_result
+                result['passwordAddedViaSecurity'] = True
+                result['registerPasswordVerified'] = True
+                result['passwordSetBeforeMfa'] = True
+                result['passwordSetDuringRegistration'] = False
+                result['passwordSetMethod'] = 'security_after_register_only'
+                result['passwordRegistrationRequired'] = False
+                result['passwordSetStatePath'] = str(paths.get('password_effective_state') or add_password_result.get('storageStatePath') or paths['password_set_state'])
+                result['recentLoginStatePath'] = result['passwordSetStatePath']
+                password_status = {
+                    'completed': True,
+                    'detail': 'security_add_password_after_register_only',
+                }
+                result['registerPasswordStep'] = password_status
+                args.current_password = args.password
+            else:
+                log(
+                    '注册流程未在邮箱验证码前完成密码设置'
+                    + f'：{password_detail}，拒绝在注册完成后再补设置密码。'
+                )
+                raise RuntimeError(f'REGISTER_PASSWORD_BEFORE_EMAIL_OTP_FAILED {password_detail}')
         result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         write_json(args.result_path, result)
 
         state = load_json(paths['storage_state'])
-        if not password_status.get('completed'):
+        effective_password_state = paths.get('password_effective_state')
+        if effective_password_state:
+            state = load_json(effective_password_state)
+            paths['mfa_base_state'] = effective_password_state
+            paths['recent_state'] = effective_password_state
+            result['passwordSetStatePath'] = str(effective_password_state)
+            result['recentLoginStatePath'] = str(effective_password_state)
+        elif not password_status.get('completed'):
             effective_password_state = paths.get('password_effective_state') or paths['password_set_state']
             state = load_json(effective_password_state)
             paths['mfa_base_state'] = effective_password_state
@@ -1767,23 +2597,16 @@ async def main():
             print('__MOTHER_BATCH_RESULT__' + json.dumps(public_result, ensure_ascii=False), flush=True)
             return
 
-        if args.resume_registered and args.resume_password_known and not checkpoint_mfa_secret:
-            try:
-                if dig_token(state):
-                    log('待补 MFA checkpoint 已有登录态，但 OpenAI enroll 要求 recent_auth；先用已保存密码重新登录刷新 recent-auth 后再开启 MFA。')
-                else:
-                    log('checkpoint storage_state 未直接命中 accessToken，先用已保存密码刷新登录态再开启 MFA。')
-                state = await run_recent_login(args, paths)
-                paths['mfa_base_state'] = paths['recent_state']
-                result['recentLoginStatePath'] = str(paths['recent_state'])
-                result['recentAuthRefreshedBeforeMfa'] = True
-                result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-                write_json(args.result_path, result)
-            except Exception as login_error:
-                log('checkpoint 密码登录刷新失败，继续尝试使用现有 storage_state 开启 MFA: ' + redact(login_error))
-                result['recentAuthRefreshBeforeMfaFailed'] = redact(repr(login_error))
-                result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-                write_json(args.result_path, result)
+        if not checkpoint_mfa_secret:
+            if args.resume_registered and args.resume_password_known:
+                log('待补 MFA checkpoint 开启前刷新 recent-auth，避免 OpenAI enroll 因 recent_auth/session 缺失失败。')
+            state = await ensure_recent_login_before_mfa(
+                args,
+                paths,
+                state,
+                result,
+                reason='checkpoint_resume_before_mfa' if args.resume_registered else 'registered_skip_session_before_mfa'
+            )
 
         if checkpoint_mfa_secret:
             mfa = {
@@ -1862,6 +2685,30 @@ async def main():
     except Exception as error:
         result['error'] = redact(repr(error))
         result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        try:
+            screenshot_result = await capture_register_failure_screenshot(args, paths, result, repr(error))
+            if isinstance(screenshot_result, dict):
+                result['registerFailureScreenshot'] = screenshot_result
+                if screenshot_result.get('screenshotPath'):
+                    result['registerFailureScreenshotPath'] = str(screenshot_result.get('screenshotPath') or '')
+                if screenshot_result.get('cfBlocked'):
+                    result['registerFailureCfBlocked'] = True
+                    registration_done = bool(
+                        result.get('registrationCompleted')
+                        or result.get('mfaBound')
+                        or 'registered_mfa_bound' in str(result.get('partialSuccessCode') or '')
+                    )
+                    if not registration_done:
+                        result['failureCategory'] = 'cloudflare_challenge'
+                        if 'REGISTER_FAILURE_SCREENSHOT_CF_BLOCKED' not in str(result.get('error') or ''):
+                            result['error'] = (str(result.get('error') or '').strip() + ' REGISTER_FAILURE_SCREENSHOT_CF_BLOCKED').strip()
+                        log('注册失败诊断报告显示实际错误包含 Cloudflare/安全验证标记；本次按代理/环境失败处理。')
+                    else:
+                        log('注册失败诊断报告显示实际错误包含 Cloudflare/安全验证标记，但账号注册/MFA 已完成；不按重新注册代理失败处理。')
+                result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        except Exception as screenshot_error:
+            result['registerFailureScreenshotError'] = redact(repr(screenshot_error))
+            log('注册失败截图保存异常: ' + repr(screenshot_error))
         write_json(args.result_path, result)
         log('ERROR=' + repr(error))
         public_result = dict(result)

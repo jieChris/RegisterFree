@@ -359,8 +359,14 @@ def _resolve_register_password_before_email_otp_url(payload: Any) -> str:
         or "/password?" in lowered_url
     ):
         return str(urljoin("https://auth.openai.com/", continue_url)).strip()
-    if page_type == "login_password" or _payload_offers_login_password_from_email_otp(payload):
+    if page_type == "login_password":
         return "https://auth.openai.com/log-in/password"
+    # 这是注册流程：即使邮箱验证码页 payload 暴露 password 登录选项，
+    # 也应优先尝试创建账号密码页，而不是登录密码页。后者在
+    # passwordless_login/验证码优先分支里会把新注册任务拉回登录态，
+    # 常见结果是 invalid_auth_step，导致误判为注册密码不可写入。
+    if page_type == "email_otp_verification" or _payload_offers_login_password_from_email_otp(payload):
+        return "https://auth.openai.com/create-account/password"
     return "https://auth.openai.com/create-account/password"
 
 
@@ -1373,6 +1379,35 @@ async def run_chatgpt_http_register(
                     "emailVerificationMode": email_verification_mode,
                     "hints": _collect_auth_step_hints(email_payload),
                 }
+            )
+
+        if (
+            not _prefer_register_password_before_email_otp()
+            and (email_page_type == "login_password" or "/log-in/password" in email_continue_url.lower())
+        ):
+            trace.write(
+                {
+                    "ts": _iso_now(),
+                    "stage": "http_register_otp_only_login_password_redirect",
+                    "reason": "otp_only_fallback_should_use_passwordless_login",
+                    "continueUrl": _sanitize_url_for_log(email_continue_url),
+                    "pageType": email_page_type,
+                    "emailVerificationMode": email_verification_mode,
+                    "hints": _collect_auth_step_hints(email_payload),
+                }
+            )
+            return _build_result(
+                success=False,
+                stage="otp_only_login_password_redirect",
+                error_code="otp_only_login_password_redirect",
+                message="HTTP 注册仅 OTP 回退遇到登录密码页，交由桥接层切换 passwordless OTP 登录。",
+                trace_path=trace.path,
+                extra={
+                    "storageStatePath": output_path,
+                    "continueUrl": email_continue_url,
+                    "passwordBeforeEmailOtp": False,
+                    "otpOnlyFallback": True,
+                },
             )
 
         password_before_email_otp_completed = False

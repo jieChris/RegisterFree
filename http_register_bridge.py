@@ -1580,6 +1580,7 @@ async def amain() -> int:
     Path(args.trace_path).parent.mkdir(parents=True, exist_ok=True)
 
     flow = str(args.flow or "register").strip().lower()
+    otp_only_register_fallback = env_flag("PPLUS_HTTP_REGISTER_OTP_ONLY_FALLBACK", False)
     login_mfa_secret = (
         extract_totp_secret_from_link_or_value(args.mfa_totp_secret)
         or extract_totp_secret_from_link_or_value(args.mfa_link)
@@ -1636,12 +1637,11 @@ async def amain() -> int:
             else:
                 os.environ["AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK"] = old_fallback_env
 
-    async def run_passwordless_login_result():
-        # 旧兼容入口，仅在显式允许时使用。默认注册/登录链路都必须走密码页：
-        # 1) OTP 页有“使用密码继续” -> 先切密码；
-        # 2) 直接进入密码页 -> 正常提交密码，再处理后续 OTP/MFA；
-        # 3) 密码失败不再退回纯邮箱 OTP。
-        return await run_login_result(passwordless_only=True, reason="explicit_passwordless_compat")
+    async def run_passwordless_login_result(reason: str = "explicit_passwordless_compat"):
+        # 旧兼容入口，仅在显式允许时使用。默认注册/登录链路都必须走密码页。
+        # 唯一例外：母号注册的“仅注册 OTP 回退”明确不保存密码/MFA，
+        # 遇到 /log-in/password 时应切到 passwordless OTP 登录，避免注册模块误提交密码。
+        return await run_login_result(passwordless_only=True, reason=reason or "explicit_passwordless_compat")
 
     async def run_register_result():
         if not str(args.password or "").strip():
@@ -1688,12 +1688,28 @@ async def amain() -> int:
         if not bool(getattr(result, "success", False)):
             failure_text = "\n".join(
                 [
+                    str(getattr(result, "stage", "") or ""),
                     str(getattr(result, "errorCode", "") or ""),
                     str(getattr(result, "message", "") or ""),
                     json.dumps(dict(getattr(result, "details", {}) or {}), ensure_ascii=False, default=str),
                 ]
             ).lower()
-            if "user_already_exists" in failure_text or "already exists" in failure_text or "已被注册" in failure_text:
+            otp_only_should_try_passwordless = bool(
+                otp_only_register_fallback
+                and (
+                    "otp_only_login_password_redirect" in failure_text
+                    or "invalid_auth_step" in failure_text
+                    or "invalid type for 'password'" in failure_text
+                    or "expected a string, but got an object" in failure_text
+                )
+            )
+            if otp_only_should_try_passwordless:
+                log(
+                    "[HTTP注册] 仅注册 OTP 回退遇到登录密码页/注册密码提交不适用；"
+                    "切换到纯 passwordless OTP 登录。"
+                )
+                result = await run_passwordless_login_result(reason="otp_only_login_password_redirect")
+            elif "user_already_exists" in failure_text or "already exists" in failure_text or "已被注册" in failure_text:
                 log("[HTTP注册] register reported existing account; switching to password login (no passwordless fallback).")
                 result = await run_login_result(passwordless_only=False, reason="register_user_already_exists")
 

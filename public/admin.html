@@ -2154,6 +2154,10 @@
                 <i data-lucide="shield-plus"></i>
                 <span>待补 MFA 号池</span>
             </div>
+            <div class="nav-item" onclick="switchPage('register_only_account_pool', this)">
+                <i data-lucide="mail-check"></i>
+                <span>仅注册号池</span>
+            </div>
             <div class="nav-item" onclick="switchPage('unverified_account_pool', this)">
                 <i data-lucide="user-x"></i>
                 <span>未验登号池</span>
@@ -2165,6 +2169,10 @@
             <div class="nav-item" onclick="switchPage('sub_account_pool', this)">
                 <i data-lucide="users"></i>
                 <span>月限号池</span>
+            </div>
+            <div class="nav-item" onclick="switchPage('sub_account_session_pool', this)">
+                <i data-lucide="key-round"></i>
+                <span>Session/AT池</span>
             </div>
             <div class="nav-item" onclick="switchPage('sub2_account_pool', this)">
                 <i data-lucide="send"></i>
@@ -2374,6 +2382,15 @@
                 </div>
                 <div class="stat-card">
                     <div class="stat-header">
+                        <span class="stat-label">仅注册号池</span>
+                        <div class="stat-icon" style="background: rgba(251, 146, 60, 0.1); color: #fb923c;">
+                            <i data-lucide="badge-check"></i>
+                        </div>
+                    </div>
+                    <div id="stat_register_only_account_total" class="stat-value" style="color: #fdba74;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
                         <span class="stat-label">未验登号池</span>
                         <div class="stat-icon" style="background: rgba(168, 85, 247, 0.1); color: #a855f7;">
                             <i data-lucide="user-check"></i>
@@ -2389,6 +2406,15 @@
                         </div>
                     </div>
                     <div id="stat_unknown_account_total" class="stat-value" style="color: #cbd5e1;">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-header">
+                        <span class="stat-label">Session/AT池</span>
+                        <div class="stat-icon" style="background: rgba(34, 197, 94, 0.1); color: #22c55e;">
+                            <i data-lucide="key-round"></i>
+                        </div>
+                    </div>
+                    <div id="stat_sub_account_session_total" class="stat-value" style="color: #86efac;">0</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-header">
@@ -3270,6 +3296,20 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         </button>
                     </div>
                 </div>
+                <div class="form-group" style="margin-top: 16px;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                        <label style="margin:0;">粘贴内容（与 mail.txt 相同格式）</label>
+                        <button type="button" class="btn btn-success" id="pool_mail_import_toggle_btn" aria-expanded="false" onclick="togglePoolMailImportPanel()">
+                            <i data-lucide="chevron-down"></i>
+                            展开粘贴框
+                        </button>
+                    </div>
+                    <div id="pool_mail_import_panel" style="display:none; margin-top: 12px;">
+                        <textarea id="pool_mail_import_text" class="asset-input" rows="8"
+                            placeholder="支持三种格式（每行一条）：&#10;1) 邮箱 API:       user@gmail.com----https://smsbower.page/api/mail/getCodeBySignature?...（母号批量注册使用此格式）&#10;2) Outlook OAuth2:  邮箱----账号密码----client_id----refresh_token&#10;3) 简单密码:        user@outlook.com  应用密码"></textarea>
+                        <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">以 # 开头的行会被忽略。重复邮箱会更新密码 / API URL / refresh_token，不会清除「已注册」和「Plus」状态。导入邮箱会标记为「母邮箱」，可在列表勾选后按自定义数量和后缀规则分裂子邮箱；子邮箱不可继续分裂。邮箱 API 模式只用于自动取验证码，不支持这里的邮件预览。</p>
+                    </div>
+                </div>
                 <div class="batch-actions" style="margin-top: 16px;">
                     <span style="font-size:13px; color: var(--text-dim);">母号批量注册</span>
                     <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
@@ -3279,6 +3319,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
                         并发
                         <input type="number" id="mother_batch_register_concurrency" class="asset-input" min="1" max="20" value="1" style="width:82px;" title="同时注册几个母号">
+                    </label>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                        注册方式
+                        <select id="mother_batch_registration_mode" class="asset-input" style="width:168px;">
+                            <option value="browser">浏览器注册（测试）</option>
+                            <option value="http">HTTP注册（生产）</option>
+                        </select>
                     </label>
                     <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="仅母号批量注册生效；当目标数量超过当前可用邮箱池时，按下方当前选中的邮箱 API 来源每次请求 1 个新邮箱并导入后继续注册">
                         <input type="checkbox" id="mother_batch_auto_request_api" style="width:16px; height:16px;">
@@ -3300,14 +3347,16 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         <i data-lucide="square"></i>
                         停止母号注册
                     </button>
-                    <button type="button" class="btn btn-success" onclick="exportMotherBatchCredentials(this)" title="未勾选时导出全部可导出的周限账号；勾选时只导出选中项。格式：邮箱--密码--MFA(可空)">
-                        <i data-lucide="download"></i>
-                        导出全部/选中邮箱--密码--MFA(可空)
-                    </button>
                 </div>
-                <div class="form-group" style="margin-top: 16px;">
-                    <label>邮箱 API 请求来源</label>
-                    <div class="batch-actions" style="gap:10px; align-items:center;">
+                <details class="form-group" id="pool_email_api_source_details" style="margin-top: 16px;">
+                    <summary style="display:flex; align-items:center; justify-content:space-between; gap:10px; cursor:pointer; list-style:none;">
+                        <span style="display:inline-flex; align-items:center; gap:6px; font-weight:600; color: var(--text-main);">
+                            <i data-lucide="chevron-down"></i>
+                            邮箱 API 请求来源
+                        </span>
+                        <span id="pool_email_api_source_summary" style="font-size:13px; color: var(--text-dim); font-weight:400;">当前：SMSBOWER · 点击展开配置</span>
+                    </summary>
+                    <div class="batch-actions" style="gap:10px; align-items:center; margin-top:12px;">
                         <select id="pool_email_api_provider" class="asset-input" style="width:180px;" onchange="switchPoolEmailApiProvider(this.value)">
                             <option value="smsbower" selected>SMSBOWER</option>
                             <option value="gmailnator">Gmailnator</option>
@@ -3315,7 +3364,6 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         </select>
                         <span style="font-size:13px; color: var(--text-dim);">不同来源参数模板一致，切换后只展开当前来源；默认 SMSBOWER。</span>
                     </div>
-                </div>
                 <datalist id="pool_email_split_suffix_options">
                     <option value="+gol{NN}" label="+gol01 / +gol02"></option>
                     <option value="+g1" label="+g1 / +g2"></option>
@@ -3469,20 +3517,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </div>
                     <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">调用独立 mail-api-gateway 的 /api/mailboxes/create，返回的 code_url 会直接写入邮箱池；后续注册取码时会重复访问该 URL。Base URL 必须是后台容器可访问的地址；默认适用于同一 docker compose 网络。第三方 RapidAPI Key 配在网关服务环境变量 RAPIDAPI_KEY；这里的网关 Key 是 MAIL_GATEWAY_API_KEY。</p>
                 </div>
-                <div class="form-group" style="margin-top: 16px;">
-                    <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
-                        <label style="margin:0;">粘贴内容（与 mail.txt 相同格式）</label>
-                        <button type="button" class="btn btn-success" id="pool_mail_import_toggle_btn" aria-expanded="false" onclick="togglePoolMailImportPanel()">
-                            <i data-lucide="chevron-down"></i>
-                            展开粘贴框
-                        </button>
-                    </div>
-                    <div id="pool_mail_import_panel" style="display:none; margin-top: 12px;">
-                        <textarea id="pool_mail_import_text" class="asset-input" rows="8"
-                            placeholder="支持三种格式（每行一条）：&#10;1) 邮箱 API:       user@gmail.com----https://smsbower.page/api/mail/getCodeBySignature?...（母号批量注册使用此格式）&#10;2) Outlook OAuth2:  邮箱----账号密码----client_id----refresh_token&#10;3) 简单密码:        user@outlook.com  应用密码"></textarea>
-                        <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">以 # 开头的行会被忽略。重复邮箱会更新密码 / API URL / refresh_token，不会清除「已注册」和「Plus」状态。导入邮箱会标记为「母邮箱」，可在列表勾选后按自定义数量和后缀规则分裂子邮箱；子邮箱不可继续分裂。邮箱 API 模式只用于自动取验证码，不支持这里的邮件预览。</p>
-                    </div>
-                </div>
+                </details>
                 <div id="mother_batch_register_progress" class="panel" style="display:none; margin-top: 16px; background: rgba(255, 255, 255, 0.02); border: 1px dashed rgba(255, 255, 255, 0.1);">
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:10px; flex-wrap:wrap;">
                         <span id="mother_batch_register_status" style="font-size:14px; color:var(--text-main); font-weight:600;">母号批量注册准备中...</span>
@@ -3512,8 +3547,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <div id="mother_batch_stat_1h_rate" style="font-size:22px;font-weight:800;color:var(--accent);line-height:1.2;">-</div>
                             </div>
                             <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
-                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">已验登 / 失败 / 未验登</div>
-                                <div id="mother_batch_stat_total" style="font-size:22px;font-weight:800;color:var(--text-main);line-height:1.2;">0 / 0 / 0</div>
+                                <div style="font-size:11px;color:var(--text-dim);font-weight:600;">已验登 / 已注册 / 失败 / 未验登</div>
+                                <div id="mother_batch_stat_total" style="font-size:22px;font-weight:800;color:var(--text-main);line-height:1.2;">0 / 0 / 0 / 0</div>
                             </div>
                             <div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.03); border:1px solid rgba(148,163,184,0.18);">
                                 <div style="font-size:11px;color:var(--text-dim);font-weight:600;">总成功率</div>
@@ -3823,6 +3858,76 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             </div>
         </div>
 
+        <!-- 仅注册号池 -->
+        <div id="register_only_account_pool" class="page-view">
+            <div class="page-header">
+                <h1>仅注册号池</h1>
+                <p>这里存放“密码注册写入无法确认后，已降级为直接 OTP 完成注册”的账号；这些账号没有可用账号密码/MFA，不会进入待补 MFA、未验登、月限或周限号池。</p>
+            </div>
+            <div class="panel">
+                <div class="panel-header">
+                    <h2 class="panel-title">仅注册账号列表</h2>
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--text-dim);margin:0;">
+                            每页
+                            <select id="register_only_accounts_page_size" class="asset-input" style="width:76px;padding:8px 10px;" onchange="changeRegisterOnlyAccountPageSize(this.value)">
+                                <option value="10" selected>10</option>
+                                <option value="20">20</option>
+                                <option value="50">50</option>
+                                <option value="100">100</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--text-dim);margin:0;">
+                            状态
+                            <select id="register_only_accounts_status_filter" class="asset-input" style="width:132px;padding:8px 10px;" onchange="applyRegisterOnlyAccountStatusFilter()">
+                                <option value="all" selected>全部</option>
+                                <option value="exported">已导出</option>
+                                <option value="unexported">未导出</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--text-dim);margin:0;">
+                            搜索
+                            <input type="search" id="register_only_accounts_search" class="asset-input" placeholder="邮箱 / ID" style="width:190px;padding:8px 10px;" oninput="scheduleAccountPoolSearch('register_only_accounts')">
+                        </label>
+                        <button type="button" class="btn btn-success" onclick="loadRegisterOnlyAccounts(true)">
+                            <i data-lucide="refresh-cw"></i>
+                            刷新列表
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="togglePageSelection('register_only_accounts')">
+                            <i data-lucide="check-square"></i>
+                            全选本页
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportRegisterOnlyAccounts(this)" title="未勾选时导出全部仅注册邮箱；勾选时只导出选中项">
+                            <i data-lucide="download"></i>
+                            导出全部/选中邮箱
+                        </button>
+                        <button type="button" class="btn btn-delete" onclick="deleteSelectedRegisterOnlyAccounts(this)">
+                            <i data-lucide="trash-2"></i>
+                            删除选中
+                        </button>
+                    </div>
+                </div>
+                <div class="table-wrapper" style="margin-top:20px;">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th width="54" style="text-align:center">选择</th>
+                                <th style="min-width:220px;">账号</th>
+                                <th width="130px" style="text-align:center">凭证</th>
+                                <th width="150px" style="text-align:center">导出状态</th>
+                                <th width="260px">原因</th>
+                                <th width="220px">来源邮箱</th>
+                                <th width="200px">下放时间</th>
+                            </tr>
+                        </thead>
+                        <tbody id="register_only_accounts_body"></tbody>
+                    </table>
+                </div>
+                <div id="register_only_accounts_pagination" class="table-footer"></div>
+                <p id="register_only_accounts_empty_hint" style="display:none;margin-top:16px;color:var(--text-dim);">暂无仅注册账号；当密码写入无法确认并成功回退为直接 OTP 注册时会自动进入这里。</p>
+            </div>
+        </div>
+
         <!-- 未验登号池 -->
         <div id="unverified_account_pool" class="page-view">
             <div class="page-header">
@@ -3914,6 +4019,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <option value="verify_running">补验登运行中</option>
                                 <option value="verify_failed">补验登失败</option>
                                 <option value="submit_failed">提交失败</option>
+                                <option value="session_fetch_failed">取 Session 失败</option>
                                 <option value="exported">已导出</option>
                                 <option value="unexported">未导出</option>
                             </select>
@@ -3952,6 +4058,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <th width="180px" style="text-align:center">补验登</th>
                                 <th width="130px" style="text-align:center">导出状态</th>
                                 <th width="180px" style="text-align:center">Sub2API</th>
+                                <th width="180px" style="text-align:center">Session/AT</th>
                                 <th width="220px">来源</th>
                                 <th width="200px">下放时间</th>
                             </tr>
@@ -3997,6 +4104,29 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     流程：Sub2API 生成 OpenAI OAuth 授权链接 → 用月限账号邮箱/密码/MFA 登录 → 如要求手机号验证则自动调用 Tiger SMS 取号、发短信、取码 → 授权回调后写入 Sub2API 账号。每个账号提交都会独立指纹和代理会话。
                 </p>
             </div>
+            <div class="panel" style="margin-bottom: 24px;">
+                <div class="panel-header">
+                    <h2 class="panel-title">取 Session + AccessToken</h2>
+                </div>
+                <div class="batch-actions" style="gap:12px; align-items:center; margin-top: 14px;">
+                    <span class="status-badge" style="background:rgba(34,197,94,0.16);color:#86efac;" title="成功后账号会从月限号池移入 Session/AT池，并保留账号与 Session/AT 的一一对应关系">成功后移入 Session/AT池</span>
+                    <button type="button" class="btn btn-secondary" onclick="switchPage('sub_account_session_pool')">
+                        <i data-lucide="key-round"></i>
+                        打开 Session/AT池
+                    </button>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;" title="调试取 Session/AT 流程时打开可见浏览器">
+                        <input type="checkbox" id="sub_session_fetch_headful" style="width:16px; height:16px;">
+                        有头模式
+                    </label>
+                    <button type="button" class="btn btn-primary" onclick="fetchSelectedSubAccountSessions(this)">
+                        <i data-lucide="key-round"></i>
+                        取选中 Session+AT
+                    </button>
+                </div>
+                <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
+                    流程：用月限账号邮箱/密码/MFA 登录 ChatGPT → 如要求手机号验证则调用 Tiger SMS → 读取 /api/auth/session 并抽取 access token。每个账号都会独立指纹和代理会话。
+                </p>
+            </div>
             <div class="panel">
                 <div class="panel-header">
                     <h2 class="panel-title">月限账号列表</h2>
@@ -4016,6 +4146,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <option value="all" selected>全部</option>
                                 <option value="ready">可提交</option>
                                 <option value="submit_failed">提交失败</option>
+                                <option value="session_fetch_failed">取 Session 失败</option>
                                 <option value="exported">已导出</option>
                                 <option value="unexported">未导出</option>
                             </select>
@@ -4053,6 +4184,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <th width="130px" style="text-align:center">登录验证</th>
                                 <th width="130px" style="text-align:center">导出状态</th>
                                 <th width="180px" style="text-align:center">Sub2API</th>
+                                <th width="180px" style="text-align:center">Session/AT</th>
                                 <th width="220px">来源</th>
                                 <th width="200px">下放时间</th>
                             </tr>
@@ -4117,6 +4249,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <option value="all" selected>全部</option>
                                 <option value="ready">可提交</option>
                                 <option value="submit_failed">提交失败</option>
+                                <option value="session_fetch_failed">取 Session 失败</option>
                                 <option value="exported">已导出</option>
                                 <option value="unexported">未导出</option>
                             </select>
@@ -4154,6 +4287,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <th width="130px" style="text-align:center">登录验证</th>
                                 <th width="130px" style="text-align:center">导出状态</th>
                                 <th width="180px" style="text-align:center">Sub2API</th>
+                                <th width="180px" style="text-align:center">Session/AT</th>
                                 <th width="220px">来源</th>
                                 <th width="200px">下放时间</th>
                             </tr>
@@ -4163,6 +4297,116 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 </div>
                 <div id="unknown_accounts_pagination" class="table-footer"></div>
                 <p id="unknown_accounts_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无未知号池账号；母号批量注册成功、密码和 MFA 完成且额度类型无法识别时会自动下放。</p>
+            </div>
+        </div>
+
+
+        <!-- Session/AT池 -->
+        <div id="sub_account_session_pool" class="page-view">
+            <div class="page-header">
+                <h1>Session/AT池</h1>
+                <p>这里集中管理已从月限号池成功取到完整 Session 和 AccessToken 的账号；进入本池后会从月限号池移出，便于一一对应导出和删除。</p>
+            </div>
+            <div id="sub_session_fetch_progress" class="panel" style="display:none; margin-bottom: 24px; background: rgba(255, 255, 255, 0.02); border: 1px dashed rgba(255, 255, 255, 0.1);">
+                <div style="display:flex; justify-content:space-between; gap:12px; align-items:center; flex-wrap:wrap;">
+                    <span id="sub_session_fetch_status" style="font-size:14px; color:var(--text-main); font-weight:600;">Session/AT 获取准备中...</span>
+                    <div style="display:flex; gap:10px; align-items:center;">
+                        <button type="button" class="btn btn-delete" id="sub_session_fetch_stop_btn" style="display:none; padding:7px 10px;" onclick="stopSubAccountSessionFetch()">
+                            <i data-lucide="square"></i>
+                            停止
+                        </button>
+                        <span id="sub_session_fetch_percent" style="font-size:14px; color:var(--accent); font-weight:700;">0%</span>
+                    </div>
+                </div>
+                <div style="height:8px; background:rgba(255,255,255,0.08); border-radius:999px; overflow:hidden; margin-top:10px;">
+                    <div id="sub_session_fetch_bar" style="width:0%; height:100%; background:linear-gradient(90deg, var(--accent), #14b8a6); transition:width .3s ease;"></div>
+                </div>
+                <div id="sub_session_fetch_stats_detail" style="margin-top:10px;font-size:12px;color:var(--text-dim);line-height:1.6;word-break:break-word;"></div>
+            </div>
+            <div class="panel">
+                <div class="panel-header">
+                    <h2 class="panel-title">Session/AT 结果列表</h2>
+                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            每页
+                            <select id="sub_account_sessions_page_size" class="asset-input" style="width:76px; padding:8px 10px;" onchange="changeSubAccountSessionPageSize(this.value)">
+                                <option value="10" selected>10</option>
+                                <option value="20">20</option>
+                                <option value="50">50</option>
+                                <option value="100">100</option>
+                                <option value="200">200</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            状态
+                            <select id="sub_account_sessions_status_filter" class="asset-input" style="width:150px; padding:8px 10px;" onchange="applySubAccountSessionStatusFilter()">
+                                <option value="all" selected>全部</option>
+                                <option value="ready">Session+AT 完整</option>
+                                <option value="unexported_session">Session 未导出</option>
+                                <option value="exported_session">Session 已导出</option>
+                                <option value="unexported_at">AT 未导出</option>
+                                <option value="exported_at">AT 已导出</option>
+                                <option value="failed">有错误</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; color: var(--text-dim); margin:0;">
+                            搜索
+                            <input type="search" id="sub_account_sessions_search" class="asset-input" placeholder="邮箱 / ID" style="width:190px; padding:8px 10px;" oninput="scheduleAccountPoolSearch('sub_account_sessions')">
+                        </label>
+                        <button type="button" class="btn btn-success" onclick="loadSubAccountSessions(true)">
+                            <i data-lucide="refresh-cw"></i>
+                            刷新列表
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="togglePageSelection('sub_account_sessions')">
+                            <i data-lucide="check-square"></i>
+                            全选本页
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportSelectedSubAccountSessions(this)">
+                            <i data-lucide="file-down"></i>
+                            导出选中 Session
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportAllSubAccountSessions(this)">
+                            <i data-lucide="download"></i>
+                            导出全部 Session
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportSelectedSubAccountAT(this)">
+                            <i data-lucide="key"></i>
+                            导出选中 AT
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportAllSubAccountAT(this)">
+                            <i data-lucide="archive"></i>
+                            导出全部 AT
+                        </button>
+                        <button type="button" class="btn btn-success" onclick="exportAllSubAccountEmailAT(this)">
+                            <i data-lucide="list"></i>
+                            导出全部邮箱--AT
+                        </button>
+                        <button type="button" class="btn btn-delete" onclick="deleteSelectedSubAccountSessions(this)">
+                            <i data-lucide="trash-2"></i>
+                            删除选中
+                        </button>
+                    </div>
+                </div>
+                <div class="table-wrapper" style="margin-top: 20px;">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th width="54" style="text-align:center">选择</th>
+                                <th style="min-width:220px;">账号</th>
+                                <th width="130px" style="text-align:center">凭证</th>
+                                <th width="150px" style="text-align:center">Session</th>
+                                <th width="190px" style="text-align:center">AccessToken</th>
+                                <th width="190px" style="text-align:center">代理/指纹</th>
+                                <th width="180px" style="text-align:center">导出状态</th>
+                                <th width="200px">获取时间</th>
+                                <th width="160px">来源</th>
+                            </tr>
+                        </thead>
+                        <tbody id="sub_account_sessions_body"></tbody>
+                    </table>
+                </div>
+                <div id="sub_account_sessions_pagination" class="table-footer"></div>
+                <p id="sub_account_sessions_empty_hint" style="display:none; margin-top:16px; color: var(--text-dim);">暂无 Session/AT 记录；从月限号池成功取到 Session+AT 后会自动进入这里。</p>
             </div>
         </div>
 
@@ -4803,16 +5047,20 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         };
         let motherAccountsList = [];
         let mfaPendingAccountsList = [];
+        let registerOnlyAccountsList = [];
         let unverifiedAccountsList = [];
         let subAccountsList = [];
         let unknownAccountsList = [];
         let sub2AccountsList = [];
+        let subAccountSessionsList = [];
         const accountPoolPageMeta = {
             mfa_pending_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
+            register_only_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
             unverified_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
             sub_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
             unknown_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all' },
-            sub2_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all', source: 'all' }
+            sub2_accounts: { total: 0, totalPages: 1, keyword: '', status: 'all', source: 'all' },
+            sub_account_sessions: { total: 0, totalPages: 1, keyword: '', status: 'all' }
         };
         let accountPoolSearchTimer = null;
         let smsbowerApiKeySaved = false;
@@ -4836,10 +5084,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             pool_emails: new Set(),
             mother_accounts: new Set(),
             mfa_pending_accounts: new Set(),
+            register_only_accounts: new Set(),
             unverified_accounts: new Set(),
             sub_accounts: new Set(),
             unknown_accounts: new Set(),
             sub2_accounts: new Set(),
+            sub_account_sessions: new Set(),
             cdk: new Set(),
             product: new Set()
         };
@@ -4868,10 +5118,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             pool_emails: { page: 1, pageSize: 10 },
             mother_accounts: { page: 1, pageSize: 10 },
             mfa_pending_accounts: { page: 1, pageSize: 10 },
+            register_only_accounts: { page: 1, pageSize: 10 },
             unverified_accounts: { page: 1, pageSize: 10 },
             sub_accounts: { page: 1, pageSize: 10 },
             unknown_accounts: { page: 1, pageSize: 10 },
             sub2_accounts: { page: 1, pageSize: 10 },
+            sub_account_sessions: { page: 1, pageSize: 10 },
             cdk: { page: 1, pageSize: 12 },
             product: { page: 1, pageSize: 12 },
             log: { page: 1, pageSize: 12 },
@@ -5395,29 +5647,24 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
 
         function getFilteredItems(type) {
             const filter = tableFilters[type] || 'all';
-            const source = type === 'phone_pool'
-                ? phonePool
-                : type === 'card_pool'
-                    ? cardPool
-                    : type === 'pool_emails'
-                        ? poolEmailsList
-                        : type === 'mother_accounts'
-                            ? motherAccountsList
-                            : type === 'mfa_pending_accounts'
-                                ? mfaPendingAccountsList
-                                : type === 'unverified_accounts'
-                                    ? unverifiedAccountsList
-                                : type === 'sub_accounts'
-                                    ? subAccountsList
-                                    : type === 'unknown_accounts'
-                                        ? unknownAccountsList
-                                    : type === 'sub2_accounts'
-                                        ? sub2AccountsList
-                                        : type === 'cdk'
-                                            ? cdkPool
-                                            : productPool;
+            const sourceMap = {
+                phone_pool: phonePool,
+                card_pool: cardPool,
+                pool_emails: poolEmailsList,
+                mother_accounts: motherAccountsList,
+                mfa_pending_accounts: mfaPendingAccountsList,
+                register_only_accounts: registerOnlyAccountsList,
+                unverified_accounts: unverifiedAccountsList,
+                sub_accounts: subAccountsList,
+                unknown_accounts: unknownAccountsList,
+                sub2_accounts: sub2AccountsList,
+                sub_account_sessions: subAccountSessionsList,
+                cdk: cdkPool,
+                product: productPool
+            };
+            const source = sourceMap[type] || productPool;
             let result = source;
-            if (type === 'pool_emails' || type === 'mother_accounts' || type === 'mfa_pending_accounts' || type === 'unverified_accounts' || type === 'sub_accounts' || type === 'unknown_accounts' || type === 'sub2_accounts') {
+            if (type === 'pool_emails' || type === 'mother_accounts' || type === 'mfa_pending_accounts' || type === 'register_only_accounts' || type === 'unverified_accounts' || type === 'sub_accounts' || type === 'unknown_accounts' || type === 'sub2_accounts' || type === 'sub_account_sessions') {
                 return result;
             }
             if (type === 'phone_pool' || type === 'card_pool') {
@@ -5543,6 +5790,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 loadMfaPendingAccounts(false).catch(() => { });
                 return;
             }
+            if (stateKey === 'register_only_accounts') {
+                loadRegisterOnlyAccounts(false).catch(() => { });
+                return;
+            }
             if (stateKey === 'unverified_accounts') {
                 loadUnverifiedAccounts(false).catch(() => { });
                 return;
@@ -5557,6 +5808,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
             if (stateKey === 'sub2_accounts') {
                 loadSub2Accounts(false).catch(() => { });
+                return;
+            }
+            if (stateKey === 'sub_account_sessions') {
+                loadSubAccountSessions(false).catch(() => { });
                 return;
             }
             if (stateKey === 'phone_pool') renderPhoneTable();
@@ -5590,6 +5845,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             loadMfaPendingAccounts(false).catch(() => { });
         }
 
+        function changeRegisterOnlyAccountPageSize(value) {
+            const nextSize = Number(value);
+            paginationState.register_only_accounts.pageSize = [10, 20, 50, 100].includes(nextSize) ? nextSize : 10;
+            paginationState.register_only_accounts.page = 1;
+            loadRegisterOnlyAccounts(false).catch(() => { });
+        }
+
         function changeUnverifiedAccountPageSize(value) {
             const nextSize = Number(value);
             paginationState.unverified_accounts.pageSize = [10, 20, 50, 100].includes(nextSize) ? nextSize : 10;
@@ -5616,6 +5878,13 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             paginationState.sub2_accounts.pageSize = [10, 20, 50, 100, 200].includes(nextSize) ? nextSize : 10;
             paginationState.sub2_accounts.page = 1;
             loadSub2Accounts(false).catch(() => { });
+        }
+
+        function changeSubAccountSessionPageSize(value) {
+            const nextSize = Number(value);
+            paginationState.sub_account_sessions.pageSize = [10, 20, 50, 100, 200].includes(nextSize) ? nextSize : 10;
+            paginationState.sub_account_sessions.page = 1;
+            loadSubAccountSessions(false).catch(() => { });
         }
 
         function readAccountPoolListQuery(type) {
@@ -5679,16 +5948,23 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 accountPoolSearchTimer = null;
                 if (paginationState[type]) paginationState[type].page = 1;
                 if (type === 'mfa_pending_accounts') loadMfaPendingAccounts(false).catch(() => { });
+                if (type === 'register_only_accounts') loadRegisterOnlyAccounts(false).catch(() => { });
                 if (type === 'unverified_accounts') loadUnverifiedAccounts(false).catch(() => { });
                 if (type === 'sub_accounts') loadSubAccounts(false).catch(() => { });
                 if (type === 'unknown_accounts') loadUnknownAccounts(false).catch(() => { });
                 if (type === 'sub2_accounts') loadSub2Accounts(false).catch(() => { });
+                if (type === 'sub_account_sessions') loadSubAccountSessions(false).catch(() => { });
             }, 300);
         }
 
         function applyMfaPendingStatusFilter() {
             paginationState.mfa_pending_accounts.page = 1;
             loadMfaPendingAccounts(false).catch(() => { });
+        }
+
+        function applyRegisterOnlyAccountStatusFilter() {
+            paginationState.register_only_accounts.page = 1;
+            loadRegisterOnlyAccounts(false).catch(() => { });
         }
 
         function applyUnverifiedAccountStatusFilter() {
@@ -5716,16 +5992,23 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             loadSub2Accounts(false).catch(() => { });
         }
 
+        function applySubAccountSessionStatusFilter() {
+            paginationState.sub_account_sessions.page = 1;
+            loadSubAccountSessions(false).catch(() => { });
+        }
+
         function getItemKey(type, item) {
             if (type === 'phone_pool') return item.phone || '';
             if (type === 'card_pool') return item.number || '';
             if (type === 'pool_emails') return String(item.id || '');
             if (type === 'mother_accounts') return String(item.id || '');
             if (type === 'mfa_pending_accounts') return String(item.id || '');
+            if (type === 'register_only_accounts') return String(item.id || '');
             if (type === 'unverified_accounts') return String(item.id || '');
             if (type === 'sub_accounts') return String(item.id || '');
             if (type === 'unknown_accounts') return String(item.id || '');
             if (type === 'sub2_accounts') return String(item.id || '');
+            if (type === 'sub_account_sessions') return String(item.id || '');
             if (type === 'cdk') return typeof item === 'string' ? item : (item.code || '');
             if (type === 'product') return String(item.id || '');
             return '';
@@ -5741,7 +6024,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         }
 
         function togglePageSelection(type) {
-            const backendPageTypes = ['pool_emails', 'mfa_pending_accounts', 'unverified_accounts', 'sub_accounts', 'unknown_accounts', 'sub2_accounts'];
+            const backendPageTypes = ['pool_emails', 'mfa_pending_accounts', 'register_only_accounts', 'unverified_accounts', 'sub_accounts', 'unknown_accounts', 'sub2_accounts', 'sub_account_sessions'];
             if (backendPageTypes.includes(type)) {
                 const keys = getFilteredItems(type).map((item) => getItemKey(type, item)).filter(Boolean);
                 const shouldSelect = keys.some((key) => !selectedItems[type].has(key));
@@ -5754,10 +6037,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 });
                 if (type === 'pool_emails') renderPoolEmailsTable();
                 if (type === 'mfa_pending_accounts') renderMfaPendingAccountsTable();
+                if (type === 'register_only_accounts') renderRegisterOnlyAccountsTable();
                 if (type === 'unverified_accounts') renderUnverifiedAccountsTable();
                 if (type === 'sub_accounts') renderSubAccountsTable();
                 if (type === 'unknown_accounts') renderUnknownAccountsTable();
                 if (type === 'sub2_accounts') renderSub2AccountsTable();
+                if (type === 'sub_account_sessions') renderSubAccountSessionsTable();
                 return;
             }
             const pageData = getPageItems(getFilteredItems(type), type);
@@ -5920,6 +6205,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 loadMfaPendingAccounts(false).catch(() => { });
                 restoreMfaPendingCompletionMonitor().catch(() => { });
             }
+            if (pId === 'register_only_account_pool') {
+                loadRegisterOnlyAccounts(false).catch(() => { });
+            }
             if (pId === 'unverified_account_pool') {
                 loadUnverifiedAccounts(false).catch(() => { });
                 restoreUnverifiedReverifyMonitor().catch(() => { });
@@ -5932,6 +6220,10 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             if (pId === 'sub_account_pool') {
                 loadSubAccounts(false).catch(() => { });
                 restoreSub2ApiSubmitMonitor().catch(() => { });
+            }
+            if (pId === 'sub_account_session_pool') {
+                loadSubAccountSessions(false).catch(() => { });
+                restoreSubAccountSessionFetchMonitor().catch(() => { });
             }
             if (pId === 'sub2_account_pool') {
                 loadSub2Accounts(false).catch(() => { });
@@ -7919,6 +8211,15 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             Object.entries(panels).forEach(([key, panel]) => {
                 if (panel) panel.style.display = normalized === key ? '' : 'none';
             });
+            const providerLabels = {
+                smsbower: 'SMSBOWER',
+                gmailnator: 'Gmailnator',
+                mail_gateway: '封装API'
+            };
+            const summary = document.getElementById('pool_email_api_source_summary');
+            if (summary) {
+                summary.textContent = `当前：${providerLabels[normalized] || 'SMSBOWER'} · 点击展开配置`;
+            }
         }
 
         function readSmsbowerConfigPayload() {
@@ -8286,12 +8587,16 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 : Math.max(1, Math.min(999, parseInt(countInput?.value, 10) || 1));
             const concurrencyInput = document.getElementById('mother_batch_register_concurrency');
             const concurrency = Math.max(1, Math.min(20, parseInt(concurrencyInput?.value, 10) || 1));
+            const registrationModeInput = document.getElementById('mother_batch_registration_mode');
+            const registrationMode = ['browser', 'http'].includes(String(registrationModeInput?.value || '').trim().toLowerCase())
+                ? String(registrationModeInput?.value || '').trim().toLowerCase()
+                : 'browser';
             const autoAcquireEmailApi = normalizedMode === 'auto' && Boolean(document.getElementById('mother_batch_auto_request_api')?.checked);
             const enableMfa = Boolean(document.getElementById('mother_batch_enable_mfa')?.checked);
             const autoAcquireEmailApiProvider = ['smsbower', 'gmailnator', 'mail_gateway'].includes(String(poolEmailApiProvider || '').trim().toLowerCase())
                 ? String(poolEmailApiProvider || '').trim().toLowerCase()
                 : 'smsbower';
-            return { mode: normalizedMode, count, concurrency, autoAcquireEmailApi, autoAcquireEmailApiProvider, enableMfa };
+            return { mode: normalizedMode, count, concurrency, registrationMode, autoAcquireEmailApi, autoAcquireEmailApiProvider, enableMfa };
         }
 
         function setMotherBatchRegisterStopVisible(visible) {
@@ -8349,18 +8654,20 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             const success = Number(total.success ?? summary.successCount ?? 0) || 0;
             const failed = Number(total.failed ?? summary.failedCount ?? 0) || 0;
             const registeredUnverified = Number(total.registeredUnverified ?? summary.registeredUnverifiedCount ?? 0) || 0;
+            const registerOnly = Number(total.registerOnly ?? summary.registerOnlyCount ?? 0) || 0;
             const active = Number(total.active ?? summary.activeCount ?? 0) || 0;
-            const completed = Number(total.completed ?? (success + failed + registeredUnverified)) || 0;
+            const completed = Number(total.completed ?? (success + failed + registeredUnverified + registerOnly)) || 0;
             const oneHourSuccess = Number(lastHour.success || 0) || 0;
             const oneHourFailed = Number(lastHour.failed || 0) || 0;
             const oneHourRegisteredUnverified = Number(lastHour.registeredUnverified || 0) || 0;
+            const oneHourRegisterOnly = Number(lastHour.registerOnly || 0) || 0;
             const avgSuccessPerHour = Number(total.avgSuccessPerHour ?? lastHour.successPerHour ?? 0) || 0;
             const elapsedSeconds = Number(stats.elapsedSeconds || 0) || 0;
             const activeSlots = Array.isArray(summary.activeSlots) ? summary.activeSlots : [];
             setMotherBatchStatText('mother_batch_stat_1h_success', formatMotherBatchStatInteger(oneHourSuccess));
             setMotherBatchStatText('mother_batch_stat_1h_failed', formatMotherBatchStatInteger(oneHourFailed));
             setMotherBatchStatText('mother_batch_stat_1h_rate', formatMotherBatchStatRate(lastHour.successRate));
-            setMotherBatchStatText('mother_batch_stat_total', `${formatMotherBatchStatInteger(success)} / ${formatMotherBatchStatInteger(failed)} / ${formatMotherBatchStatInteger(registeredUnverified)}`);
+            setMotherBatchStatText('mother_batch_stat_total', `${formatMotherBatchStatInteger(success)} / ${formatMotherBatchStatInteger(registerOnly)} / ${formatMotherBatchStatInteger(failed)} / ${formatMotherBatchStatInteger(registeredUnverified)}`);
             setMotherBatchStatText('mother_batch_stat_total_rate', formatMotherBatchStatRate(total.successRate));
             setMotherBatchStatText('mother_batch_stat_progress', target > 0 ? `${formatMotherBatchStatInteger(completed)}/${formatMotherBatchStatInteger(target)}` : `${formatMotherBatchStatInteger(completed)}`);
             setMotherBatchStatText('mother_batch_stat_active', `${formatMotherBatchStatInteger(active)} / ${formatMotherBatchStatInteger(summary.concurrency || 0)}`);
@@ -8373,7 +8680,9 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     `已尝试 ${formatMotherBatchStatInteger(attempted)}`,
                     `当前并发 ${formatMotherBatchStatInteger(active)}/${formatMotherBatchStatInteger(summary.concurrency || 0)}`,
                     `连续失败 ${formatMotherBatchStatInteger(summary.consecutiveFailureCount || 0)}/${formatMotherBatchStatInteger(summary.maxConsecutiveFailures || 0)}`,
+                    registerOnly ? `已注册 ${formatMotherBatchStatInteger(registerOnly)}` : '',
                     registeredUnverified ? `注册完成未验登 ${formatMotherBatchStatInteger(registeredUnverified)}` : '',
+                    oneHourRegisterOnly ? `1h 已注册 ${formatMotherBatchStatInteger(oneHourRegisterOnly)}` : '',
                     oneHourRegisteredUnverified ? `1h 未验登 ${formatMotherBatchStatInteger(oneHourRegisteredUnverified)}` : '',
                     Number(proxy.infrastructureFailure || 0) ? `代理/网络跳过 ${formatMotherBatchStatInteger(proxy.infrastructureFailure)}` : '',
                     Number(lastHour.proxySkipped || 0) ? `1h 代理跳过 ${formatMotherBatchStatInteger(lastHour.proxySkipped)}` : '',
@@ -8392,6 +8701,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     successCount: 0,
                     failedCount: 0,
                     registeredUnverifiedCount: 0,
+                    registerOnlyCount: 0,
                     activeCount: 0,
                     consecutiveFailureCount: 0,
                     maxConsecutiveFailures: 0,
@@ -8406,11 +8716,12 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                         success: 0,
                         failed: 0,
                         registeredUnverified: 0,
+                        registerOnly: 0,
                         active: 0,
                         successRate: null,
                         avgSuccessPerHour: 0
                     },
-                    lastHour: { success: 0, failed: 0, registeredUnverified: 0, successRate: null, proxySkipped: 0 },
+                    lastHour: { success: 0, failed: 0, registeredUnverified: 0, registerOnly: 0, successRate: null, proxySkipped: 0 },
                     proxy: { infrastructureFailure: 0 }
                 }
             });
@@ -8868,6 +9179,171 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
         }
 
+
+        function setSubAccountSessionFetchStopVisible(visible) {
+            const btn = document.getElementById('sub_session_fetch_stop_btn');
+            if (btn) btn.style.display = visible ? 'inline-flex' : 'none';
+        }
+
+        function updateSubAccountSessionFetchStats(message = {}) {
+            const detail = document.getElementById('sub_session_fetch_stats_detail');
+            if (!detail) return;
+            const summary = message && typeof message.summary === 'object' && message.summary ? message.summary : {};
+            const stats = message && typeof message.stats === 'object' && message.stats ? message.stats : (summary.stats || {});
+            const target = Number(stats.target ?? summary.targetCount ?? message.targetCount ?? 0) || 0;
+            const attempted = Number(stats.attempted ?? summary.attemptCount ?? 0) || 0;
+            const completed = Number(stats.completed ?? (Number(summary.successCount || 0) + Number(summary.failedCount || 0) + Number(summary.skipped || 0))) || 0;
+            const success = Number(stats.success ?? summary.successCount ?? 0) || 0;
+            const failed = Number(stats.failed ?? summary.failedCount ?? 0) || 0;
+            const skipped = Number(stats.skipped ?? summary.skipped ?? message.skipped ?? 0) || 0;
+            const active = Number(stats.active ?? summary.activeCount ?? 0) || 0;
+            const elapsedSeconds = Number(stats.elapsedSeconds || 0) || 0;
+            const parts = [
+                '目标 Session/AT池',
+                target ? `进度 ${formatMotherBatchStatInteger(completed)}/${formatMotherBatchStatInteger(target)}` : `已完成 ${formatMotherBatchStatInteger(completed)}`,
+                `已尝试 ${formatMotherBatchStatInteger(attempted)}`,
+                `成功 ${formatMotherBatchStatInteger(success)}`,
+                `失败 ${formatMotherBatchStatInteger(failed)}`,
+                skipped ? `跳过 ${formatMotherBatchStatInteger(skipped)}` : '',
+                `当前 ${formatMotherBatchStatInteger(active)}`,
+                summary.usedProxyCount != null ? `已用代理 ${formatMotherBatchStatInteger(summary.usedProxyCount)}` : '',
+                elapsedSeconds ? `运行 ${formatMotherBatchElapsed(elapsedSeconds)}` : '',
+                stats.successRate != null ? `成功率 ${formatMotherBatchStatRate(stats.successRate)}` : '',
+                stats.avgPerHour ? `速度 ${formatMotherBatchStatSpeed(stats.avgPerHour)}` : '',
+                summary.lastError ? `最近错误：${summary.lastError}` : ''
+            ].filter(Boolean);
+            detail.innerHTML = parts.map((item) => `<span class="status-badge" style="margin:2px 4px 2px 0;">${escapeHtml(item)}</span>`).join('');
+        }
+
+        function cleanupSubAccountSessionFetchMonitor() {
+            const monitor = window.__subAccountSessionFetchMonitor || {};
+            if (monitor.reconnectTimer) clearTimeout(monitor.reconnectTimer);
+            if (monitor.socket) {
+                try { monitor.socket.close(); } catch (_) { }
+            }
+            window.__subAccountSessionFetchMonitor = null;
+        }
+
+        async function finishSubAccountSessionFetchMonitor(message, isSuccess) {
+            cleanupSubAccountSessionFetchMonitor();
+            window.__subAccountSessionFetchJobKey = '';
+            setSubAccountSessionFetchStopVisible(false);
+            const statusText = document.getElementById('sub_session_fetch_status');
+            const percentText = document.getElementById('sub_session_fetch_percent');
+            const bar = document.getElementById('sub_session_fetch_bar');
+            if (statusText) statusText.textContent = message || (isSuccess ? 'Session/AT 获取任务完成' : 'Session/AT 获取任务已停止或失败');
+            if (percentText) percentText.textContent = isSuccess ? '已完成' : '已停止';
+            if (bar) {
+                bar.style.width = '100%';
+                bar.style.background = isSuccess ? 'var(--success)' : 'var(--error)';
+            }
+            await loadSubAccounts(false).catch(() => { });
+            await loadSubAccountSessions(false).catch(() => { });
+            await loadData(false).catch(() => { });
+        }
+
+        function connectSubAccountSessionFetchMonitor(jobKey, initial = {}) {
+            const activeJobKey = String(jobKey || '').trim();
+            if (!activeJobKey) return;
+            const existing = window.__subAccountSessionFetchMonitor;
+            if (existing?.jobKey === activeJobKey && existing?.socket && existing.socket.readyState <= 1) {
+                updateSubAccountSessionFetchStats(initial);
+                return;
+            }
+            cleanupSubAccountSessionFetchMonitor();
+            const progressBox = document.getElementById('sub_session_fetch_progress');
+            const statusText = document.getElementById('sub_session_fetch_status');
+            const percentText = document.getElementById('sub_session_fetch_percent');
+            const bar = document.getElementById('sub_session_fetch_bar');
+            const progress = Math.max(0, Math.min(100, Math.round(Number(initial.progress || 0) || 0)));
+            window.__subAccountSessionFetchJobKey = activeJobKey;
+            setSubAccountSessionFetchStopVisible(initial.canStop !== false);
+            if (progressBox) progressBox.style.display = 'block';
+            if (bar) {
+                bar.style.width = `${progress}%`;
+                bar.style.background = 'linear-gradient(90deg, var(--accent), #14b8a6)';
+            }
+            if (percentText) percentText.textContent = `${progress}%`;
+            if (statusText) statusText.textContent = initial.message || 'Session/AT 获取任务运行中...';
+            updateSubAccountSessionFetchStats(initial);
+
+            const monitor = { jobKey: activeJobKey, socket: null, reconnectTimer: null, settled: false };
+            window.__subAccountSessionFetchMonitor = monitor;
+            const connectSocket = () => {
+                if (monitor.settled) return;
+                const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                const socket = new WebSocket(`${protocol}//${window.location.host}`);
+                monitor.socket = socket;
+                socket.onopen = () => {
+                    if (monitor.reconnectTimer) clearTimeout(monitor.reconnectTimer);
+                    monitor.reconnectTimer = null;
+                    socket.send(JSON.stringify({ type: 'subscribe', jobKey: activeJobKey }));
+                };
+                socket.onmessage = async (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg.jobKey !== activeJobKey) return;
+                        updateSubAccountSessionFetchStats(msg);
+                        const nextProgress = Math.max(0, Math.min(100, Math.round(Number(msg.progress) || 0)));
+                        if (bar) bar.style.width = `${nextProgress}%`;
+                        if (percentText) percentText.textContent = `${nextProgress}%`;
+                        if (msg.message && statusText) statusText.textContent = msg.message;
+                        if (msg.status === 'success') {
+                            monitor.settled = true;
+                            await finishSubAccountSessionFetchMonitor(msg.message || 'Session/AT 获取任务完成', true);
+                        } else if (msg.status === 'failed' || msg.status === 'maintenance') {
+                            monitor.settled = true;
+                            await finishSubAccountSessionFetchMonitor(msg.message || 'Session/AT 获取任务已停止或失败', false);
+                        }
+                    } catch (error) {
+                        console.error('Session/AT fetch ws parse failed', error);
+                    }
+                };
+                socket.onclose = () => {
+                    if (monitor.socket === socket) monitor.socket = null;
+                    if (!monitor.settled) {
+                        if (statusText) statusText.textContent = 'Session/AT 获取仍在运行，监控连接中断，正在重连...';
+                        monitor.reconnectTimer = setTimeout(connectSocket, 3000);
+                    }
+                };
+            };
+            connectSocket();
+        }
+
+        async function restoreSubAccountSessionFetchMonitor() {
+            if (String(window.__subAccountSessionFetchJobKey || '').trim()) {
+                return;
+            }
+            try {
+                const res = await authFetch('/api/admin/sub-account-session-fetch-active');
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false || !data.active || !data.jobKey) {
+                    return;
+                }
+                connectSubAccountSessionFetchMonitor(data.jobKey, data);
+            } catch (error) {
+                console.warn('恢复 Session/AT 获取监控失败', error);
+            }
+        }
+
+        async function stopSubAccountSessionFetch() {
+            const jobKey = String(window.__subAccountSessionFetchJobKey || '').trim();
+            try {
+                const res = await authFetch('/api/admin/sub-account-session-fetch-stop', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(jobKey ? { jobKey } : {})
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || '停止 Session/AT 获取任务失败');
+                }
+                showMessage(data.message || '已发送停止指令', Number(data.stopped || 0) > 0 ? 'success' : 'warning');
+            } catch (error) {
+                showMessage(error.message || '停止 Session/AT 获取任务失败', 'error');
+            }
+        }
+
         async function exportMotherBatchCredentials(btn = null) {
             const selectedIds = Array.from(selectedItems.pool_emails || []);
             const exportAll = !selectedIds.length;
@@ -9198,6 +9674,15 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             return `${badge}<div style="margin-top:4px; font-size:12px; color:var(--text-dim);">最近尝试：${escapeHtml(sub2apiAttemptAt)}</div>${detail}`;
         }
 
+        function renderSubAccountSessionFetchBadge(row = {}) {
+            const error = String(row.session_fetch_last_error || '').trim();
+            const attemptAt = row.session_fetch_last_attempt_at ? String(row.session_fetch_last_attempt_at).replace('T', ' ').slice(0, 19) : '-';
+            if (error) {
+                return `<span class="status-badge status-failed" title="${escapeHtml(error)}">取 Session 失败</span><div style="margin-top:4px;font-size:12px;color:#fca5a5;line-height:1.35;" title="${escapeHtml(error)}">${escapeHtml(error.slice(0, 70))}${error.length > 70 ? '…' : ''}</div><div style="margin-top:4px;font-size:12px;color:var(--text-dim);">最近尝试：${escapeHtml(attemptAt)}</div>`;
+            }
+            return '<span class="status-badge" style="opacity:.78;">未获取</span>';
+        }
+
         function renderAccountPoolSourceText(row = {}) {
             return row.source_email ? row.source_email : (row.source_pool_email_id ? `#${row.source_pool_email_id}` : '-');
         }
@@ -9493,6 +9978,148 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             }
         }
 
+        function renderRegisterOnlyAccountsTable() {
+            const tbody = document.getElementById('register_only_accounts_body');
+            const hint = document.getElementById('register_only_accounts_empty_hint');
+            if (!tbody) return;
+            syncAccountPoolControls('register_only_accounts');
+            const meta = accountPoolPageMeta.register_only_accounts;
+            if (!registerOnlyAccountsList.length) {
+                tbody.innerHTML = '';
+                if (hint) hint.style.display = 'block';
+                renderPagination('register_only_accounts_pagination', 'register_only_accounts', Number(meta.total || 0));
+                lucide.createIcons();
+                return;
+            }
+            if (hint) hint.style.display = 'none';
+            tbody.innerHTML = registerOnlyAccountsList.map((row) => {
+                const id = Number(row.id || 0);
+                const key = String(id || '');
+                const checked = selectedItems.register_only_accounts.has(key) ? 'checked' : '';
+                const safeEmail = escapeHtml(row.email || '');
+                const reasonText = String(row.reason || row.register_only_reason || row.partialSuccessCode || '').trim();
+                const downAt = row.source_registered_at || row.created_at;
+                const downAtText = downAt ? String(downAt).replace('T', ' ').slice(0, 19) : '-';
+                const credentialBadge = '<span class="status-badge" style="background:rgba(251,146,60,0.14);color:#fdba74;" title="直接 OTP 仅完成注册，没有保存可用密码/MFA">仅注册</span>';
+                return `
+                <tr>
+                    <td class="select-cell" style="text-align:center"><input type="checkbox" ${checked} onchange="toggleSelection('register_only_accounts', '${key}', this.checked)"></td>
+                    <td><code>${safeEmail}</code></td>
+                    <td style="text-align:center">${credentialBadge}</td>
+                    <td style="text-align:center">${renderAccountPoolExportBadge(row)}</td>
+                    <td style="max-width:260px;color:${reasonText ? '#fdba74' : 'var(--text-dim)'};" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText ? reasonText.slice(0, 110) : '-')}</td>
+                    <td>${escapeHtml(renderAccountPoolSourceText(row))}</td>
+                    <td>${escapeHtml(downAtText)}</td>
+                </tr>`;
+            }).join('');
+            renderPagination('register_only_accounts_pagination', 'register_only_accounts', Number(meta.total || registerOnlyAccountsList.length));
+            lucide.createIcons();
+        }
+
+        async function loadRegisterOnlyAccounts(showToast = false) {
+            return loadAccountPoolPage({
+                type: 'register_only_accounts',
+                endpoint: '/api/admin/register-only-accounts',
+                label: '仅注册号池',
+                assignItems: (items) => { registerOnlyAccountsList = items; },
+                renderTable: renderRegisterOnlyAccountsTable,
+                showToast
+            });
+        }
+
+        async function exportRegisterOnlyAccounts(btn = null) {
+            const selectedIds = Array.from(selectedItems.register_only_accounts || []);
+            const exportAll = !selectedIds.length;
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 导出中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/register-only-accounts/export', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(exportAll ? { all: true } : { ids: selectedIds })
+                });
+                if (!res.ok) {
+                    let message = '导出仅注册邮箱失败';
+                    try { const data = await res.json(); message = data.message || message; } catch (_) { }
+                    throw new Error(message);
+                }
+                const blob = await res.blob();
+                const disposition = res.headers.get('Content-Disposition') || '';
+                const match = disposition.match(/filename=([^;]+)/i);
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `仅注册邮箱_${Date.now()}.txt`;
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
+                const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
+                if (!exportAll) {
+                    selectedIds.forEach((id) => selectedItems.register_only_accounts.delete(String(id)));
+                }
+                await loadRegisterOnlyAccounts(false);
+                showMessage(`${exportAll ? '全部' : '选中'}已导出 ${exportedCount || 0} 个仅注册邮箱${skippedCount ? `，跳过 ${skippedCount} 个不可导出的选中账号` : ''}`, 'success');
+            } catch (error) {
+                showMessage(error.message || '导出仅注册邮箱失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function deleteSelectedRegisterOnlyAccounts(btn = null) {
+            const ids = Array.from(selectedItems.register_only_accounts || []);
+            if (!ids.length) {
+                showMessage('请先勾选要删除的仅注册账号', 'warning');
+                return;
+            }
+            const ok = await showAdminConfirm(
+                `确定删除选中的 ${ids.length} 个仅注册账号吗？删除后会从仅注册号池移除，并停用对应来源邮箱，避免刷新后自动回到邮箱管理。`,
+                '删除仅注册账号'
+            );
+            if (!ok) return;
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 删除中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/register-only-accounts', {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || '删除仅注册账号失败');
+                }
+                ids.forEach((id) => selectedItems.register_only_accounts.delete(String(id)));
+                paginationState.register_only_accounts.page = 1;
+                await loadRegisterOnlyAccounts(false);
+                await loadPoolEmails(false).catch(() => { });
+                showMessage(data.message || `已删除 ${data.deleted || 0} 个仅注册账号`, 'success');
+            } catch (error) {
+                showMessage(error.message || '删除仅注册账号失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
         function updateUnverifiedReverifyMonitor(payload = {}) {
             const progressBox = document.getElementById('unverified_reverify_progress');
             const statusText = document.getElementById('unverified_reverify_status');
@@ -9759,6 +10386,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <td style="text-align:center">${renderUnverifiedReverifyBadge(row)}</td>
                     <td style="text-align:center">${renderAccountPoolExportBadge(row)}</td>
                     <td style="text-align:center">${renderAccountPoolSub2Badge(row)}</td>
+                    <td style="text-align:center">${renderSubAccountSessionFetchBadge(row)}</td>
                     <td>${escapeHtml(renderAccountPoolSourceText(row))}</td>
                     <td>${escapeHtml(downAtText)}</td>
                 </tr>`;
@@ -9951,6 +10579,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <td style="text-align:center">${verifyBadge}</td>
                     <td style="text-align:center">${renderAccountPoolExportBadge(row)}</td>
                     <td style="text-align:center">${renderAccountPoolSub2Badge(row)}</td>
+                    <td style="text-align:center">${renderSubAccountSessionFetchBadge(row)}</td>
                     <td>${escapeHtml(renderAccountPoolSourceText(row))}</td>
                     <td>${escapeHtml(downAtText)}</td>
                 </tr>`;
@@ -10143,6 +10772,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <td style="text-align:center">${verifyBadge}</td>
                     <td style="text-align:center">${renderAccountPoolExportBadge(row)}</td>
                     <td style="text-align:center">${renderAccountPoolSub2Badge(row)}</td>
+                    <td style="text-align:center">${renderSubAccountSessionFetchBadge(row)}</td>
                     <td>${escapeHtml(renderAccountPoolSourceText(row))}</td>
                     <td>${escapeHtml(downAtText)}</td>
                 </tr>`;
@@ -10289,6 +10919,240 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 showMessage(data.message || 'Sub2API 后台提交任务已启动', 'success');
             } catch (error) {
                 showMessage(error.message || 'Sub2API 提交任务启动失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+
+        function renderSessionExportBadges(row = {}) {
+            const sessionAt = row.exported_session_at ? String(row.exported_session_at).replace('T', ' ').slice(0, 19) : '-';
+            const atAt = row.exported_at_at ? String(row.exported_at_at).replace('T', ' ').slice(0, 19) : '-';
+            const sBadge = row.exported_session
+                ? `<span class="status-badge" style="background:rgba(59,130,246,0.16);color:#93c5fd;" title="Session 导出时间：${escapeHtml(sessionAt)}">Session已导出</span>`
+                : '<span class="status-badge" style="opacity:.78;">Session未导出</span>';
+            const atBadge = row.exported_at
+                ? `<span class="status-badge" style="background:rgba(34,197,94,0.16);color:#86efac;" title="AT 导出时间：${escapeHtml(atAt)}">AT已导出</span>`
+                : '<span class="status-badge" style="opacity:.78;">AT未导出</span>';
+            return `${sBadge}<div style="margin-top:5px;">${atBadge}</div>`;
+        }
+
+        function renderSubAccountSessionsTable() {
+            const tbody = document.getElementById('sub_account_sessions_body');
+            const hint = document.getElementById('sub_account_sessions_empty_hint');
+            if (!tbody) return;
+            syncAccountPoolControls('sub_account_sessions');
+            const meta = accountPoolPageMeta.sub_account_sessions;
+            if (!subAccountSessionsList.length) {
+                tbody.innerHTML = '';
+                if (hint) hint.style.display = 'block';
+                renderPagination('sub_account_sessions_pagination', 'sub_account_sessions', Number(meta.total || 0));
+                lucide.createIcons();
+                return;
+            }
+            if (hint) hint.style.display = 'none';
+            tbody.innerHTML = subAccountSessionsList.map((row) => {
+                const id = Number(row.id);
+                const key = String(id || '');
+                const checked = selectedItems.sub_account_sessions.has(key) ? 'checked' : '';
+                const safeEmail = escapeHtml(row.email || '');
+                const fetchedAt = row.fetched_at ? String(row.fetched_at).replace('T', ' ').slice(0, 19) : '-';
+                const expiresAt = row.access_token_expires_at ? String(row.access_token_expires_at).replace('T', ' ').slice(0, 19) : '-';
+                const sessionBadge = row.has_session
+                    ? `<span class="status-badge status-success" title="Session 长度：${Number(row.session_length || 0)}">完整</span><div style="margin-top:4px;font-size:12px;color:var(--text-dim);">${Number(row.session_length || 0)} chars</div>`
+                    : '<span class="status-badge status-failed">缺失</span>';
+                const atBadge = row.has_access_token
+                    ? `<span class="status-badge status-success" title="AT 长度：${Number(row.access_token_length || 0)}">已提取</span><div style="margin-top:4px;font-size:12px;color:var(--text-dim);">过期：${escapeHtml(expiresAt)}</div>`
+                    : '<span class="status-badge status-failed">缺失</span>';
+                const proxySource = String(row.proxy_source || '').trim() || 'direct';
+                const fingerprintId = String(row.fingerprint_id || '').trim();
+                const errorText = String(row.last_error || '').trim();
+                const sourceText = row.source_pool_email_id ? `月限#${row.source_account_id || '-'} / 邮箱#${row.source_pool_email_id}` : (row.source_account_id ? `月限#${row.source_account_id}` : '-');
+                return `
+                <tr>
+                    <td class="select-cell" style="text-align:center"><input type="checkbox" ${checked} onchange="toggleSelection('sub_account_sessions', '${key}', this.checked)"></td>
+                    <td><code>${safeEmail}</code>${errorText ? `<div style="margin-top:4px;font-size:12px;color:#fca5a5;" title="${escapeHtml(errorText)}">${escapeHtml(errorText.slice(0, 80))}${errorText.length > 80 ? '…' : ''}</div>` : ''}</td>
+                    <td style="text-align:center">${renderAccountPoolCredentialBadge(row)}</td>
+                    <td style="text-align:center">${sessionBadge}</td>
+                    <td style="text-align:center">${atBadge}</td>
+                    <td style="text-align:center"><span class="status-badge">${escapeHtml(proxySource)}</span>${row.proxy_reused ? '<div style="margin-top:4px;font-size:12px;color:#fbbf24;">批内复用</div>' : ''}${fingerprintId ? `<div style="margin-top:4px;font-size:11px;color:var(--text-muted);">fp ${escapeHtml(fingerprintId)}</div>` : ''}</td>
+                    <td style="text-align:center">${renderSessionExportBadges(row)}</td>
+                    <td>${escapeHtml(fetchedAt)}</td>
+                    <td>${escapeHtml(sourceText)}</td>
+                </tr>`;
+            }).join('');
+            renderPagination('sub_account_sessions_pagination', 'sub_account_sessions', Number(meta.total || subAccountSessionsList.length));
+            lucide.createIcons();
+        }
+
+        async function loadSubAccountSessions(showToast = false) {
+            return loadAccountPoolPage({
+                type: 'sub_account_sessions',
+                endpoint: '/api/admin/sub-account-sessions',
+                label: 'Session/AT池',
+                assignItems: (items) => { subAccountSessionsList = items; },
+                renderTable: renderSubAccountSessionsTable,
+                showToast
+            });
+        }
+
+        async function fetchSelectedSubAccountSessions(btn = null) {
+            const selectedIds = Array.from(selectedItems.sub_accounts || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要取 Session/AT 的月限账号', 'warning');
+                return;
+            }
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 启动中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/sub-accounts/session-fetch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ids: selectedIds,
+                        headful: Boolean(document.getElementById('sub_session_fetch_headful')?.checked)
+                    })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false || !data.jobKey) {
+                    throw new Error(data.message || 'Session/AT 获取任务启动失败');
+                }
+                selectedIds.forEach((id) => selectedItems.sub_accounts.delete(String(id)));
+                await loadSubAccounts(false).catch(() => { });
+                await loadSubAccountSessions(false).catch(() => { });
+                switchPage('sub_account_session_pool');
+                connectSubAccountSessionFetchMonitor(data.jobKey, data);
+                showMessage(data.message || 'Session/AT 获取后台任务已启动', 'success');
+            } catch (error) {
+                showMessage(error.message || 'Session/AT 获取任务启动失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function downloadSubAccountSessionExport(payload, btn = null, label = 'Session/AT') {
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 导出中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/sub-account-sessions/export', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!res.ok) {
+                    let message = `导出${label}失败`;
+                    try { const data = await res.json(); message = data.message || message; } catch (_) { }
+                    throw new Error(message);
+                }
+                const blob = await res.blob();
+                const disposition = res.headers.get('Content-Disposition') || '';
+                const match = disposition.match(/filename=([^;]+)/i);
+                const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : `${label}_${Date.now()}.txt`;
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                const exportedCount = Number(res.headers.get('X-PPlus-Exported-Count') || 0);
+                const skippedCount = Number(res.headers.get('X-PPlus-Skipped-Count') || 0);
+                const markedCount = Number(res.headers.get('X-PPlus-Marked-Exported') || 0);
+                if (Array.isArray(payload.ids)) {
+                    payload.ids.forEach((id) => selectedItems.sub_account_sessions.delete(String(id)));
+                }
+                await loadSubAccountSessions(false);
+                showMessage(`已导出 ${exportedCount || 0} 条${label}${markedCount ? `，标记已导出 ${markedCount} 条` : ''}${skippedCount ? `，跳过 ${skippedCount} 条不可导出记录` : ''}`, 'success');
+            } catch (error) {
+                showMessage(error.message || `导出${label}失败`, 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = originalHTML;
+                    lucide.createIcons();
+                }
+            }
+        }
+
+        async function exportSelectedSubAccountSessions(btn = null) {
+            const selectedIds = Array.from(selectedItems.sub_account_sessions || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要导出完整 Session 的记录', 'warning');
+                return;
+            }
+            return downloadSubAccountSessionExport({ ids: selectedIds, exportType: 'session' }, btn, '完整 Session');
+        }
+
+        async function exportAllSubAccountSessions(btn = null) {
+            const q = readAccountPoolListQuery('sub_account_sessions');
+            return downloadSubAccountSessionExport({ all: true, exportType: 'session', status: q.status, keyword: q.keyword }, btn, '全部完整 Session');
+        }
+
+        async function exportSelectedSubAccountAT(btn = null) {
+            const selectedIds = Array.from(selectedItems.sub_account_sessions || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要导出 AT 的记录', 'warning');
+                return;
+            }
+            return downloadSubAccountSessionExport({ ids: selectedIds, exportType: 'at' }, btn, 'AccessToken');
+        }
+
+        async function exportAllSubAccountAT(btn = null) {
+            const q = readAccountPoolListQuery('sub_account_sessions');
+            return downloadSubAccountSessionExport({ all: true, exportType: 'at', status: q.status, keyword: q.keyword }, btn, '全部 AccessToken');
+        }
+
+        async function exportAllSubAccountEmailAT(btn = null) {
+            const q = readAccountPoolListQuery('sub_account_sessions');
+            return downloadSubAccountSessionExport({ all: true, exportType: 'email_at', status: q.status, keyword: q.keyword }, btn, '全部邮箱--AccessToken');
+        }
+
+        async function deleteSelectedSubAccountSessions(btn = null) {
+            const selectedIds = Array.from(selectedItems.sub_account_sessions || []);
+            if (!selectedIds.length) {
+                showMessage('请先勾选要删除的 Session/AT 记录', 'warning');
+                return;
+            }
+            const ok = await showAdminConfirm(`确定删除选中的 ${selectedIds.length} 条 Session/AT 记录吗？删除后不会自动放回月限号池。`, '删除 Session/AT 记录');
+            if (!ok) return;
+            const originalHTML = btn ? btn.innerHTML : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i data-lucide="loader" class="animate-spin"></i> 删除中';
+                lucide.createIcons();
+            }
+            try {
+                const res = await authFetch('/api/admin/sub-account-sessions', {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids: selectedIds })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.success === false) {
+                    throw new Error(data.message || '删除 Session/AT 记录失败');
+                }
+                selectedIds.forEach((id) => selectedItems.sub_account_sessions.delete(String(id)));
+                await loadSubAccountSessions(false);
+                showMessage(data.message || `已删除 ${data.deleted || 0} 条 Session/AT 记录`, 'success');
+            } catch (error) {
+                showMessage(error.message || '删除 Session/AT 记录失败', 'error');
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -10626,9 +11490,11 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 setStatText('stat_mother_account_total', data.stats?.mother_account_total);
                 setStatText('stat_sub_account_total', data.stats?.sub_account_total);
                 setStatText('stat_mfa_pending_account_total', data.stats?.mfa_pending_account_total);
+                setStatText('stat_register_only_account_total', data.stats?.register_only_account_total);
                 setStatText('stat_unverified_account_total', data.stats?.unverified_account_total);
                 setStatText('stat_unknown_account_total', data.stats?.unknown_account_total);
                 setStatText('stat_sub2_account_total', data.stats?.sub2_account_total);
+                setStatText('stat_sub_account_session_total', data.stats?.sub_account_session_total);
                 document.getElementById('stat_product_total').innerText = data.stats.product_total || 0;
                 document.getElementById('stat_product_disabled').innerText = data.stats.product_disabled || 0;
                 document.getElementById('stat_product_pending').innerText = data.stats.product_pending || 0;
@@ -10839,6 +11705,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     if (motherBatchCountEl) motherBatchCountEl.value = data.config.mother_batch_register_count ?? 1;
                     const motherBatchConcurrencyEl = document.getElementById('mother_batch_register_concurrency');
                     if (motherBatchConcurrencyEl) motherBatchConcurrencyEl.value = data.config.mother_batch_register_concurrency ?? 1;
+                    const motherBatchRegistrationModeEl = document.getElementById('mother_batch_registration_mode');
+                    if (motherBatchRegistrationModeEl) motherBatchRegistrationModeEl.value = data.config.mother_batch_registration_mode || 'browser';
                     const motherBatchAutoEl = document.getElementById('mother_batch_auto_request_api');
                     if (motherBatchAutoEl) motherBatchAutoEl.checked = Boolean(data.config.mother_batch_auto_request_api);
                     const motherBatchMfaEl = document.getElementById('mother_batch_enable_mfa');
@@ -11351,6 +12219,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 'tiger_sms_count',
                 'mother_batch_register_count',
                 'mother_batch_register_concurrency',
+                'mother_batch_registration_mode',
                 'mother_batch_auto_request_api',
                 'mother_batch_enable_mfa',
                 'mfa_pending_concurrency',
@@ -11665,6 +12534,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 tiger_sms_count: Math.max(1, Math.min(50, parseInt(document.getElementById('tiger_sms_count')?.value, 10) || 1)),
                 mother_batch_register_count: Math.max(1, Math.min(999, parseInt(document.getElementById('mother_batch_register_count')?.value, 10) || 1)),
                 mother_batch_register_concurrency: Math.max(1, Math.min(20, parseInt(document.getElementById('mother_batch_register_concurrency')?.value, 10) || 1)),
+                mother_batch_registration_mode: ['browser', 'http'].includes(String(document.getElementById('mother_batch_registration_mode')?.value || '').trim().toLowerCase()) ? String(document.getElementById('mother_batch_registration_mode')?.value || '').trim().toLowerCase() : 'browser',
                 mother_batch_auto_request_api: Boolean(document.getElementById('mother_batch_auto_request_api')?.checked),
                 mother_batch_auto_request_api_provider: ['smsbower', 'gmailnator', 'mail_gateway'].includes(String(poolEmailApiProvider || '').trim().toLowerCase()) ? String(poolEmailApiProvider || '').trim().toLowerCase() : 'smsbower',
                 mother_batch_enable_mfa: Boolean(document.getElementById('mother_batch_enable_mfa')?.checked),
