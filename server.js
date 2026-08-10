@@ -7343,7 +7343,7 @@ const MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS = Math.max(
     10 * 60 * 1000,
     Math.min(3 * 60 * 60 * 1000, Number(process.env.MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS || 60 * 60 * 1000) || 60 * 60 * 1000)
 );
-const MOTHER_BATCH_REGISTER_PROXY_FAILURE_COOLDOWN_MINUTES = Math.max(1, Math.min(24 * 60, Number(process.env.MOTHER_BATCH_REGISTER_PROXY_FAILURE_COOLDOWN_MINUTES || 15) || 15));
+const MOTHER_BATCH_REGISTER_PROXY_FAILURE_COOLDOWN_MINUTES = Math.max(1, Math.min(24 * 60, Number(process.env.MOTHER_BATCH_REGISTER_PROXY_FAILURE_COOLDOWN_MINUTES || 5) || 5));
 const MOTHER_BATCH_REGISTER_PROXY_WAIT_MS = Math.max(0, Math.min(10 * 60 * 1000, Number(process.env.MOTHER_BATCH_REGISTER_PROXY_WAIT_MS || 60 * 1000) || 60 * 1000));
 const MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_ENABLED = !/^(0|false|off|no)$/i.test(String(process.env.MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_ENABLED || '1').trim());
 const MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_TIMEOUT_MS = Math.max(2000, Math.min(60000, Number(process.env.MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_TIMEOUT_MS || 12000) || 12000));
@@ -7352,9 +7352,10 @@ const MOTHER_BATCH_REGISTER_PROXY_IP_PROBE_URLS = String(process.env.MOTHER_BATC
     .map((value) => value.trim())
     .filter(Boolean)
     .slice(0, 8);
-// 注册代理出口 IP 冷却固定 2 分钟，并从“开始使用该出口 IP”时计时；
-// 释放 worker 时不再重新延长冷却，避免长流程结束后额外再等一轮。
-const MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS = 2 * 60 * 1000;
+// 注册代理出口 IP 只在“注册链路判定为代理/IP失败”时冷却。
+// 当前 SOCKS5 出口约 5 分钟自动轮换，因此失败出口 IP 冷却 5 分钟；
+// 正常使用/成功释放时不再进入冷却，只靠 activeExitIps 避免并发复用同一出口。
+const MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 
 function isMotherBatchRegisterDbTransientError(error) {
     const raw = String(error?.message || error || '').toLowerCase();
@@ -7720,6 +7721,27 @@ function getMotherBatchProxyExitIpMinCooldownMs(cooldownMap, now = Date.now()) {
         }
     }
     return min;
+}
+
+function cooldownMotherBatchProxyExitIpAfterFailure(proxyPick, cooldownMap, reason = '', now = Date.now()) {
+    const exitIpKey = normalizeMotherBatchProxyExitIp(proxyPick?.proxyExitIpKey || proxyPick?.proxyExitIp || '');
+    if (!exitIpKey || !cooldownMap || typeof cooldownMap.set !== 'function') {
+        return null;
+    }
+    const cooldownUntil = now + MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_FAILURE_COOLDOWN_MS;
+    const previousUntil = Number(cooldownMap.get(exitIpKey) || 0);
+    const finalUntil = Math.max(previousUntil, cooldownUntil);
+    cooldownMap.set(exitIpKey, finalUntil);
+    if (proxyPick && typeof proxyPick === 'object') {
+        proxyPick.proxyExitIpCooldownStartedAt = now;
+        proxyPick.proxyExitIpCooldownUntil = finalUntil;
+        proxyPick.proxyExitIpCooldownReason = String(reason || '').slice(0, 180);
+    }
+    return {
+        exitIpKey,
+        cooldownUntil: finalUntil,
+        cooldownMs: Math.max(0, finalUntil - now)
+    };
 }
 
 async function probeMotherBatchRegisterProxyExitIp(proxyValue) {
@@ -8258,8 +8280,8 @@ async function reserveMotherBatchRegisterProxyForSlot({
     let localExcludedKeys = new Set(baseExcludedKeys);
     const maxWaitMs = Math.max(
         MOTHER_BATCH_REGISTER_PROXY_WAIT_MS,
-        MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS > 0
-            ? MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS + 5000
+        MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_FAILURE_COOLDOWN_MS > 0
+            ? MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_FAILURE_COOLDOWN_MS + 5000
             : 0
     );
     while (true) {
@@ -8331,7 +8353,7 @@ async function reserveMotherBatchRegisterProxyForSlot({
                 const waitSeconds = Math.ceil((activeBy ? 3000 : cooldownMs) / 1000);
                 logTask(
                     task.jobKey,
-                    `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}注册代理出口 IP ${exitIpKey} ${activeBy ? '正在被其他 worker 使用' : `处于冷却中，剩余约 ${waitSeconds}s`}，已释放并优先切换其他代理：${pick.proxyResourceLabel || proxyKey || 'proxy'}。`,
+                    `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}注册代理出口 IP ${exitIpKey} ${activeBy ? '正在被其他 worker 使用' : `注册失败后冷却中，剩余约 ${waitSeconds}s`}，已释放并优先切换其他代理：${pick.proxyResourceLabel || proxyKey || 'proxy'}。`,
                     'warn'
                 );
                 if (pick.proxyPoolSize > 0 && localExcludedKeys.size >= Number(pick.proxyPoolSize || 0)) {
@@ -8340,7 +8362,7 @@ async function reserveMotherBatchRegisterProxyForSlot({
                             warnedExitIpWait = true;
                             logTask(
                                 task.jobKey,
-                                `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}注册代理池暂无可立即使用的出口 IP，等待使用中 IP 释放或 2 分钟冷却后继续。`,
+                                `${logPrefix ? `[${redactMotherBatchLog(logPrefix)}] ` : ''}注册代理池暂无可立即使用的出口 IP，等待使用中 IP 释放或失败出口 IP 5 分钟冷却后继续。`,
                                 'warn'
                             );
                         }
@@ -8364,15 +8386,7 @@ async function reserveMotherBatchRegisterProxyForSlot({
             pick.proxyProbeLatencyMs = probe.latencyMs;
             pick.proxyProbeUrl = probe.probedVia;
             if (exitIpKey) {
-                const cooldownStartedAt = Date.now();
-                const cooldownUntil = cooldownStartedAt + MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS;
                 proxyExitIpState?.activeExitIps?.set(exitIpKey, ownerKey);
-                proxyExitIpState?.cooldownExitIps?.set(
-                    exitIpKey,
-                    Math.max(Number(proxyExitIpState?.cooldownExitIps?.get(exitIpKey) || 0), cooldownUntil)
-                );
-                pick.proxyExitIpCooldownStartedAt = cooldownStartedAt;
-                pick.proxyExitIpCooldownUntil = cooldownUntil;
                 if (!proxyExitIpState?.usedExitIps?.has(exitIpKey)) {
                     proxyExitIpState?.usedExitIps?.set(exitIpKey, ownerKey);
                 }
@@ -8610,7 +8624,8 @@ async function startMotherBatchRegisterTask(options = {}) {
             pruneMotherBatchProxyExitIpCooldowns(coolingProxyExitIps);
             return coolingProxyExitIps.size;
         })(),
-        proxyExitIpCooldownMs: MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_COOLDOWN_MS,
+        proxyExitIpCooldownMs: MOTHER_BATCH_REGISTER_PROXY_EXIT_IP_FAILURE_COOLDOWN_MS,
+        proxyExitIpCooldownPolicy: 'failure_only_5m',
         maxProxyRetries: MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES,
         attemptCount,
         successCount,
@@ -8815,7 +8830,7 @@ async function startMotherBatchRegisterTask(options = {}) {
                             : (proxyPick.unavailableReason === 'active_exit_ip'
                                 ? '注册代理出口 IP 正在使用中'
                                 : (proxyPick.unavailableReason === 'cooling_exit_ip'
-                                    ? '注册代理出口 IP 仍在 2 分钟冷却中'
+                                    ? '注册代理出口 IP 注册失败后仍在 5 分钟冷却中'
                                 : (proxyPick.unavailableReason === 'probe_failed'
                                     ? '注册代理出口 IP 探测均失败'
                                     : `注册代理不可用：${proxyPick.unavailableReason || 'unknown'}`)));
@@ -8858,6 +8873,11 @@ async function startMotherBatchRegisterTask(options = {}) {
                                 'failure',
                                 String(error.message || error || '').slice(0, 180)
                             );
+                            const exitIpFailureCooldown = cooldownMotherBatchProxyExitIpAfterFailure(
+                                proxyPick,
+                                coolingProxyExitIps,
+                                String(error.message || error || '')
+                            );
                             unclaimProxyExitIp(proxyPick);
                             await releaseMotherBatchRegisterProxy(proxyPick);
                             const maxProxyTries = Math.max(1, Math.min(
@@ -8866,7 +8886,10 @@ async function startMotherBatchRegisterTask(options = {}) {
                             ));
                             if (!aborted && proxyTry < maxProxyTries && excludedProxyKeys.size < Number(proxyPick.proxyPoolSize || 0)) {
                                 proxyFailureRetryCount += 1;
-                                const switchMessage = `母号注册代理失效 W${workerIndex} ${slot.email}：已冷却当前代理，切换代理池未占用代理重新注册（${proxyTry}/${maxProxyTries - 1}）`;
+                                const cooledText = exitIpFailureCooldown?.exitIpKey
+                                    ? `已冷却失败出口 IP ${exitIpFailureCooldown.exitIpKey} 5 分钟`
+                                    : '已冷却当前代理 5 分钟';
+                                const switchMessage = `母号注册代理失效 W${workerIndex} ${slot.email}：${cooledText}，切换代理池未占用代理重新注册（${proxyTry}/${maxProxyTries - 1}）`;
                                 logTask(task.jobKey, `${switchMessage}；错误：${String(error.message || error || '').slice(0, 160)}`, 'warn');
                                 await updateProgress(switchMessage);
                                 continue;
@@ -9501,6 +9524,17 @@ async function startMfaPendingCompletionTask(options = {}) {
             await updateProgress(`待补 MFA 成功 ${pending.email}：已完成 MFA 和全新登录验登`);
         } catch (error) {
             lastError = error.message || String(error || '');
+            if (proxyPick && isMotherBatchRegisterProxyFailure(error)) {
+                const exitIpFailureCooldown = cooldownMotherBatchProxyExitIpAfterFailure(proxyPick, proxyState.coolingExitIps, lastError);
+                await recordMotherBatchRegisterProxyOutcome(proxyPick, 'failure', lastError.slice(0, 180));
+                if (exitIpFailureCooldown?.exitIpKey) {
+                    logTask(
+                        task.jobKey,
+                        `待补 MFA 代理/IP失败 W${workerIndex} ${pending.email}：已冷却失败出口 IP ${exitIpFailureCooldown.exitIpKey} 5 分钟；错误：${lastError.slice(0, 160)}`,
+                        'warn'
+                    );
+                }
+            }
             const partial = error.result || null;
             if (isMotherBatchRegisteredButUnverifiedResult(partial, pending.password, { enableMfa: true })) {
                 const finalPassword = String(partial.password || pending.password || '').trim();
@@ -9838,6 +9872,17 @@ async function startUnverifiedReverifyTask(options = {}) {
         } catch (error) {
             const initialError = redactMotherBatchLog(error.message || String(error || ''));
             lastError = initialError;
+            if (proxyPick && isMotherBatchRegisterProxyFailure(error)) {
+                const exitIpFailureCooldown = cooldownMotherBatchProxyExitIpAfterFailure(proxyPick, proxyState.coolingExitIps, initialError);
+                await recordMotherBatchRegisterProxyOutcome(proxyPick, 'failure', initialError.slice(0, 180));
+                if (exitIpFailureCooldown?.exitIpKey) {
+                    logTask(
+                        task.jobKey,
+                        `未验登补验登代理/IP失败 W${workerIndex} ${pending.email}：已冷却失败出口 IP ${exitIpFailureCooldown.exitIpKey} 5 分钟；错误：${initialError.slice(0, 160)}`,
+                        'warn'
+                    );
+                }
+            }
             if (isUnverifiedReverifyPasswordRejected(initialError)) {
                 const historicalCandidates = listUnverifiedReverifyHistoricalPasswordCandidates(pending.email, accountPassword, { limit: 3 });
                 if (historicalCandidates.length) {
