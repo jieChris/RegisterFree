@@ -129,8 +129,11 @@ function classifyPoolEmailFailureReason(input = {}) {
     if (/add_password_unconfirmed_after_timeout/.test(text)) {
         return makeReason('ADD_PASSWORD_UNCONFIRMED', 'Add-password state unconfirmed', '添加密码状态未确认');
     }
+    if (/(http 注册失败|submit_email|submit_otp|http_auth_otp_failed|邮箱提交失败|邮箱验证码提交失败).*?(rate_limit_exceeded|http\s*429|请求过多|too many requests)|(rate_limit_exceeded|http\s*429|请求过多|too many requests).*?(http 注册失败|submit_email|submit_otp|http_auth_otp_failed|邮箱提交失败|邮箱验证码提交失败)/.test(text)) {
+        return makeReason('OPENAI_AUTH_RATE_LIMIT', 'OpenAI auth/register rate limited', 'OpenAI 注册接口限流');
+    }
     if (/rate_limit_exceeded|http\s*429|请求过多|too many requests/.test(text)) {
-        return makeReason('EMAIL_API_RATE_LIMIT', 'Email API rate limited', '接码邮箱 API 限流');
+        return makeReason('EMAIL_API_RATE_LIMIT', 'Email API rate limited', '邮箱/取码接口限流');
     }
     if (/add_password_button_not_found|not_logged_in_on_security_page|security 页面可见文本未命中|security.*not found/.test(text)) {
         return makeReason('SECURITY_PAGE_UNAVAILABLE', 'Security page unavailable', '安全设置页不可用');
@@ -1257,6 +1260,8 @@ async function ensureLegacyColumns() {
             verify_locked_at TIMESTAMP NULL DEFAULT NULL,
             session_fetch_last_error TEXT NULL,
             session_fetch_last_attempt_at TIMESTAMP NULL DEFAULT NULL,
+            session_fetched TINYINT(1) NOT NULL DEFAULT 0,
+            session_fetched_at TIMESTAMP NULL DEFAULT NULL,
             is_active TINYINT(1) NOT NULL DEFAULT 1,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -1283,6 +1288,8 @@ async function ensureLegacyColumns() {
     await ensureColumn('sub_account_pool', 'sub2api_last_attempt_at', 'TIMESTAMP NULL DEFAULT NULL');
     await ensureColumn('sub_account_pool', 'session_fetch_last_error', 'TEXT NULL');
     await ensureColumn('sub_account_pool', 'session_fetch_last_attempt_at', 'TIMESTAMP NULL DEFAULT NULL');
+    await ensureColumn('sub_account_pool', 'session_fetched', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn('sub_account_pool', 'session_fetched_at', 'TIMESTAMP NULL DEFAULT NULL');
     await ensureColumn('sub_account_pool', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
     await ensureColumn('sub_account_pool', 'created_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP');
     await ensureColumn('sub_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
@@ -1290,6 +1297,7 @@ async function ensureLegacyColumns() {
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_source_active', ['source_pool_email_id', 'is_active']);
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_export', ['is_active', 'exported', 'id']);
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_sub2api', ['is_active', 'sub2api_submitted', 'id']);
+    await ensureIndex('sub_account_pool', 'idx_sub_account_pool_session_fetched', ['is_active', 'session_fetched', 'id']);
 
     await runExecute(
         `CREATE TABLE IF NOT EXISTS unverified_account_pool (
@@ -1651,6 +1659,22 @@ async function ensureLegacyColumns() {
     await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_export_session', ['is_active', 'exported_session', 'id']);
     await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_export_at', ['is_active', 'exported_at', 'id']);
     await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_fetched', ['is_active', 'fetched_at', 'id']);
+
+    await runExecute(
+        `UPDATE sub_account_pool sap
+            JOIN sub_account_session_pool sess
+              ON sess.is_active = 1
+             AND (
+                    sess.source_account_id = sap.id
+                 OR sess.source_pool_email_id = sap.source_pool_email_id
+                 OR LOWER(sess.email) = LOWER(sap.email)
+             )
+            SET sap.session_fetched = 1,
+                sap.session_fetched_at = COALESCE(sess.fetched_at, sap.session_fetched_at, CURRENT_TIMESTAMP),
+                sap.session_fetch_last_error = '',
+                sap.session_fetch_last_attempt_at = COALESCE(sap.session_fetch_last_attempt_at, sess.fetched_at, CURRENT_TIMESTAMP),
+                sap.updated_at = CURRENT_TIMESTAMP`
+    );
 
     await runExecute(
         `CREATE TABLE IF NOT EXISTS mother_account_pool (
@@ -2551,13 +2575,6 @@ async function getAdminData() {
                   AND (sub2_filter.source_pool_email_id = ${alias}.source_pool_email_id OR LOWER(sub2_filter.email) = LOWER(${alias}.email))
                 LIMIT 1
            )`;
-    const excludeSessionPoolSql = (alias) => `NOT EXISTS (
-               SELECT 1
-                 FROM sub_account_session_pool sess_filter
-                WHERE sess_filter.is_active = 1
-                  AND (sess_filter.source_pool_email_id = ${alias}.source_pool_email_id OR LOWER(sess_filter.email) = LOWER(${alias}.email))
-                LIMIT 1
-           )`;
     const [configRows, phoneRows, cardRows, logRows, statsRows, cdkStatsRows, accountPoolStatsRows] = await Promise.all([
         runQuery(
             `SELECT config_key, config_value
@@ -2615,33 +2632,27 @@ async function getAdminData() {
                 (SELECT COUNT(*)
                    FROM mother_account_pool ma
                   WHERE ma.is_active = 1
-                    AND ${excludeSub2PoolSql('ma')}
-                    AND ${excludeSessionPoolSql('ma')}) AS mother_account_total,
+                    AND ${excludeSub2PoolSql('ma')}) AS mother_account_total,
                 (SELECT COUNT(*)
                    FROM sub_account_pool sa
                   WHERE sa.is_active = 1
-                    AND ${excludeSub2PoolSql('sa')}
-                    AND ${excludeSessionPoolSql('sa')}) AS sub_account_total,
+                    AND ${excludeSub2PoolSql('sa')}) AS sub_account_total,
                 (SELECT COUNT(*)
                    FROM mfa_pending_account_pool mpa
                   WHERE mpa.is_active = 1
-                    AND ${excludeSub2PoolSql('mpa')}
-                    AND ${excludeSessionPoolSql('mpa')}) AS mfa_pending_account_total,
+                    AND ${excludeSub2PoolSql('mpa')}) AS mfa_pending_account_total,
                 (SELECT COUNT(*)
                    FROM register_only_account_pool ro
                   WHERE ro.is_active = 1
-                    AND ${excludeSub2PoolSql('ro')}
-                    AND ${excludeSessionPoolSql('ro')}) AS register_only_account_total,
+                    AND ${excludeSub2PoolSql('ro')}) AS register_only_account_total,
                 (SELECT COUNT(*)
                    FROM unverified_account_pool ua
                   WHERE ua.is_active = 1
-                    AND ${excludeSub2PoolSql('ua')}
-                    AND ${excludeSessionPoolSql('ua')}) AS unverified_account_total,
+                    AND ${excludeSub2PoolSql('ua')}) AS unverified_account_total,
                 (SELECT COUNT(*)
                    FROM unknown_account_pool uk
                   WHERE uk.is_active = 1
-                    AND ${excludeSub2PoolSql('uk')}
-                    AND ${excludeSessionPoolSql('uk')}) AS unknown_account_total,
+                    AND ${excludeSub2PoolSql('uk')}) AS unknown_account_total,
                 (SELECT COUNT(*)
                    FROM sub2_account_pool s2
                   WHERE s2.is_active = 1) AS sub2_account_total,
@@ -4803,13 +4814,6 @@ function buildPoolEmailListWhere(options = {}) {
                 WHERE sub2ap.is_active = 1
                   AND (sub2ap.source_pool_email_id = pe.id OR sub2ap.email = pe.email)
                 LIMIT 1
-           )`,
-        `NOT EXISTS (
-               SELECT 1
-                 FROM sub_account_session_pool sessap
-                WHERE sessap.is_active = 1
-                  AND (sessap.source_pool_email_id = pe.id OR sessap.email = pe.email)
-                LIMIT 1
            )`
     ];
     const params = [];
@@ -5885,13 +5889,6 @@ async function syncWeeklyMotherAccountsToMotherPool(filter = {}) {
               WHERE sub2_sync.is_active = 1
                 AND (sub2_sync.source_pool_email_id = pe.id OR sub2_sync.email = pe.email)
               LIMIT 1
-         )`,
-        `NOT EXISTS (
-             SELECT 1
-               FROM sub_account_session_pool sess_sync
-              WHERE sess_sync.is_active = 1
-                AND (sess_sync.source_pool_email_id = pe.id OR sess_sync.email = pe.email)
-              LIMIT 1
          )`
     ];
     const params = [];
@@ -5955,13 +5952,6 @@ async function syncMonthlyMotherAccountsToSubPool(filter = {}) {
               WHERE sub2_sync.is_active = 1
                 AND (sub2_sync.source_pool_email_id = pe.id OR sub2_sync.email = pe.email)
               LIMIT 1
-         )`,
-        `NOT EXISTS (
-             SELECT 1
-               FROM sub_account_session_pool sess_sync
-              WHERE sess_sync.is_active = 1
-                AND (sess_sync.source_pool_email_id = pe.id OR sess_sync.email = pe.email)
-              LIMIT 1
          )`
     ];
     const params = [];
@@ -5977,7 +5967,7 @@ async function syncMonthlyMotherAccountsToSubPool(filter = {}) {
         `INSERT INTO sub_account_pool (
              source_pool_email_id, email, password, mfa_link,
              usage_limit_type, usage_limit_marked, login_verified,
-             source_registered_at, is_active
+             source_registered_at, session_fetched, session_fetched_at, is_active
          )
          SELECT pe.id,
                 pe.email,
@@ -5987,6 +5977,19 @@ async function syncMonthlyMotherAccountsToSubPool(filter = {}) {
                 COALESCE(pe.codex_usage_limit_marked, 0),
                 COALESCE(pe.mother_login_verified, 0),
                 pe.mother_registered_at,
+                CASE WHEN EXISTS (
+                    SELECT 1
+                      FROM sub_account_session_pool sess_mark
+                     WHERE sess_mark.is_active = 1
+                       AND (sess_mark.source_pool_email_id = pe.id OR LOWER(sess_mark.email) = LOWER(pe.email))
+                     LIMIT 1
+                ) THEN 1 ELSE 0 END,
+                (
+                    SELECT MAX(sess_mark.fetched_at)
+                      FROM sub_account_session_pool sess_mark
+                     WHERE sess_mark.is_active = 1
+                       AND (sess_mark.source_pool_email_id = pe.id OR LOWER(sess_mark.email) = LOWER(pe.email))
+                ),
                 1
            FROM pool_emails pe
           WHERE ${where.join(' AND ')}
@@ -5998,6 +6001,8 @@ async function syncMonthlyMotherAccountsToSubPool(filter = {}) {
              usage_limit_marked = VALUES(usage_limit_marked),
              login_verified = VALUES(login_verified),
              source_registered_at = COALESCE(VALUES(source_registered_at), sub_account_pool.source_registered_at),
+             session_fetched = GREATEST(COALESCE(sub_account_pool.session_fetched, 0), VALUES(session_fetched)),
+             session_fetched_at = COALESCE(VALUES(session_fetched_at), sub_account_pool.session_fetched_at),
              is_active = 1,
              updated_at = CURRENT_TIMESTAMP`,
         params
@@ -6023,13 +6028,6 @@ async function syncUnverifiedMotherAccountsToUnverifiedPool(filter = {}) {
                FROM sub2_account_pool sub2_sync
               WHERE sub2_sync.is_active = 1
                 AND (sub2_sync.source_pool_email_id = pe.id OR sub2_sync.email = pe.email)
-              LIMIT 1
-         )`,
-        `NOT EXISTS (
-             SELECT 1
-               FROM sub_account_session_pool sess_sync
-              WHERE sess_sync.is_active = 1
-                AND (sess_sync.source_pool_email_id = pe.id OR sess_sync.email = pe.email)
               LIMIT 1
          )`
     ];
@@ -6094,13 +6092,6 @@ async function syncUnknownMotherAccountsToUnknownPool(filter = {}) {
                FROM sub2_account_pool sub2_sync
               WHERE sub2_sync.is_active = 1
                 AND (sub2_sync.source_pool_email_id = pe.id OR sub2_sync.email = pe.email)
-              LIMIT 1
-         )`,
-        `NOT EXISTS (
-             SELECT 1
-               FROM sub_account_session_pool sess_sync
-              WHERE sess_sync.is_active = 1
-                AND (sess_sync.source_pool_email_id = pe.id OR sess_sync.email = pe.email)
               LIMIT 1
          )`
     ];
@@ -6544,6 +6535,17 @@ function buildAccountPoolListWhere(alias, options = {}) {
     const hasSessionFetchColumns = options.hasSessionFetchColumns === true;
     const where = [`${a}.is_active = 1`];
     const params = [];
+    const sessionFetchedExistsSql = `EXISTS (
+                SELECT 1
+                  FROM sub_account_session_pool sess_marker
+                 WHERE sess_marker.is_active = 1
+                   AND (
+                        sess_marker.source_account_id = ${a}.id
+                        OR sess_marker.source_pool_email_id = ${a}.source_pool_email_id
+                        OR LOWER(sess_marker.email) = LOWER(${a}.email)
+                   )
+                 LIMIT 1
+            )`;
     if (normalized.keyword) {
         const like = `%${escapeSqlLike(normalized.keyword)}%`;
         const parts = [`${a}.email LIKE ?`, `CAST(${a}.id AS CHAR) = ?`, `CAST(${a}.source_pool_email_id AS CHAR) = ?`, `COALESCE(${a}.sub2api_account_id, '') LIKE ?`];
@@ -6565,6 +6567,15 @@ function buildAccountPoolListWhere(alias, options = {}) {
         case 'session_fetch_failed':
         case 'session_failed':
             where.push(hasSessionFetchColumns ? `LENGTH(TRIM(COALESCE(${a}.session_fetch_last_error, ''))) > 0` : '1 = 0');
+            break;
+        case 'session_fetched':
+        case 'session_fetch_success':
+        case 'session_ready':
+            where.push(hasSessionFetchColumns ? `(COALESCE(${a}.session_fetched, 0) = 1 OR ${sessionFetchedExistsSql})` : '1 = 0');
+            break;
+        case 'session_unfetched':
+        case 'session_not_fetched':
+            where.push(hasSessionFetchColumns ? `(COALESCE(${a}.session_fetched, 0) = 0 AND NOT ${sessionFetchedExistsSql})` : '1 = 0');
             break;
         case 'submit_failed':
         case 'failed':
@@ -6635,6 +6646,8 @@ function mapAccountPoolListRow(row = {}) {
         sub2api_last_attempt_at: row.sub2api_last_attempt_at,
         session_fetch_last_error: row.session_fetch_last_error || '',
         session_fetch_last_attempt_at: row.session_fetch_last_attempt_at,
+        session_fetched: Number(row.session_fetched || 0) === 1,
+        session_fetched_at: row.session_fetched_at,
         verify_status: row.verify_status || 'pending',
         verify_last_error: row.verify_last_error || '',
         verify_attempt_count: Number(row.verify_attempt_count || 0),
@@ -6670,14 +6683,31 @@ async function listAccountPoolRows(tableName, alias, options = {}) {
                   AND (sub2_filter.source_pool_email_id = ${alias}.source_pool_email_id OR sub2_filter.email = ${alias}.email)
                 LIMIT 1
            )`;
-    const excludeSession = `NOT EXISTS (
-               SELECT 1
-                 FROM sub_account_session_pool sess_filter
-                WHERE sess_filter.is_active = 1
-                  AND (sess_filter.source_pool_email_id = ${alias}.source_pool_email_id OR sess_filter.email = ${alias}.email)
-                LIMIT 1
-           )`;
-    const whereSql = `${query.whereSql}\n           AND ${excludeSub2}\n           AND ${excludeSession}`;
+    const sessionFetchedExistsSelect = hasSessionFetchColumns ? `EXISTS (
+                    SELECT 1
+                      FROM sub_account_session_pool sess_marker
+                     WHERE sess_marker.is_active = 1
+                       AND (
+                            sess_marker.source_account_id = ${alias}.id
+                            OR sess_marker.source_pool_email_id = ${alias}.source_pool_email_id
+                            OR LOWER(sess_marker.email) = LOWER(${alias}.email)
+                       )
+                     LIMIT 1
+                )` : '0';
+    const sessionFetchedAtSelect = hasSessionFetchColumns ? `COALESCE(
+                    ${alias}.session_fetched_at,
+                    (
+                        SELECT MAX(sess_marker.fetched_at)
+                          FROM sub_account_session_pool sess_marker
+                         WHERE sess_marker.is_active = 1
+                           AND (
+                                sess_marker.source_account_id = ${alias}.id
+                                OR sess_marker.source_pool_email_id = ${alias}.source_pool_email_id
+                                OR LOWER(sess_marker.email) = LOWER(${alias}.email)
+                           )
+                    )
+                )` : 'NULL';
+    const whereSql = `${query.whereSql}\n           AND ${excludeSub2}`;
     const rows = await runQuery(
         `SELECT ${alias}.id,
                 '' AS source_pool_type,
@@ -6699,6 +6729,8 @@ async function listAccountPoolRows(tableName, alias, options = {}) {
                 ${alias}.sub2api_last_attempt_at,
                 ${hasSessionFetchColumns ? `COALESCE(${alias}.session_fetch_last_error, '')` : `''`} AS session_fetch_last_error,
                 ${hasSessionFetchColumns ? `${alias}.session_fetch_last_attempt_at` : `NULL`} AS session_fetch_last_attempt_at,
+                ${hasSessionFetchColumns ? `CASE WHEN COALESCE(${alias}.session_fetched, 0) = 1 OR ${sessionFetchedExistsSelect} THEN 1 ELSE 0 END` : `0`} AS session_fetched,
+                ${sessionFetchedAtSelect} AS session_fetched_at,
                 ${hasVerifyColumns ? `COALESCE(${alias}.verify_status, 'pending')` : `'pending'`} AS verify_status,
                 ${hasVerifyColumns ? `COALESCE(${alias}.verify_last_error, '')` : `''`} AS verify_last_error,
                 ${hasVerifyColumns ? `COALESCE(${alias}.verify_attempt_count, 0)` : `0`} AS verify_attempt_count,
@@ -7810,18 +7842,39 @@ async function listSubAccountSessionFetchRows(ids = []) {
         return [];
     }
     const rows = await runQuery(
-        `SELECT id, source_pool_email_id, email, password, mfa_link,
-                usage_limit_type, usage_limit_marked, login_verified,
-                source_registered_at, exported, exported_at,
-                sub2api_submitted, sub2api_submitted_at, sub2api_account_id,
-                session_fetch_last_error, session_fetch_last_attempt_at
-           FROM sub_account_pool
-          WHERE is_active = 1
-            AND COALESCE(login_verified, 0) = 1
-            AND LENGTH(TRIM(COALESCE(password, ''))) > 0
-            AND LENGTH(TRIM(COALESCE(mfa_link, ''))) > 0
-            AND id IN (${normalizedIds.map(() => '?').join(', ')})
-          ORDER BY FIELD(id, ${normalizedIds.map(() => '?').join(', ')})`,
+        `SELECT sap.id, sap.source_pool_email_id, sap.email, sap.password, sap.mfa_link,
+                sap.usage_limit_type, sap.usage_limit_marked, sap.login_verified,
+                sap.source_registered_at, sap.exported, sap.exported_at,
+                sap.sub2api_submitted, sap.sub2api_submitted_at, sap.sub2api_account_id,
+                sap.session_fetch_last_error, sap.session_fetch_last_attempt_at,
+                COALESCE(
+                    (SELECT pe.password
+                       FROM pool_emails pe
+                      WHERE pe.id = sap.source_pool_email_id
+                      LIMIT 1),
+                    (SELECT pea.password
+                       FROM pool_email_archive pea
+                      WHERE pea.id = sap.source_pool_email_id
+                      LIMIT 1),
+                    (SELECT pe2.password
+                       FROM pool_emails pe2
+                      WHERE LOWER(pe2.email) = LOWER(sap.email)
+                      ORDER BY pe2.id DESC
+                      LIMIT 1),
+                    (SELECT pea2.password
+                       FROM pool_email_archive pea2
+                      WHERE LOWER(pea2.email) = LOWER(sap.email)
+                      ORDER BY pea2.id DESC
+                      LIMIT 1),
+                    ''
+                ) AS code_url
+           FROM sub_account_pool sap
+          WHERE sap.is_active = 1
+            AND COALESCE(sap.login_verified, 0) = 1
+            AND LENGTH(TRIM(COALESCE(sap.password, ''))) > 0
+            AND LENGTH(TRIM(COALESCE(sap.mfa_link, ''))) > 0
+            AND sap.id IN (${normalizedIds.map(() => '?').join(', ')})
+          ORDER BY FIELD(sap.id, ${normalizedIds.map(() => '?').join(', ')})`,
         [...normalizedIds, ...normalizedIds]
     );
     return rows.map((row) => ({
@@ -7829,6 +7882,7 @@ async function listSubAccountSessionFetchRows(ids = []) {
         sourcePoolEmailId: row.source_pool_email_id || null,
         email: row.email || '',
         password: row.password || '',
+        codeUrl: row.code_url || '',
         mfaLink: row.mfa_link || '',
         usageLimitType: row.usage_limit_type || '',
         usageLimitMarked: Number(row.usage_limit_marked || 0) === 1,
@@ -7963,7 +8017,8 @@ async function moveSubAccountToSessionPool(id, result = {}) {
         );
         const updateResult = await runExecute(
             `UPDATE sub_account_pool
-                SET is_active = 0,
+                SET session_fetched = 1,
+                    session_fetched_at = CURRENT_TIMESTAMP,
                     session_fetch_last_error = '',
                     session_fetch_last_attempt_at = CURRENT_TIMESTAMP,
                     updated_at = CURRENT_TIMESTAMP
@@ -8221,7 +8276,7 @@ async function deleteSubAccountSessions(ids = []) {
         return { requested: 0, matched: 0, deleted: 0 };
     }
     const rows = await runQuery(
-        `SELECT id
+        `SELECT id, source_account_id, source_pool_email_id, email
            FROM sub_account_session_pool
           WHERE is_active = 1
             AND id IN (${normalizedIds.map(() => '?').join(', ')})`,
@@ -8238,6 +8293,53 @@ async function deleteSubAccountSessions(ids = []) {
           WHERE id IN (${rowIds.map(() => '?').join(', ')})`,
         rowIds
     );
+    const sourceIds = Array.from(new Set(rows.map((row) => Number(row.source_account_id || 0)).filter((value) => Number.isInteger(value) && value > 0)));
+    const sourcePoolIds = Array.from(new Set(rows.map((row) => Number(row.source_pool_email_id || 0)).filter((value) => Number.isInteger(value) && value > 0)));
+    const emails = Array.from(new Set(rows.map((row) => String(row.email || '').trim().toLowerCase()).filter((value) => value.includes('@'))));
+    const sourceWhere = [];
+    const sourceParams = [];
+    if (sourceIds.length) {
+        sourceWhere.push(`id IN (${sourceIds.map(() => '?').join(', ')})`);
+        sourceParams.push(...sourceIds);
+    }
+    if (sourcePoolIds.length) {
+        sourceWhere.push(`source_pool_email_id IN (${sourcePoolIds.map(() => '?').join(', ')})`);
+        sourceParams.push(...sourcePoolIds);
+    }
+    if (emails.length) {
+        sourceWhere.push(`LOWER(email) IN (${emails.map(() => '?').join(', ')})`);
+        sourceParams.push(...emails);
+    }
+    if (sourceWhere.length) {
+        await runExecute(
+            `UPDATE sub_account_pool sap
+                SET session_fetched = CASE
+                        WHEN EXISTS (
+                            SELECT 1
+                              FROM sub_account_session_pool sess_left
+                             WHERE sess_left.is_active = 1
+                               AND (
+                                    sess_left.source_account_id = sap.id
+                                    OR sess_left.source_pool_email_id = sap.source_pool_email_id
+                                    OR LOWER(sess_left.email) = LOWER(sap.email)
+                               )
+                             LIMIT 1
+                        ) THEN 1 ELSE 0 END,
+                    session_fetched_at = (
+                        SELECT MAX(sess_left.fetched_at)
+                          FROM sub_account_session_pool sess_left
+                         WHERE sess_left.is_active = 1
+                           AND (
+                                sess_left.source_account_id = sap.id
+                                OR sess_left.source_pool_email_id = sap.source_pool_email_id
+                                OR LOWER(sess_left.email) = LOWER(sap.email)
+                           )
+                    ),
+                    updated_at = CURRENT_TIMESTAMP
+              WHERE ${sourceWhere.map((part) => `(${part})`).join(' OR ')}`,
+            sourceParams
+        );
+    }
     return { requested: normalizedIds.length, matched: rowIds.length, deleted: Number(result?.affectedRows || 0) };
 }
 

@@ -6182,6 +6182,14 @@ function getSubAccountSessionFetchStorageStatePath(email) {
     return path.join(dir, `${sanitizeSessionArtifactFileName(safeEmail)}.json`);
 }
 
+function getSubAccountSessionFetchTracePath(email) {
+    const safeEmail = String(email || '').trim();
+    if (!safeEmail) return '';
+    const dir = path.join(__dirname, 'logs', 'sub_account_session_fetch', 'trace');
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, `${sanitizeSessionArtifactFileName(safeEmail)}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.jsonl`);
+}
+
 function normalizeSub2ApiOAuthSubmitMode(value) {
     const raw = String(value || '').trim().toLowerCase();
     if (['browser', 'playwright', 'chromium'].includes(raw)) return 'browser';
@@ -7402,19 +7410,52 @@ function isMotherBatchRegisterAddPasswordUnconfirmedFailure(error) {
     return text.includes('add_password_unconfirmed_after_timeout');
 }
 
-function isMotherBatchRegisterEmailApiRateLimitFailure(error) {
-    const raw = String(error?.message || error || '');
+function hasMotherBatchRegisterRateLimitMarker(text) {
+    return text.includes('rate_limit_exceeded')
+        || text.includes('http 429')
+        || text.includes('status\":429')
+        || text.includes('status\": 429')
+        || text.includes('请求过多')
+        || text.includes('too many requests');
+}
+
+function isMotherBatchOpenAiRegisterRateLimitFailure(error) {
+    const raw = motherBatchRegisterFailureTextForClassification(error);
     const text = raw.toLowerCase();
-    if (!text) {
+    if (!text || !hasMotherBatchRegisterRateLimitMarker(text)) {
         return false;
     }
-    return text.includes('http_auth_otp_failed')
-        && (
-            text.includes('rate_limit_exceeded')
-            || text.includes('http 429')
-            || text.includes('请求过多')
-            || text.includes('too many requests')
-        );
+    return text.includes('http 注册失败')
+        || text.includes('chatgpt http')
+        || text.includes('openai')
+        || text.includes('auth0')
+        || text.includes('submit_email')
+        || text.includes('submit_otp')
+        || text.includes('submit_password_before_email_otp')
+        || text.includes('http_auth_otp_failed')
+        || text.includes('邮箱提交失败')
+        || text.includes('邮箱验证码提交失败');
+}
+
+function isMotherBatchRegisterEmailApiRateLimitFailure(error) {
+    const raw = motherBatchRegisterFailureTextForClassification(error);
+    const text = raw.toLowerCase();
+    if (!text || !hasMotherBatchRegisterRateLimitMarker(text)) {
+        return false;
+    }
+    if (isMotherBatchOpenAiRegisterRateLimitFailure(error)) {
+        return false;
+    }
+    return text.includes('email api')
+        || text.includes('邮箱api')
+        || text.includes('邮箱 api')
+        || text.includes('接码邮箱 api')
+        || text.includes('smsbower')
+        || text.includes('gmailnator')
+        || text.includes('mail_gateway')
+        || text.includes('封装api')
+        || text.includes('取码接口')
+        || text.includes('收信接口');
 }
 
 function motherBatchRegisterFailureTextForClassification(error) {
@@ -7432,6 +7473,14 @@ function motherBatchRegisterFailureTextForClassification(error) {
         );
         parts.push(
             String(result.error || ''),
+            String(result.errorCode || result.error_code || ''),
+            String(result.stage || ''),
+            String(result.message || ''),
+            result.details && typeof result.details === 'object' ? JSON.stringify({
+                status: result.details.status,
+                errorCode: result.details.errorCode || result.details.error_code || '',
+                stage: result.details.stage || ''
+            }) : '',
             !registrationAlreadyCompleted ? String(result.failureCategory || '') : '',
             (!registrationAlreadyCompleted && result.registerFailureCfBlocked) ? 'register_failure_screenshot_cf_blocked' : '',
             String(result.partialSuccessCode || ''),
@@ -7484,6 +7533,9 @@ function isMotherBatchRegisterProxyFailure(error) {
     // 否则会用同一 SMSBower mailId 重新 HTTP 注册，快速耗尽验证码次数。
     if (isMotherBatchRegisterAddPasswordUnconfirmedFailure(error)) {
         return false;
+    }
+    if (isMotherBatchOpenAiRegisterRateLimitFailure(error)) {
+        return true;
     }
     if (
         isMotherBatchRegisterEmailOtpNoCodeFailure(error)
@@ -9113,13 +9165,13 @@ async function startMotherBatchRegisterTask(options = {}) {
                     recordMotherBatchOutcome('email_api_rate_limited', { email: slot.email, detail: 'email_api_429' });
                     skippedIds.add(Number(slot.id));
                     await store.releasePoolEmailReservation(slot.id).catch(() => { });
-                    const rateLimitText = `，接码邮箱 API 429/请求过多，已跳过本邮箱并等待全局取码节流，不计入邮箱注册失败/连续失败（当前连续失败 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES}）`;
+                    const rateLimitText = `，真实邮箱/取码接口 429/请求过多，已跳过本邮箱并等待全局取码节流，不计入邮箱注册失败/连续失败（当前连续失败 ${consecutiveFailureCount}/${MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES}）`;
                     logTask(
                         task.jobKey,
-                        `母号注册接码限流 W${workerIndex} ${slot.email}: ${lastError}${rateLimitText}`,
+                        `母号注册取码接口限流 W${workerIndex} ${slot.email}: ${lastError}${rateLimitText}`,
                         'warn'
                     );
-                    await updateProgress(`母号注册接码限流 ${slot.email}: ${lastError}${rateLimitText}`);
+                    await updateProgress(`母号注册取码接口限流 ${slot.email}: ${lastError}${rateLimitText}`);
                     if (mode !== 'continuous' && attemptCount >= maxAttempts) {
                         noMoreSlots = true;
                     }
@@ -11110,6 +11162,137 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
 }
 
 
+function runSubAccountSessionFetchHttpChild(flowConfig = {}) {
+    return new Promise((resolve, reject) => {
+        const scriptPath = path.join(__dirname, 'chatgpt_http_session_fetch.py');
+        const runDir = path.join(__dirname, 'logs', 'sub_account_session_fetch');
+        fs.mkdirSync(runDir, { recursive: true });
+        const fileName = `http_session_flow_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.json`;
+        const resultFileName = `http_session_result_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.json`;
+        const configPath = path.join(runDir, fileName);
+        const resultPath = flowConfig.resultPath || path.join(runDir, resultFileName);
+        const toolRoot = String(flowConfig.toolRoot || process.env.SUB_ACCOUNT_SESSION_FETCH_HTTP_TOOL_ROOT || process.env.HTTP_REGISTER_TOOL_ROOT || path.join(__dirname, 'docker', 'http_auth_tool')).trim();
+        const configPayload = {
+            ...flowConfig,
+            mode: 'http_session_fetch',
+            toolRoot,
+            resultPath
+        };
+        fs.writeFileSync(configPath, JSON.stringify(configPayload, null, 2), 'utf8');
+        const pythonBin = process.env.PYTHON_BIN || process.env.PYTHON || 'python3';
+        const child = spawn(pythonBin, [scriptPath, '--config', configPath], {
+            cwd: __dirname,
+            env: {
+                ...process.env,
+                PYTHONUTF8: '1',
+                PYTHONIOENCODING: 'utf-8',
+                LANG: process.env.LANG || 'C.UTF-8',
+                HTTP_REGISTER_TOOL_ROOT: toolRoot,
+                AIO_API_PROXY: String(flowConfig.proxy || '').trim() || 'direct',
+                AIO_CODEX_OAUTH_HTTP_FINGERPRINT_FLOW: String(flowConfig.fingerprintFlow || flowConfig.fingerprint?.flowName || '').trim(),
+                AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK: '0',
+                AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE: process.env.AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE || 'chrome136'
+            },
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+        activeProcesses.add(child);
+        let settled = false;
+        let output = '';
+        let stdoutBuffer = '';
+        let stderrBuffer = '';
+        let resultPayload = null;
+        let errorMessage = '';
+        let timedOut = false;
+        const timeoutMs = Math.max(60000, Number(flowConfig.timeoutMs || 8 * 60 * 1000) || 8 * 60 * 1000);
+        const marker = '__CHATGPT_HTTP_SESSION_FETCH_RESULT__';
+        const appendOutput = (text) => {
+            output += String(text || '');
+            if (output.length > 30000) {
+                output = output.slice(-30000);
+            }
+        };
+        const killChildTree = (signal = 'SIGTERM') => {
+            const pid = Number(child.pid || 0);
+            if (pid > 0) {
+                try {
+                    execFileSync('sh', ['-lc', `pkill -${signal.replace(/^SIG/, '')} -P ${pid} 2>/dev/null || true`], { stdio: 'ignore' });
+                } catch (_) { }
+            }
+            try { child.kill(signal); } catch (_) { }
+        };
+        const timer = setTimeout(() => {
+            if (settled) return;
+            timedOut = true;
+            errorMessage = 'Session/AT HTTP 子进程超时';
+            killChildTree('SIGTERM');
+            setTimeout(() => killChildTree('SIGKILL'), 10000).unref?.();
+        }, timeoutMs + 30000);
+        timer.unref?.();
+        const handleLine = (line) => {
+            const raw = String(line || '').trimEnd();
+            if (!raw) return;
+            if (raw.startsWith(marker)) {
+                try {
+                    resultPayload = JSON.parse(raw.slice(marker.length));
+                    if (resultPayload && resultPayload.success === false) {
+                        errorMessage = String(resultPayload.message || resultPayload.error || '').trim();
+                    }
+                } catch (error) {
+                    errorMessage = `Session/AT HTTP 结果解析失败: ${error.message}`;
+                }
+                return;
+            }
+            appendOutput(`${raw}\n`);
+        };
+        const consume = (chunk, source) => {
+            if (source === 'stderr') {
+                stderrBuffer += String(chunk || '');
+                const lines = stderrBuffer.split(/\r?\n/);
+                stderrBuffer = lines.pop() || '';
+                lines.forEach(handleLine);
+                return;
+            }
+            stdoutBuffer += String(chunk || '');
+            const lines = stdoutBuffer.split(/\r?\n/);
+            stdoutBuffer = lines.pop() || '';
+            lines.forEach(handleLine);
+        };
+        const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            activeProcesses.delete(child);
+            try { fs.unlinkSync(configPath); } catch (_) { }
+            fn(value);
+        };
+        child.stdout?.on('data', (chunk) => consume(chunk, 'stdout'));
+        child.stderr?.on('data', (chunk) => consume(chunk, 'stderr'));
+        child.on('error', (error) => {
+            errorMessage = error.message || String(error || '');
+        });
+        child.on('close', (code, signal) => {
+            if (stdoutBuffer) handleLine(stdoutBuffer);
+            if (stderrBuffer) handleLine(stderrBuffer);
+            if (!resultPayload) {
+                try {
+                    if (fs.existsSync(resultPath)) {
+                        resultPayload = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+                    }
+                } catch (_) { }
+            }
+            if (code === 0 && resultPayload?.success && resultPayload?.accessToken) {
+                finish(resolve, { result: resultPayload, output, resultPath });
+                return;
+            }
+            const detail = timedOut
+                ? 'Session/AT HTTP 子进程超时'
+                : (errorMessage || resultPayload?.message || resultPayload?.error || output.split(/\r?\n/).filter(Boolean).slice(-4).join(' | ') || `exit=${code} signal=${signal || ''}`);
+            finish(reject, new Error(redactTigerSmsSecret(redactMotherBatchLog(detail))));
+        });
+    });
+}
+
+
 async function loadSubAccountSessionFetchRuntimeConfig(reqBody = {}) {
     const tigerConfig = await getStoredTigerSmsConfig();
     const oauthTimeoutMs = Math.max(60000, Number(reqBody?.timeoutMs || reqBody?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000);
@@ -11133,35 +11316,31 @@ async function fetchOneSubAccountSession(row, context = {}) {
     if (!row || !row.email) {
         throw new Error('账号行为空，无法取 Session/AT');
     }
-    const tigerConfig = context.tigerConfig || {};
     const oauthProxy = await getSub2ApiOAuthSubmitProxy(context.usedProxyKeys || new Set());
     const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
     const sessionArtifactPath = getSubAccountSessionFetchArtifactPath(row.email);
     const storageStatePath = getSubAccountSessionFetchStorageStatePath(row.email) || getSub2ApiOAuthStorageStatePath(row.email);
+    const tracePath = getSubAccountSessionFetchTracePath(row.email);
     const flowConfig = {
-        mode: 'session_fetch',
+        mode: 'http_session_fetch',
         email: row.email,
         password: row.password,
         mfaLink: row.mfaLink,
         mfaSecret: row.mfaLink,
+        codeUrl: row.codeUrl || row.code_url || '',
         storageStatePath,
         sessionArtifactPath,
+        tracePath,
         proxy: oauthProxy.proxy,
         proxySourceKey: oauthProxy.sourceKey,
         proxyReusedInBatch: oauthProxy.reused,
         fingerprint: oauthFingerprint,
         fingerprintFlow: oauthFingerprint.flowName,
-        tiger: {
-            apiKey: tigerConfig.apiKey || '',
-            baseUrl: tigerConfig.baseUrl || DEFAULT_TIGER_SMS_BASE_URL,
-            serviceCode: tigerConfig.serviceCode || '',
-            country: tigerConfig.country || '6',
-            maxPrice: tigerConfig.maxPrice || ''
-        },
         timeoutMs: context.oauthTimeoutMs,
-        headful: context.oauthHeadful
+        otpTimeoutSeconds: context.otpTimeoutSeconds || 180,
+        otpIntervalSeconds: context.otpIntervalSeconds || 2
     };
-    const childResult = await runSub2ApiOAuthBrowserChild(flowConfig);
+    const childResult = await runSubAccountSessionFetchHttpChild(flowConfig);
     const result = childResult.result || {};
     let sessionData = result.sessionData || result.session || null;
     if (!sessionData && result.sessionArtifactPath) {
@@ -11286,8 +11465,8 @@ async function startSubAccountSessionFetchTask({ ids = [], rows = [], reqBody = 
 
     (async () => {
         try {
-            logTask(task.jobKey, `Session/AT 获取任务启动：月限账号 ${targetCount} 个，每个账号独立指纹/代理会话`);
-            await updateProgress(`Session/AT 获取任务已启动：月限账号 ${targetCount} 个`, 1, 'running');
+            logTask(task.jobKey, `Session/AT 获取任务启动：月限账号 ${targetCount} 个，每个账号使用纯 HTTP 登录工具 + 独立代理会话`);
+            await updateProgress(`Session/AT 获取任务已启动：月限账号 ${targetCount} 个（纯 HTTP 登录）`, 1, 'running');
             for (const row of rows) {
                 if (aborted) break;
                 activeCount = 1;

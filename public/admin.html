@@ -4075,7 +4075,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         <div id="sub_account_pool" class="page-view">
             <div class="page-header">
                 <h1>月限号池</h1>
-                <p>这里独立存放注册链路里判定为「月限（monthly）」的账号；提交 Sub2API 成功后会移入独立 Sub2号池，本页不再保留。</p>
+                <p>这里独立存放注册链路里判定为「月限（monthly）」的账号；提交 Sub2API 成功后会移入独立 Sub2号池；获取 Session/AT 后本页仍保留并标记已获取，可后续重新获取。</p>
             </div>
             <div class="panel" style="margin-bottom: 24px;">
                 <div class="panel-header">
@@ -4109,7 +4109,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     <h2 class="panel-title">取 Session + AccessToken</h2>
                 </div>
                 <div class="batch-actions" style="gap:12px; align-items:center; margin-top: 14px;">
-                    <span class="status-badge" style="background:rgba(34,197,94,0.16);color:#86efac;" title="成功后账号会从月限号池移入 Session/AT池，并保留账号与 Session/AT 的一一对应关系">成功后移入 Session/AT池</span>
+                    <span class="status-badge" style="background:rgba(34,197,94,0.16);color:#86efac;" title="成功后账号仍保留在月限号池，只在本页标记已获取，并同步/更新 Session/AT池记录">成功后保留月限并标记</span>
                     <button type="button" class="btn btn-secondary" onclick="switchPage('sub_account_session_pool')">
                         <i data-lucide="key-round"></i>
                         打开 Session/AT池
@@ -4124,7 +4124,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </button>
                 </div>
                 <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">
-                    流程：用月限账号邮箱/密码/MFA 登录 ChatGPT → 如要求手机号验证则调用 Tiger SMS → 读取 /api/auth/session 并抽取 access token。每个账号都会独立指纹和代理会话。
+                    流程：用月限账号邮箱/密码/MFA 登录 ChatGPT → 读取 /api/auth/session 并抽取 access token。成功后账号仍留在月限号池，Session/AT池保存最新结果；后续可再次勾选同一账号重新获取。
                 </p>
             </div>
             <div class="panel">
@@ -4147,6 +4147,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                                 <option value="ready">可提交</option>
                                 <option value="submit_failed">提交失败</option>
                                 <option value="session_fetch_failed">取 Session 失败</option>
+                                <option value="session_fetched">已获取 Session</option>
+                                <option value="session_unfetched">未获取 Session</option>
                                 <option value="exported">已导出</option>
                                 <option value="unexported">未导出</option>
                             </select>
@@ -9199,7 +9201,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
             const active = Number(stats.active ?? summary.activeCount ?? 0) || 0;
             const elapsedSeconds = Number(stats.elapsedSeconds || 0) || 0;
             const parts = [
-                '目标 Session/AT池',
+                '目标账号',
                 target ? `进度 ${formatMotherBatchStatInteger(completed)}/${formatMotherBatchStatInteger(target)}` : `已完成 ${formatMotherBatchStatInteger(completed)}`,
                 `已尝试 ${formatMotherBatchStatInteger(attempted)}`,
                 `成功 ${formatMotherBatchStatInteger(success)}`,
@@ -9677,6 +9679,14 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
         function renderSubAccountSessionFetchBadge(row = {}) {
             const error = String(row.session_fetch_last_error || '').trim();
             const attemptAt = row.session_fetch_last_attempt_at ? String(row.session_fetch_last_attempt_at).replace('T', ' ').slice(0, 19) : '-';
+            const fetched = Boolean(row.session_fetched);
+            const fetchedAt = row.session_fetched_at ? String(row.session_fetched_at).replace('T', ' ').slice(0, 19) : '-';
+            if (fetched) {
+                const retryError = error
+                    ? `<div style="margin-top:4px;font-size:12px;color:#fbbf24;line-height:1.35;" title="${escapeHtml(error)}">最近重取失败：${escapeHtml(error.slice(0, 70))}${error.length > 70 ? '…' : ''}</div>`
+                    : '';
+                return `<span class="status-badge status-success" title="获取时间：${escapeHtml(fetchedAt)}">已获取</span><div style="margin-top:4px;font-size:12px;color:var(--text-dim);">获取时间：${escapeHtml(fetchedAt)}</div>${retryError}<div style="margin-top:4px;font-size:12px;color:var(--text-dim);">最近尝试：${escapeHtml(attemptAt)}</div>`;
+            }
             if (error) {
                 return `<span class="status-badge status-failed" title="${escapeHtml(error)}">取 Session 失败</span><div style="margin-top:4px;font-size:12px;color:#fca5a5;line-height:1.35;" title="${escapeHtml(error)}">${escapeHtml(error.slice(0, 70))}${error.length > 70 ? '…' : ''}</div><div style="margin-top:4px;font-size:12px;color:var(--text-dim);">最近尝试：${escapeHtml(attemptAt)}</div>`;
             }
@@ -11130,7 +11140,7 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                 showMessage('请先勾选要删除的 Session/AT 记录', 'warning');
                 return;
             }
-            const ok = await showAdminConfirm(`确定删除选中的 ${selectedIds.length} 条 Session/AT 记录吗？删除后不会自动放回月限号池。`, '删除 Session/AT 记录');
+            const ok = await showAdminConfirm(`确定删除选中的 ${selectedIds.length} 条 Session/AT 记录吗？月限号池账号不会删除，只会清除已获取标记。`, '删除 Session/AT 记录');
             if (!ok) return;
             const originalHTML = btn ? btn.innerHTML : '';
             if (btn) {

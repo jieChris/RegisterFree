@@ -4,6 +4,8 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const net = require('net');
+const { spawn } = require('child_process');
 const { chromium } = require('playwright-extra');
 const stealth = require('puppeteer-extra-plugin-stealth')();
 const {
@@ -64,6 +66,136 @@ function log(message, cfg = {}) {
     console.log(line);
     if (process.send) {
         process.send({ type: 'status', message: line });
+    }
+}
+
+
+function isAuthenticatedSocksProxy(proxyValue) {
+    const raw = String(proxyValue || '').trim();
+    if (!raw || raw.toLowerCase() === 'direct') return false;
+    try {
+        const parsed = new URL(raw);
+        const protocol = String(parsed.protocol || '').replace(/:$/, '').toLowerCase();
+        return ['socks', 'socks5', 'socks5h'].includes(protocol) && Boolean(parsed.username || parsed.password);
+    } catch (_) {
+        return false;
+    }
+}
+
+function findFreeLocalPort() {
+    return new Promise((resolve, reject) => {
+        const server = net.createServer();
+        server.unref();
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+            const address = server.address();
+            const port = Number(address && typeof address === 'object' ? address.port : 0);
+            server.close((error) => {
+                if (error) reject(error);
+                else if (port > 0) resolve(port);
+                else reject(new Error('未能分配本地代理端口'));
+            });
+        });
+    });
+}
+
+function waitTcpPort(host, port, timeoutMs = 8000) {
+    const deadline = Date.now() + Math.max(500, Number(timeoutMs) || 8000);
+    return new Promise((resolve) => {
+        const attempt = () => {
+            const socket = net.createConnection({ host, port, timeout: 500 });
+            let done = false;
+            const finish = (ok) => {
+                if (done) return;
+                done = true;
+                socket.destroy();
+                if (ok) return resolve(true);
+                if (Date.now() >= deadline) return resolve(false);
+                setTimeout(attempt, 120);
+            };
+            socket.once('connect', () => finish(true));
+            socket.once('timeout', () => finish(false));
+            socket.once('error', () => finish(false));
+        };
+        attempt();
+    });
+}
+
+function tailText(filePath, limit = 1600) {
+    try {
+        const text = fs.readFileSync(filePath, 'utf8');
+        return text.slice(-Math.max(200, Number(limit) || 1600));
+    } catch (_) {
+        return '';
+    }
+}
+
+async function startBrowserProxyBridgeIfNeeded(cfg = {}, rawProxy = '', label = 'Browser') {
+    const upstream = String(rawProxy || '').trim();
+    if (!isAuthenticatedSocksProxy(upstream)) {
+        return null;
+    }
+    const script = path.join(__dirname, 'cliproxy-chain.js');
+    if (!fs.existsSync(script)) {
+        throw new Error('PROXY_BRIDGE_UNAVAILABLE cliproxy-chain.js not found');
+    }
+    const port = await findFreeLocalPort();
+    const email = sanitizeSessionArtifactName(cfg.email || 'account');
+    const flow = sanitizeSessionArtifactName(String(cfg.mode || cfg.flowType || cfg.flow_type || label || 'browser'));
+    const stamp = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const logDir = path.join(__dirname, 'logs', 'proxy_bridge');
+    fs.mkdirSync(logDir, { recursive: true });
+    const logPath = path.join(logDir, `${flow}-${email}-${stamp}.log`);
+    const out = fs.openSync(logPath, 'a');
+    const env = {
+        ...process.env,
+        CLIPROXY_CHAIN_HOST: '127.0.0.1',
+        CLIPROXY_CHAIN_PORT: String(port),
+        CLIPROXY_UPSTREAM_PROXY: upstream,
+        CLIPROXY_PRE_PROXY_URL: 'direct',
+        CLIPROXY_CONNECT_RETRIES: process.env.CLIPROXY_CONNECT_RETRIES || '3'
+    };
+    const child = spawn(process.execPath, [script], {
+        cwd: __dirname,
+        env,
+        stdio: ['ignore', out, out],
+        detached: false
+    });
+    const bridge = {
+        child,
+        fd: out,
+        port,
+        localProxy: `http://127.0.0.1:${port}`,
+        logPath,
+        upstream
+    };
+    const ready = await waitTcpPort('127.0.0.1', port, 8000);
+    if (!ready || child.exitCode != null) {
+        await stopBrowserProxyBridge(bridge);
+        throw new Error(`PROXY_BRIDGE_START_FAILED port=${port} code=${child.exitCode ?? ''} log=${redact(tailText(logPath), cfg)}`);
+    }
+    log(`当前浏览器代理：认证 SOCKS 上游已封装为本地 HTTP bridge ${bridge.localProxy}，本账号全链路复用同一上游。`, cfg);
+    return bridge;
+}
+
+async function stopBrowserProxyBridge(bridge) {
+    if (!bridge) return;
+    const child = bridge.child;
+    if (child && child.exitCode == null && !child.killed) {
+        try { child.kill('SIGTERM'); } catch (_) { }
+        await new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                try { child.kill('SIGKILL'); } catch (_) { }
+                resolve();
+            }, 2500);
+            child.once('exit', () => {
+                clearTimeout(timer);
+                resolve();
+            });
+        });
+    }
+    if (bridge.fd != null) {
+        try { fs.closeSync(bridge.fd); } catch (_) { }
     }
 }
 
@@ -530,13 +662,16 @@ async function runChatGptSessionFetchBrowserFlow(cfg = {}) {
     const timeoutMs = Math.max(60000, Number(cfg.timeoutMs || 5 * 60 * 1000) || 5 * 60 * 1000);
     const deadline = Date.now() + timeoutMs;
     let browser;
+    let proxyBridge = null;
 
     const launchOptions = {
         headless: String(cfg.headful ?? process.env.HEADFUL ?? '').trim() !== '1'
     };
     const chromiumChannel = String(cfg.chromiumChannel || cfg.chromium_channel || process.env.CHROMIUM_CHANNEL || '').trim();
     if (chromiumChannel) launchOptions.channel = chromiumChannel;
-    const proxy = parseProxyUrl(cfg.proxy || cfg.proxyUrl || process.env.SUB_SESSION_FETCH_PROXY || process.env.SUB2API_OAUTH_PROXY || process.env.PROXY || '');
+    const rawProxy = String(cfg.proxy || cfg.proxyUrl || process.env.SUB_SESSION_FETCH_PROXY || process.env.SUB2API_OAUTH_PROXY || process.env.PROXY || '').trim();
+    proxyBridge = await startBrowserProxyBridgeIfNeeded(cfg, rawProxy, 'Session');
+    const proxy = parseProxyUrl(proxyBridge?.localProxy || rawProxy);
     if (proxy) launchOptions.proxy = proxy;
     const isolationDir = String(cfg.isolationDir || '').trim();
     if (isolationDir) {
@@ -662,6 +797,7 @@ async function runChatGptSessionFetchBrowserFlow(cfg = {}) {
         throw new Error(`取 Session 浏览器流程超时，最后页面: ${String(lastBodyText || '').slice(0, 260)} ${sessionHint}`.trim());
     } finally {
         if (browser) await browser.close().catch(() => { });
+        await stopBrowserProxyBridge(proxyBridge).catch(() => { });
     }
 }
 
@@ -677,6 +813,7 @@ async function runSub2apiOAuthBrowserFlow(cfg = {}) {
     const timeoutMs = Math.max(60000, Number(cfg.timeoutMs || 5 * 60 * 1000) || 5 * 60 * 1000);
     const deadline = Date.now() + timeoutMs;
     let browser;
+    let proxyBridge = null;
     let callback = null;
     let phoneResult = null;
 
@@ -687,7 +824,9 @@ async function runSub2apiOAuthBrowserFlow(cfg = {}) {
     if (chromiumChannel) {
         launchOptions.channel = chromiumChannel;
     }
-    const proxy = parseProxyUrl(cfg.proxy || cfg.proxyUrl || process.env.SUB2API_OAUTH_PROXY || process.env.PROXY || '');
+    const rawProxy = String(cfg.proxy || cfg.proxyUrl || process.env.SUB2API_OAUTH_PROXY || process.env.PROXY || '').trim();
+    proxyBridge = await startBrowserProxyBridgeIfNeeded(cfg, rawProxy, 'Sub2API OAuth');
+    const proxy = parseProxyUrl(proxyBridge?.localProxy || rawProxy);
     if (proxy) {
         launchOptions.proxy = proxy;
     }
@@ -809,6 +948,7 @@ async function runSub2apiOAuthBrowserFlow(cfg = {}) {
         if (browser) {
             await browser.close().catch(() => { });
         }
+        await stopBrowserProxyBridge(proxyBridge).catch(() => { });
     }
 }
 
