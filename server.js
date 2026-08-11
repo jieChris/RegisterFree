@@ -7346,7 +7346,7 @@ const MOTHER_BATCH_REGISTER_MAX_COUNT = Math.max(1, Number(process.env.MOTHER_BA
 const MOTHER_BATCH_REGISTER_MAX_CONCURRENCY = Math.max(1, Math.min(20, Number(process.env.MOTHER_BATCH_REGISTER_MAX_CONCURRENCY || 5) || 5));
 const MOTHER_BATCH_REGISTER_MAX_EXTRA_ATTEMPTS = Math.max(0, Math.min(200, Number(process.env.MOTHER_BATCH_REGISTER_MAX_EXTRA_ATTEMPTS || 10) || 10));
 const MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES = Math.max(1, Number(process.env.MOTHER_BATCH_REGISTER_MAX_CONSECUTIVE_FAILURES || 30) || 30);
-const MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES = Math.max(0, Math.min(20, Number(process.env.MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES || 10) || 10));
+const MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES = Math.max(0, Math.min(20, Number(process.env.MOTHER_BATCH_REGISTER_MAX_PROXY_RETRIES || 5) || 5));
 const MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS = Math.max(
     10 * 60 * 1000,
     Math.min(3 * 60 * 60 * 1000, Number(process.env.MOTHER_BATCH_REGISTER_CHILD_TIMEOUT_MS || 60 * 60 * 1000) || 60 * 60 * 1000)
@@ -7408,6 +7408,22 @@ function isMotherBatchRegisterAddPasswordUnconfirmedFailure(error) {
     const raw = String(error?.message || error || '');
     const text = raw.toLowerCase();
     return text.includes('add_password_unconfirmed_after_timeout');
+}
+
+function isMotherBatchRegisterPasswordBeforeOtpNewIpRetryFailure(error) {
+    const raw = motherBatchRegisterFailureTextForClassification(error);
+    const text = raw.toLowerCase();
+    if (!text) {
+        return false;
+    }
+    return text.includes('register_password_before_email_otp_needs_new_ip')
+        || text.includes('password_before_email_otp_requires_new_proxy')
+        || text.includes('passwordrequiredcleanretryneedsnewproxy')
+        || (
+            text.includes('password_before_email_otp_required')
+            && text.includes('submit_password_before_email_otp')
+            && text.includes('需要冷却当前出口 ip')
+        );
 }
 
 function hasMotherBatchRegisterRateLimitMarker(text) {
@@ -7527,6 +7543,11 @@ function isMotherBatchRegisterProxyFailure(error) {
     const raw = motherBatchRegisterFailureTextForClassification(error);
     const text = raw.toLowerCase();
     if (!text) {
+        return false;
+    }
+    // password-before-email-OTP 的专用换 IP 重试由 processSlot 限制为每邮箱一次；
+    // 不放进通用代理失败分类，避免重试后仍失败时被当作代理故障无限跳过邮箱。
+    if (isMotherBatchRegisterPasswordBeforeOtpNewIpRetryFailure(error)) {
         return false;
     }
     // 添加密码提交后已经进入“是否生效待确认”状态时，不再按代理失败重跑同一个邮箱。
@@ -8202,6 +8223,12 @@ async function runMotherBatchRegisterSingle({
                 MOTHER_BATCH_REGISTER_PROXY: registerProxy,
                 OPENAI_HTTP_REGISTER_PROXY_URL: registerProxy,
                 OAI_HTTP_REGISTER_PROXY_URL: registerProxy,
+                REGISTER_SESSION_ADDON_MODE: '0',
+                PPLUS_DEFAULT_REGISTER_SESSION_ADDON_MODE: '0',
+                PPLUS_HTTP_REGISTER_SKIP_SESSION_FETCH: '1',
+                PPLUS_HTTP_REGISTER_SESSION_FETCH_ATTEMPTS: '0',
+                PPLUS_REGISTER_PASSWORD_REQUIRED_CLEAN_RETRY_MAX_ATTEMPTS: process.env.PPLUS_REGISTER_PASSWORD_REQUIRED_CLEAN_RETRY_MAX_ATTEMPTS || '1',
+                PPLUS_REGISTER_PASSWORD_REQUIRED_CLEAN_RETRY_NEW_PROXY: process.env.PPLUS_REGISTER_PASSWORD_REQUIRED_CLEAN_RETRY_NEW_PROXY || '1',
                 MOTHER_BATCH_REGISTRATION_MODE: normalizedRegistrationMode,
                 PPLUS_MOTHER_BATCH_REGISTRATION_MODE: normalizedRegistrationMode,
                 HEADFUL: browserHeadful,
@@ -8477,21 +8504,25 @@ async function releaseMotherBatchRegisterProxy(proxyPick) {
     }).catch(() => { });
 }
 
-async function recordMotherBatchRegisterProxyOutcome(proxyPick, outcome, reason = '') {
+async function recordMotherBatchRegisterProxyOutcome(proxyPick, outcome, reason = '', options = {}) {
     const resourceKey = String(proxyPick?.proxyResourceKey || '').trim();
     if (!resourceKey) {
         return;
     }
+    const cooldownMs = Number.isFinite(Number(options?.cooldownMs))
+        ? Math.max(0, Number(options.cooldownMs))
+        : (outcome === 'failure' ? MOTHER_BATCH_REGISTER_PROXY_FAILURE_COOLDOWN_MINUTES * 60 * 1000 : 0);
+    const scoreDelta = Number.isFinite(Number(options?.scoreDelta))
+        ? Number(options.scoreDelta)
+        : (outcome === 'failure' ? -20 : 5);
     await store.recordRuntimeResourceOutcome({
         resourceType: 'register_proxy',
         resourceKey,
         resourceLabel: proxyPick.proxyResourceLabel || '',
         outcome,
         reason,
-        cooldownMs: outcome === 'failure'
-            ? MOTHER_BATCH_REGISTER_PROXY_FAILURE_COOLDOWN_MINUTES * 60 * 1000
-            : 0,
-        scoreDelta: outcome === 'failure' ? -20 : 5
+        cooldownMs: outcome === 'failure' ? cooldownMs : 0,
+        scoreDelta
     }).catch(() => { });
 }
 
@@ -8854,6 +8885,7 @@ async function startMotherBatchRegisterTask(options = {}) {
             await updateProgress(`并发 ${concurrency} · worker ${workerIndex} 正在注册母号 ${slot.email} (${attemptNo}) · ${enableMfa ? '含 MFA 验登' : '不添加 MFA'}`);
             try {
                 let result = null;
+                let passwordBeforeOtpNewIpRetryUsed = false;
                 const excludedProxyKeys = new Set();
                 for (let proxyTry = 1; ; proxyTry += 1) {
                     const logPrefix = `W${workerIndex} ${slot.email}${proxyTry > 1 ? ` P${proxyTry}` : ''}`;
@@ -8907,15 +8939,31 @@ async function startMotherBatchRegisterTask(options = {}) {
                         break;
                     } catch (error) {
                         const alreadyExistsFailure = isMotherBatchUserAlreadyExistsFailure(error);
-                        const shouldSwitchProxy = !alreadyExistsFailure && Boolean(proxyPick?.proxy) && isMotherBatchRegisterProxyFailure(error);
+                        const passwordBeforeOtpNewIpRetryFailure = !alreadyExistsFailure
+                            && Boolean(proxyPick?.proxy)
+                            && isMotherBatchRegisterPasswordBeforeOtpNewIpRetryFailure(error);
+                        const passwordBeforeOtpShouldSwitchProxy = passwordBeforeOtpNewIpRetryFailure && !passwordBeforeOtpNewIpRetryUsed;
+                        const passwordBeforeOtpRetryExhausted = passwordBeforeOtpNewIpRetryFailure && passwordBeforeOtpNewIpRetryUsed;
+                        if (passwordBeforeOtpRetryExhausted && error.result && typeof error.result === 'object') {
+                            error.result.passwordRequiredCleanRetryAlreadyRetriedWithNewProxy = true;
+                            error.result.failureCategory = 'password_before_email_otp_new_proxy_retry_exhausted';
+                            error.result.message = 'HTTP 注册密码分支未确认：已换新代理/IP和全新 storage 环境重试 1 次仍失败。';
+                            error.result.errorCode = error.result.errorCode || 'password_before_email_otp_required';
+                            error.result.stage = error.result.stage || 'submit_password_before_email_otp';
+                        }
+                        const genericProxyFailure = !passwordBeforeOtpNewIpRetryFailure && isMotherBatchRegisterProxyFailure(error);
+                        const shouldSwitchProxy = !alreadyExistsFailure && Boolean(proxyPick?.proxy) && (passwordBeforeOtpShouldSwitchProxy || genericProxyFailure);
                         const checkpoint = await checkpointMotherBatchPartialResult({
                             task,
                             slot,
                             partialResult: error.result,
                             fallbackPassword: password,
-                            reason: shouldSwitchProxy ? 'proxy_failure_before_retry' : 'single_failure'
+                            reason: passwordBeforeOtpShouldSwitchProxy ? 'password_before_email_otp_new_ip_retry' : (shouldSwitchProxy ? 'proxy_failure_before_retry' : 'single_failure')
                         });
                         if (shouldSwitchProxy) {
+                            if (passwordBeforeOtpShouldSwitchProxy) {
+                                passwordBeforeOtpNewIpRetryUsed = true;
+                            }
                             const proxyKey = String(proxyPick.proxyResourceKey || '').trim();
                             if (proxyKey) {
                                 excludedProxyKeys.add(proxyKey);
@@ -8923,7 +8971,12 @@ async function startMotherBatchRegisterTask(options = {}) {
                             await recordMotherBatchRegisterProxyOutcome(
                                 proxyPick,
                                 'failure',
-                                String(error.message || error || '').slice(0, 180)
+                                (passwordBeforeOtpShouldSwitchProxy
+                                    ? 'password_before_email_otp_new_ip_retry'
+                                    : String(error.message || error || '')).slice(0, 180),
+                                passwordBeforeOtpShouldSwitchProxy
+                                    ? { cooldownMs: 0, scoreDelta: -5 }
+                                    : {}
                             );
                             const exitIpFailureCooldown = cooldownMotherBatchProxyExitIpAfterFailure(
                                 proxyPick,
@@ -8941,7 +8994,9 @@ async function startMotherBatchRegisterTask(options = {}) {
                                 const cooledText = exitIpFailureCooldown?.exitIpKey
                                     ? `已冷却失败出口 IP ${exitIpFailureCooldown.exitIpKey} 5 分钟`
                                     : '已冷却当前代理 5 分钟';
-                                const switchMessage = `母号注册代理失效 W${workerIndex} ${slot.email}：${cooledText}，切换代理池未占用代理重新注册（${proxyTry}/${maxProxyTries - 1}）`;
+                                const switchMessage = passwordBeforeOtpShouldSwitchProxy
+                                    ? `母号注册密码页分支异常 W${workerIndex} ${slot.email}：${cooledText}，换新代理/IP和全新 storage 环境重试一次（${proxyTry}/${maxProxyTries - 1}）`
+                                    : `母号注册代理失效 W${workerIndex} ${slot.email}：${cooledText}，切换代理池未占用代理重新注册（${proxyTry}/${maxProxyTries - 1}）`;
                                 logTask(task.jobKey, `${switchMessage}；错误：${String(error.message || error || '').slice(0, 160)}`, 'warn');
                                 await updateProgress(switchMessage);
                                 continue;

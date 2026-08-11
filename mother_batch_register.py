@@ -1186,6 +1186,7 @@ async def run_register_bridge(args, paths, *, password_before_email_otp=True, re
     log('注册代理模式: ' + ('proxy(register_proxy)' if pxy else 'direct'))
     password_before_email_otp = bool(password_before_email_otp)
     env = os.environ.copy()
+    save_register_session = register_session_addon_enabled()
     env.update({
         'PYTHONUTF8': '1',
         'PYTHONIOENCODING': 'utf-8',
@@ -1199,6 +1200,10 @@ async def run_register_bridge(args, paths, *, password_before_email_otp=True, re
         'PPLUS_REGISTER_PASSWORD_BEFORE_EMAIL_OTP': '1' if password_before_email_otp else '0',
         'PPLUS_HTTP_REGISTER_OTP_ONLY_FALLBACK': '0' if password_before_email_otp else '1',
         'PPLUS_HTTP_REGISTER_ALLOW_PASSWORDLESS_LOGIN': env.get('PPLUS_HTTP_REGISTER_ALLOW_PASSWORDLESS_LOGIN', '0') if password_before_email_otp else '1',
+        'REGISTER_SESSION_ADDON_MODE': '1' if save_register_session else '0',
+        'PPLUS_DEFAULT_REGISTER_SESSION_ADDON_MODE': '1' if save_register_session else '0',
+        'PPLUS_HTTP_REGISTER_SKIP_SESSION_FETCH': '0' if save_register_session else '1',
+        'PPLUS_HTTP_REGISTER_SESSION_FETCH_ATTEMPTS': env.get('PPLUS_HTTP_REGISTER_SESSION_FETCH_ATTEMPTS', '4') if save_register_session else '0',
         'OPENAI_HTTP_REGISTER_PROXY_URL': pxy,
         'OAI_HTTP_REGISTER_PROXY_URL': pxy,
         'MOTHER_BATCH_REGISTER_PROXY': pxy,
@@ -1213,11 +1218,14 @@ async def run_register_bridge(args, paths, *, password_before_email_otp=True, re
         '--trace-path', str(paths['trace']),
         '--result-path', str(paths['bridge_result']),
         '--session-artifact-path', str(paths['session_artifact']),
-        '--save-session',
         '--timeout-seconds', str(args.timeout_seconds),
         '--otp-timeout-seconds', str(args.otp_timeout_seconds),
         '--otp-interval-seconds', str(args.otp_interval_seconds),
     ]
+    if save_register_session:
+        bridge_args += ['--save-session']
+    else:
+        bridge_args += ['--skip-session-fetch']
     if pxy:
         bridge_args += ['--proxy', pxy]
     proc = await asyncio.create_subprocess_exec(*bridge_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
@@ -1305,7 +1313,7 @@ async def run_browser_register_bridge(args, paths):
         'PPLUS_REGISTER_STORAGE_STATE_PATH': str(paths['storage_state']),
         'REGISTER_SESSION_ARTIFACT_PATH': str(paths['session_artifact']),
         'PPLUS_REGISTER_SESSION_ARTIFACT_PATH': str(paths['session_artifact']),
-        'REGISTER_SESSION_ADDON_MODE': '1',
+        'REGISTER_SESSION_ADDON_MODE': '1' if register_session_addon_enabled() else '0',
         'PPLUS_BROWSER_REGISTER_SKIP_SESSION_FETCH_AFTER_REGISTER': '1',
         'PRECREATE_PAYPAL_URL': '0',
         'REQUIRE_PRECREATE_PAYPAL_URL': '0',
@@ -1677,14 +1685,35 @@ def build_passwordless_login_paths(args, paths, *, label='passwordless'):
     return out
 
 
+def register_session_addon_enabled():
+    raw = os.environ.get('REGISTER_SESSION_ADDON_MODE')
+    if raw is None or str(raw).strip() == '':
+        raw = os.environ.get('PPLUS_DEFAULT_REGISTER_SESSION_ADDON_MODE')
+    return str(raw if raw is not None else '0').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
 def password_required_clean_retry_enabled():
     return str(os.environ.get('PPLUS_REGISTER_PASSWORD_REQUIRED_CLEAN_RETRY', '1') or '').strip().lower() not in {
         '0', 'false', 'no', 'off'
     }
 
 
+def password_required_clean_retry_max_attempts():
+    try:
+        value = int(str(os.environ.get('PPLUS_REGISTER_PASSWORD_REQUIRED_CLEAN_RETRY_MAX_ATTEMPTS', '1') or '1').strip())
+    except Exception:
+        value = 1
+    return max(0, min(3, value))
+
+
+def password_required_clean_retry_new_proxy_enabled():
+    return str(os.environ.get('PPLUS_REGISTER_PASSWORD_REQUIRED_CLEAN_RETRY_NEW_PROXY', '1') or '').strip().lower() not in {
+        '0', 'false', 'no', 'off'
+    }
+
+
 async def run_password_registration_with_clean_retry(args, paths, result=None):
-    """密码注册遇到 password-before-email-OTP 强制失败时，换干净环境重试一次。"""
+    """密码注册遇到 password-before-email-OTP 强制失败时，优先让外层换代理/IP后重跑一次。"""
     first_result = await run_register_bridge(
         args,
         paths,
@@ -1694,14 +1723,14 @@ async def run_password_registration_with_clean_retry(args, paths, result=None):
     if first_result.get('success') or not is_register_password_before_otp_required_result(first_result):
         return first_result
 
-    if not password_required_clean_retry_enabled():
+    clean_retry_max_attempts = password_required_clean_retry_max_attempts()
+    if not password_required_clean_retry_enabled() or clean_retry_max_attempts <= 0:
         raise RuntimeError('REGISTER_PASSWORD_BEFORE_EMAIL_OTP_FAILED ' + safe_summary(first_result))
 
     first_trace = str(paths.get('trace') or '')
     first_state = str(paths.get('storage_state') or '')
     first_result_path = str(paths.get('bridge_result') or '')
     first_session_artifact = str(paths.get('session_artifact') or '')
-    log('遇到“必须在邮箱验证码前选择使用密码继续并完成密码设置”，不降级 OTP；换一个干净 HTTP 注册环境，用同一邮箱重新走一次密码注册。')
 
     if isinstance(result, dict):
         result['passwordRequiredCleanRetryAttempted'] = True
@@ -1712,6 +1741,24 @@ async def run_password_registration_with_clean_retry(args, paths, result=None):
         result['passwordRequiredCleanRetryFirstResult'] = first_result
         result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         write_json(args.result_path, result)
+
+    if password_required_clean_retry_new_proxy_enabled() and str(getattr(args, 'proxy', '') or '').strip():
+        log(
+            f'遇到“必须在邮箱验证码前选择使用密码继续并完成密码设置”；当前出口/IP 可能已进入异常分支。'
+            f'本进程不复用当前代理重试，通知外层冷却当前出口 IP 并换新代理/新 storage 环境重跑（第 1/{clean_retry_max_attempts} 次，默认仅 1 次）。'
+        )
+        if isinstance(result, dict):
+            result['passwordRequiredCleanRetryNeedsNewProxy'] = True
+            result['passwordRequiredCleanRetryMaxAttempts'] = clean_retry_max_attempts
+            result['failureCategory'] = 'password_before_email_otp_requires_new_proxy'
+            result['errorCode'] = 'password_before_email_otp_required'
+            result['stage'] = 'submit_password_before_email_otp'
+            result['message'] = 'HTTP 注册密码分支未确认：需要冷却当前出口 IP，并换新代理/新环境重试一次。'
+            result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            write_json(args.result_path, result)
+        raise RuntimeError('REGISTER_PASSWORD_BEFORE_EMAIL_OTP_NEEDS_NEW_IP ' + safe_summary(first_result))
+
+    log(f'遇到“必须在邮箱验证码前选择使用密码继续并完成密码设置”，不降级 OTP；当前无可切换代理或已关闭换代理策略，换一个干净 HTTP 注册环境，用同一出口重新走密码注册（第 1/{clean_retry_max_attempts} 次，默认仅 1 次）。')
 
     retry_paths = build_passwordless_login_paths(args, paths, label='password-required-clean-retry')
     for key in ('storage_state', 'trace', 'bridge_result', 'session_artifact'):
@@ -2317,7 +2364,7 @@ async def main():
     base = Path.cwd()
     manual_dir = base / 'logs' / 'mother_batch_register'
     paths = {
-        'storage_state': base / 'logs' / 'http_register' / 'state' / f'{args.email}.json',
+        'storage_state': base / 'logs' / 'http_register' / 'state' / f'{safe_email}_{stamp}.json',
         'trace': base / 'logs' / 'http_register' / 'trace' / f'{args.email}_{stamp}.jsonl',
         'otp_only_trace': base / 'logs' / 'http_register' / 'trace' / f'{args.email}_{stamp}_otp_only.jsonl',
         'bridge_result': base / 'logs' / 'http_register' / 'result' / f'{args.email}_{stamp}.json',

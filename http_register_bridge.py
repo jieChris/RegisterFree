@@ -1554,6 +1554,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkout-link-kind", default=os.getenv("CHECKOUT_LINK_KIND", ""))
     parser.add_argument("--precreate-paypal-url", action="store_true")
     parser.add_argument("--save-session", action="store_true")
+    parser.add_argument("--skip-session-fetch", action="store_true", help="Skip /api/auth/session materialization after register/login success")
     parser.add_argument("--timeout-seconds", type=float, default=env_float("PPLUS_HTTP_REGISTER_TIMEOUT_SECONDS", 360.0, minimum=60.0))
     parser.add_argument("--otp-timeout-seconds", type=float, default=env_float("PPLUS_HTTP_REGISTER_OTP_TIMEOUT_SECONDS", 180.0, minimum=30.0))
     parser.add_argument("--otp-interval-seconds", type=float, default=env_float("PPLUS_HTTP_REGISTER_OTP_INTERVAL_SECONDS", 1.0, minimum=1.0, maximum=15.0))
@@ -1580,6 +1581,7 @@ async def amain() -> int:
     Path(args.trace_path).parent.mkdir(parents=True, exist_ok=True)
 
     flow = str(args.flow or "register").strip().lower()
+    skip_session_fetch = bool(args.skip_session_fetch) or env_flag("PPLUS_HTTP_REGISTER_SKIP_SESSION_FETCH", False)
     otp_only_register_fallback = env_flag("PPLUS_HTTP_REGISTER_OTP_ONLY_FALLBACK", False)
     login_mfa_secret = (
         extract_totp_secret_from_link_or_value(args.mfa_totp_secret)
@@ -1732,6 +1734,12 @@ async def amain() -> int:
         }
 
         if not output["success"]:
+            break
+
+        if skip_session_fetch and not args.save_session and not args.precreate_paypal_url:
+            output["details"]["sessionFetchSkipped"] = True
+            output["message"] = output["message"] or "HTTP 注册成功：已跳过注册阶段 Session/AT 捕获"
+            log("[HTTP注册] 注册/登录核心流程成功；按配置跳过注册阶段 Session/AT 捕获。")
             break
 
         session_payload, token = load_cached_session_payload(args.storage_state_path)
