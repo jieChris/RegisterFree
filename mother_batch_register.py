@@ -1266,7 +1266,7 @@ async def run_register_bridge(args, paths, *, password_before_email_otp=True, re
         if return_password_required_failure:
             result['passwordRequiredFailureReturnedForCleanRetry'] = True
             write_json(paths['bridge_result'], result)
-            log('HTTP 注册密码前置分支失败；先返回上层，准备换干净环境用同一邮箱重试一次密码注册。')
+            log('HTTP 注册密码前置分支失败；先返回上层，准备执行验证码登录诊断。')
             return result
         if register_only_otp_fallback_enabled(args):
             log('HTTP 注册密码前置分支失败，但已显式启用仅注册 OTP 回退；返回上层执行直接 OTP 注册。')
@@ -1712,8 +1712,133 @@ def password_required_clean_retry_new_proxy_enabled():
     }
 
 
+def password_required_otp_diagnosis_enabled():
+    return str(os.environ.get('PPLUS_REGISTER_PASSWORD_REQUIRED_OTP_DIAGNOSIS', '1') or '').strip().lower() not in {
+        '0', 'false', 'no', 'off'
+    }
+
+
+def trace_text_for_classification(trace_path, limit=200000):
+    try:
+        return Path(trace_path).read_text(encoding='utf-8', errors='replace')[-int(limit):]
+    except Exception:
+        return ''
+
+
+def classify_password_required_otp_diagnosis(diag_result, trace_path=''):
+    if not isinstance(diag_result, dict):
+        return 'unknown'
+    details = diag_result.get('details') if isinstance(diag_result.get('details'), dict) else {}
+    merged = '\n'.join([
+        str(diag_result.get('success') or ''),
+        str(diag_result.get('stage') or ''),
+        str(diag_result.get('errorCode') or ''),
+        str(diag_result.get('message') or ''),
+        json.dumps(details, ensure_ascii=False, default=str),
+        trace_text_for_classification(trace_path),
+    ]).lower()
+    if bool(diag_result.get('success')):
+        return 'login_success_existing_account'
+    if (
+        'passwordless_login_reached_register_flow' in merged
+        or 'passwordlessafterotpregisterflow' in merged
+        or 'http_login_passwordless_reached_register_flow' in merged
+        or 'about_you_after_email_otp' in merged
+        or 'about-you' in merged
+        or '/create-account' in merged
+        or 'create_account' in merged
+        or 'signup' in merged
+        or 'sign-up' in merged
+    ):
+        return 'register_flow_unable_to_set_password'
+    if 'passwordless_not_available' in merged or '当前登录页未开放邮箱验证码登录' in merged:
+        return 'passwordless_not_available'
+    return 'unknown'
+
+
+async def run_passwordless_login_diagnosis(args, paths, *, label='password-required-otp-diagnose'):
+    """用全新环境走一次纯验证码登录，用于判断邮箱是已注册账号还是进入注册流程。"""
+    diag_paths = build_passwordless_login_paths(args, paths, label=label)
+    pxy = proxy_url(args)
+    log('验证码登录诊断：使用全新 storage_state/trace 走纯 OTP 登录' + ('（proxy=yes）' if pxy else '（direct）') + '。')
+    env = os.environ.copy()
+    save_register_session = register_session_addon_enabled()
+    env.update({
+        'PYTHONUTF8': '1',
+        'PYTHONIOENCODING': 'utf-8',
+        'LANG': env.get('LANG', 'C.UTF-8'),
+        'HTTP_REGISTER_TOOL_ROOT': env.get('HTTP_REGISTER_TOOL_ROOT', str(Path.cwd() / 'docker' / 'http_auth_tool')),
+        'PPLUS_HTTP_REGISTER_TIMEOUT_SECONDS': str(args.timeout_seconds),
+        'PPLUS_HTTP_REGISTER_OTP_TIMEOUT_SECONDS': str(args.otp_timeout_seconds),
+        'PPLUS_HTTP_REGISTER_OTP_INTERVAL_SECONDS': str(args.otp_interval_seconds),
+        'AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE': env.get('AIO_CODEX_OAUTH_HTTP_PROVIDER_CURL_IMPERSONATE', 'chrome136') or 'chrome136',
+        'PPLUS_HTTP_REGISTER_ALLOW_PASSWORDLESS_LOGIN': '1',
+        'PPLUS_HTTP_LOGIN_PASSWORDLESS_ONLY': '1',
+        'AIO_CODEX_OAUTH_HTTP_PASSWORDLESS_FALLBACK': '1',
+        'REGISTER_SESSION_ADDON_MODE': '1' if save_register_session else '0',
+        'PPLUS_DEFAULT_REGISTER_SESSION_ADDON_MODE': '1' if save_register_session else '0',
+        'PPLUS_HTTP_REGISTER_SKIP_SESSION_FETCH': '0' if save_register_session else '1',
+        'PPLUS_HTTP_REGISTER_SESSION_FETCH_ATTEMPTS': env.get('PPLUS_HTTP_REGISTER_SESSION_FETCH_ATTEMPTS', '4') if save_register_session else '0',
+        'OPENAI_HTTP_REGISTER_PROXY_URL': pxy,
+        'OAI_HTTP_REGISTER_PROXY_URL': pxy,
+        'MOTHER_BATCH_REGISTER_PROXY': pxy,
+    })
+    bridge_args = [
+        sys.executable, str(Path.cwd() / 'http_register_bridge.py'),
+        '--flow', 'login',
+        '--email', args.email,
+        '--email-api-url', args.code_url,
+        '--storage-state-path', str(diag_paths['storage_state']),
+        '--trace-path', str(diag_paths['trace']),
+        '--result-path', str(diag_paths['bridge_result']),
+        '--session-artifact-path', str(diag_paths['session_artifact']),
+        '--timeout-seconds', str(args.timeout_seconds),
+        '--otp-timeout-seconds', str(args.otp_timeout_seconds),
+        '--otp-interval-seconds', str(args.otp_interval_seconds),
+    ]
+    if save_register_session:
+        bridge_args += ['--save-session']
+    else:
+        bridge_args += ['--skip-session-fetch']
+    if pxy:
+        bridge_args += ['--proxy', pxy]
+    proc = await asyncio.create_subprocess_exec(*bridge_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
+    assert proc.stdout
+    async for raw in proc.stdout:
+        line = raw.decode('utf-8', 'replace').rstrip('\n')
+        if line.startswith('__HTTP_REGISTER_RESULT__'):
+            try:
+                data = json.loads(line[len('__HTTP_REGISTER_RESULT__'):])
+                log('__HTTP_OTP_LOGIN_DIAGNOSIS_RESULT__' + json.dumps({
+                    'success': data.get('success'),
+                    'stage': data.get('stage'),
+                    'errorCode': data.get('errorCode'),
+                    'message': redact(data.get('message')),
+                    'email': data.get('email'),
+                    'storageStatePath': data.get('storageStatePath'),
+                    'tracePath': data.get('tracePath'),
+                    'hasAccessToken': bool(data.get('accessToken')),
+                }, ensure_ascii=False))
+            except Exception:
+                log('__HTTP_OTP_LOGIN_DIAGNOSIS_RESULT__[REDACTED]')
+        else:
+            log(line)
+    rc = await proc.wait()
+    diag_result = load_json(diag_paths['bridge_result'])
+    diag_result['otpDiagnosisRc'] = rc
+    diag_result['otpDiagnosisStorageStatePath'] = str(diag_paths['storage_state'])
+    diag_result['otpDiagnosisTracePath'] = str(diag_paths['trace'])
+    diag_result['otpDiagnosisResultPath'] = str(diag_paths['bridge_result'])
+    diag_result['otpDiagnosisSessionArtifactPath'] = str(diag_paths['session_artifact'])
+    classification = classify_password_required_otp_diagnosis(diag_result, diag_paths['trace'])
+    diag_result['otpDiagnosisClassification'] = classification
+    write_json(diag_paths['bridge_result'], diag_result)
+    log(f'验证码登录诊断完成: rc={rc}, success={diag_result.get("success")}, classification={classification}')
+    return diag_result
+
+
 async def run_password_registration_with_clean_retry(args, paths, result=None):
-    """密码注册遇到 password-before-email-OTP 强制失败时，优先让外层换代理/IP后重跑一次。"""
+    """密码注册遇到 password-before-email-OTP 强制失败时，不再重试注册；改用 OTP 登录诊断账号状态。"""
     first_result = await run_register_bridge(
         args,
         paths,
@@ -1723,82 +1848,119 @@ async def run_password_registration_with_clean_retry(args, paths, result=None):
     if first_result.get('success') or not is_register_password_before_otp_required_result(first_result):
         return first_result
 
-    clean_retry_max_attempts = password_required_clean_retry_max_attempts()
-    if not password_required_clean_retry_enabled() or clean_retry_max_attempts <= 0:
-        raise RuntimeError('REGISTER_PASSWORD_BEFORE_EMAIL_OTP_FAILED ' + safe_summary(first_result))
-
     first_trace = str(paths.get('trace') or '')
     first_state = str(paths.get('storage_state') or '')
     first_result_path = str(paths.get('bridge_result') or '')
     first_session_artifact = str(paths.get('session_artifact') or '')
 
     if isinstance(result, dict):
-        result['passwordRequiredCleanRetryAttempted'] = True
-        result['passwordRequiredCleanRetryFirstTracePath'] = first_trace
-        result['passwordRequiredCleanRetryFirstStorageStatePath'] = first_state
-        result['passwordRequiredCleanRetryFirstResultPath'] = first_result_path
-        result['passwordRequiredCleanRetryFirstSessionArtifactPath'] = first_session_artifact
-        result['passwordRequiredCleanRetryFirstResult'] = first_result
+        result['passwordRequiredOtpDiagnosisAttempted'] = True
+        result['passwordRequiredOtpDiagnosisFirstTracePath'] = first_trace
+        result['passwordRequiredOtpDiagnosisFirstStorageStatePath'] = first_state
+        result['passwordRequiredOtpDiagnosisFirstResultPath'] = first_result_path
+        result['passwordRequiredOtpDiagnosisFirstSessionArtifactPath'] = first_session_artifact
+        result['passwordRequiredOtpDiagnosisFirstResult'] = first_result
         result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         write_json(args.result_path, result)
 
-    if password_required_clean_retry_new_proxy_enabled() and str(getattr(args, 'proxy', '') or '').strip():
-        log(
-            f'遇到“必须在邮箱验证码前选择使用密码继续并完成密码设置”；当前出口/IP 可能已进入异常分支。'
-            f'本进程不复用当前代理重试，通知外层冷却当前出口 IP 并换新代理/新 storage 环境重跑（第 1/{clean_retry_max_attempts} 次，默认仅 1 次）。'
-        )
-        if isinstance(result, dict):
-            result['passwordRequiredCleanRetryNeedsNewProxy'] = True
-            result['passwordRequiredCleanRetryMaxAttempts'] = clean_retry_max_attempts
-            result['failureCategory'] = 'password_before_email_otp_requires_new_proxy'
-            result['errorCode'] = 'password_before_email_otp_required'
-            result['stage'] = 'submit_password_before_email_otp'
-            result['message'] = 'HTTP 注册密码分支未确认：需要冷却当前出口 IP，并换新代理/新环境重试一次。'
-            result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-            write_json(args.result_path, result)
-        raise RuntimeError('REGISTER_PASSWORD_BEFORE_EMAIL_OTP_NEEDS_NEW_IP ' + safe_summary(first_result))
+    if not password_required_otp_diagnosis_enabled():
+        raise RuntimeError('REGISTER_PASSWORD_BEFORE_EMAIL_OTP_FAILED ' + safe_summary(first_result))
 
-    log(f'遇到“必须在邮箱验证码前选择使用密码继续并完成密码设置”，不降级 OTP；当前无可切换代理或已关闭换代理策略，换一个干净 HTTP 注册环境，用同一出口重新走密码注册（第 1/{clean_retry_max_attempts} 次，默认仅 1 次）。')
-
-    retry_paths = build_passwordless_login_paths(args, paths, label='password-required-clean-retry')
-    for key in ('storage_state', 'trace', 'bridge_result', 'session_artifact'):
-        paths[key] = retry_paths[key]
+    log('遇到“必须在邮箱验证码前选择使用密码继续并完成密码设置”；按新策略不换 IP/不重跑注册，改用验证码登录诊断该邮箱状态。')
+    diag_result = await run_passwordless_login_diagnosis(args, paths)
+    classification = str(diag_result.get('otpDiagnosisClassification') or '').strip()
     if isinstance(result, dict):
-        result['storageStatePath'] = str(paths['storage_state'])
-        result['tracePath'] = str(paths['trace'])
-        result['sessionArtifactPath'] = str(paths['session_artifact'])
-        result['passwordRequiredCleanRetryTracePath'] = str(paths['trace'])
-        result['passwordRequiredCleanRetryStorageStatePath'] = str(paths['storage_state'])
-        result['passwordRequiredCleanRetryResultPath'] = str(paths['bridge_result'])
-        result['passwordRequiredCleanRetrySessionArtifactPath'] = str(paths['session_artifact'])
+        result['passwordRequiredOtpDiagnosisResult'] = diag_result
+        result['passwordRequiredOtpDiagnosis'] = classification
+        result['passwordRequiredOtpDiagnosisTracePath'] = str(diag_result.get('otpDiagnosisTracePath') or '')
+        result['passwordRequiredOtpDiagnosisResultPath'] = str(diag_result.get('otpDiagnosisResultPath') or '')
         result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         write_json(args.result_path, result)
 
-    try:
-        retry_result = await run_register_bridge(
-            args,
-            paths,
-            password_before_email_otp=True,
-            return_password_required_failure=False,
-        )
-    except Exception as retry_error:
+    if classification == 'login_success_existing_account':
+        existing = dict(first_result or {})
+        diag_state = str(diag_result.get('storageStatePath') or diag_result.get('otpDiagnosisStorageStatePath') or first_state)
+        diag_trace = str(diag_result.get('tracePath') or diag_result.get('otpDiagnosisTracePath') or first_trace)
+        diag_session_artifact = str(diag_result.get('sessionArtifactPath') or diag_result.get('otpDiagnosisSessionArtifactPath') or first_session_artifact)
+        existing.update({
+            'success': True,
+            'stage': 'password_required_otp_diagnosis',
+            'errorCode': '',
+            'message': '验证码登录诊断成功：该邮箱可直接 OTP 登录，判定为已注册账号并下放仅注册号池，不按注册失败处理。',
+            'failureCategory': '',
+            'passwordRequiredOtpDiagnosis': classification,
+            'passwordRequiredOtpDiagnosisResult': diag_result,
+            'registerOnly': True,
+            'registrationOnly': True,
+            'registrationCompleted': True,
+            'partialSuccessCode': 'otp_login_existing_account_registered_only',
+            'registerOnlyReason': 'otp_login_existing_account',
+            'password': '',
+            'attemptedPassword': args.password,
+            'mfaSkipped': True,
+            'mfaSkippedByOtpLoginExistingAccount': True,
+            'freshLoginVerified': False,
+            'usageLimitType': 'register_only',
+            'usageLimitMarked': False,
+            'tracePath': diag_trace,
+            'otpOnlyTracePath': diag_trace,
+            'storageStatePath': diag_state,
+            'sessionArtifactPath': diag_session_artifact,
+        })
+        write_json(paths['bridge_result'], existing)
         if isinstance(result, dict):
-            result['passwordRequiredCleanRetryFailed'] = True
-            result['passwordRequiredCleanRetryError'] = redact(repr(retry_error))
-            result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            result.update({
+                'stage': existing['stage'],
+                'errorCode': existing['errorCode'],
+                'message': existing['message'],
+                'failureCategory': existing['failureCategory'],
+                'passwordRequiredOtpDiagnosis': classification,
+                'registerOnly': True,
+                'registrationOnly': True,
+                'registrationCompleted': True,
+                'partialSuccessCode': existing['partialSuccessCode'],
+                'registerOnlyReason': existing['registerOnlyReason'],
+                'password': '',
+                'attemptedPassword': args.password,
+                'tracePath': diag_trace,
+                'otpOnlyTracePath': diag_trace,
+                'storageStatePath': diag_state,
+                'sessionArtifactPath': diag_session_artifact,
+                'savedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            })
             write_json(args.result_path, result)
-        raise
+        log('验证码登录诊断成功：账号已存在且可 OTP 登录；返回“仅注册/已注册”结果，不计入失败。')
+        return existing
 
-    retry_result['passwordRequiredCleanRetryAttempted'] = True
-    retry_result['passwordRequiredCleanRetryFirstTracePath'] = first_trace
-    retry_result['passwordRequiredCleanRetryTracePath'] = str(paths['trace'])
-    write_json(paths['bridge_result'], retry_result)
+    unable = dict(first_result or {})
+    unable.update({
+        'success': False,
+        'stage': 'password_required_otp_diagnosis',
+        'errorCode': 'password_before_email_otp_unable_to_set_password',
+        'message': '验证码登录诊断未直接登录成功；若 OTP 后进入注册资料/创建账号流程，则判定为无法在注册阶段设置密码的失败。',
+        'failureCategory': 'password_before_email_otp_unable_to_set_password',
+        'passwordRequiredOtpDiagnosis': classification or 'unknown',
+        'passwordRequiredOtpDiagnosisResult': diag_result,
+        'tracePath': first_trace,
+        'storageStatePath': first_state,
+        'sessionArtifactPath': first_session_artifact,
+    })
+    if classification == 'register_flow_unable_to_set_password':
+        unable['message'] = '验证码登录诊断进入注册资料/创建账号流程：判定为无法在 OTP 前设置密码的失败。'
+    elif classification == 'passwordless_not_available':
+        unable['message'] = '验证码登录诊断不可用：当前登录页未开放邮箱验证码登录，保持无法设置密码失败分类。'
+    write_json(paths['bridge_result'], unable)
     if isinstance(result, dict):
-        result['passwordRequiredCleanRetrySucceeded'] = True
-        result['passwordRequiredCleanRetryResult'] = retry_result
-        result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        result.update({
+            'stage': unable['stage'],
+            'errorCode': unable['errorCode'],
+            'message': unable['message'],
+            'failureCategory': unable['failureCategory'],
+            'passwordRequiredOtpDiagnosis': unable['passwordRequiredOtpDiagnosis'],
+            'savedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        })
         write_json(args.result_path, result)
-    return retry_result
+    raise RuntimeError('REGISTER_PASSWORD_BEFORE_EMAIL_OTP_UNABLE_TO_SET_PASSWORD ' + safe_summary(unable))
 
 
 async def run_passwordless_login_new_environment(args, paths, *, label='passwordless', reason=''):
@@ -2469,6 +2631,41 @@ async def main():
                 result['registrationCompletedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             result['savedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             write_json(args.result_path, result)
+            if bool(bridge_result.get('registerOnly') or bridge_result.get('registrationOnly')) and bool(bridge_result.get('registrationCompleted')):
+                result.update({
+                    'success': True,
+                    'password': '',
+                    'attemptedPassword': args.password,
+                    'registrationCompleted': True,
+                    'registrationCompletedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'partialSuccessCode': bridge_result.get('partialSuccessCode') or 'otp_login_existing_account_registered_only',
+                    'registerOnly': True,
+                    'registrationOnly': True,
+                    'registerOnlyReason': bridge_result.get('registerOnlyReason') or 'otp_login_existing_account',
+                    'registerOnlyCompletedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'registerPasswordVerified': False,
+                    'passwordAddedViaSecurity': False,
+                    'passwordSetBeforeMfa': False,
+                    'passwordSetDuringRegistration': False,
+                    'mfaSkipped': True,
+                    'mfaSkippedByOtpLoginExistingAccount': bool(bridge_result.get('mfaSkippedByOtpLoginExistingAccount')),
+                    'freshLoginVerified': False,
+                    'usageLimitType': 'register_only',
+                    'usageLimitMarked': False,
+                    'savedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                })
+                write_json(args.result_path, result)
+                latest = manual_dir / f'latest-{safe_email}.json'
+                write_json(latest, result)
+                log('验证码登录诊断确认账号已注册；已作为“仅注册/已注册”结果返回，由后端下放仅注册号池。')
+                public_result = dict(result)
+                public_result.pop('bridgeResult', None)
+                public_result.pop('passwordRequiredOtpDiagnosisResult', None)
+                public_result.pop('mfaSecret', None)
+                public_result.pop('codeUrl', None)
+                public_result.pop('usage', None)
+                print('__MOTHER_BATCH_RESULT__' + json.dumps(public_result, ensure_ascii=False), flush=True)
+                return
             password_status = browser_register_password_step_status(bridge_result) if args.register_mode == 'browser' else get_register_password_step_status(paths['trace'])
             result['registerPasswordStep'] = password_status
 

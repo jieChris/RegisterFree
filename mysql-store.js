@@ -202,6 +202,31 @@ function poolEmailFreshRegistrationSql(alias = 'pe') {
         AND NOT ${poolEmailRegistrationFailedSql(a)}`;
 }
 
+function poolEmailSuccessSql(alias = 'pe') {
+    const a = String(alias || 'pe').trim() || 'pe';
+    return `(COALESCE(${a}.registered, 0) = 1
+        OR COALESCE(${a}.mother_registered, 0) = 1
+        OR COALESCE(${a}.product_success, 0) = 1)`;
+}
+
+function poolEmailDuplicateImportResettableFailureSql(alias = 'pe') {
+    const a = String(alias || 'pe').trim() || 'pe';
+    return `(NOT ${poolEmailSuccessSql(a)}
+        AND (
+            ${poolEmailRegistrationFailedSql(a)}
+            OR COALESCE(${a}.no_promo, 0) = 1
+        ))`;
+}
+
+function poolEmailDuplicateImportReusableSql(alias = 'pe') {
+    const a = String(alias || 'pe').trim() || 'pe';
+    return `((${poolEmailFreshRegistrationSql(a)}) OR ${poolEmailDuplicateImportResettableFailureSql(a)})`;
+}
+
+function poolEmailRowIsDuplicateImportResettableFailure(row = {}) {
+    return Boolean(row && row.email && !poolEmailRowIsSuccess(row) && poolEmailRowHasFailureSignal(row));
+}
+
 function poolEmailRowHasFailureSignal(row = {}) {
     return Number(row.mother_register_fail_count || 0) > 0
         || String(row.mother_register_last_error || '').trim() !== ''
@@ -1295,6 +1320,7 @@ async function ensureLegacyColumns() {
     await ensureColumn('sub_account_pool', 'updated_at', 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_source', ['source_pool_email_id']);
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_source_active', ['source_pool_email_id', 'is_active']);
+    await ensureIndex('sub_account_pool', 'idx_sub_account_pool_active_id', ['is_active', 'id']);
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_export', ['is_active', 'exported', 'id']);
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_sub2api', ['is_active', 'sub2api_submitted', 'id']);
     await ensureIndex('sub_account_pool', 'idx_sub_account_pool_session_fetched', ['is_active', 'session_fetched', 'id']);
@@ -1584,6 +1610,8 @@ async function ensureLegacyColumns() {
     await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_source', ['source_pool_type', 'source_account_id']);
     await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_source_email', ['source_pool_email_id']);
     await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_active', ['is_active', 'id']);
+    await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_active_source_email', ['is_active', 'source_pool_email_id']);
+    await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_active_email', ['is_active', 'email']);
     await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_export', ['is_active', 'exported', 'id']);
     await ensureIndex('sub2_account_pool', 'idx_sub2_account_pool_submitted', ['is_active', 'sub2api_submitted_at', 'id']);
 
@@ -1656,6 +1684,9 @@ async function ensureLegacyColumns() {
     await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_source', ['source_account_id', 'source_pool_email_id']);
     await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_source_email', ['source_pool_email_id']);
     await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_active', ['is_active', 'id']);
+    await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_active_source_account', ['is_active', 'source_account_id']);
+    await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_active_source_email', ['is_active', 'source_pool_email_id']);
+    await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_active_email', ['is_active', 'email']);
     await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_export_session', ['is_active', 'exported_session', 'id']);
     await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_export_at', ['is_active', 'exported_at', 'id']);
     await ensureIndex('sub_account_session_pool', 'idx_sub_account_session_pool_fetched', ['is_active', 'fetched_at', 'id']);
@@ -4562,6 +4593,39 @@ async function resetAllAssetLocks() {
 //   2) 邮箱 API:            email----https://example.com/query/email
 //   3) 简单密码:            email\tpassword   或   email password
 //   4) 主邮箱 IMAP 模式:    email
+function parsePoolEmailDoubleDashLine(line) {
+    const raw = String(line || '').trim();
+    if (!raw || raw.includes('----')) {
+        return null;
+    }
+    const marker = raw.indexOf('--');
+    if (marker <= 0) {
+        return null;
+    }
+    const email = raw.slice(0, marker).trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+        return null;
+    }
+    const rest = raw.slice(marker + 2).trim();
+    if (!rest) {
+        return { email, password: '', clientId: '', refreshToken: '' };
+    }
+    const urlMatch = rest.match(/(?:^|--)(https?:\/\/\S+)$/i);
+    if (urlMatch) {
+        // 兼容导出/回导格式：邮箱--密码--取码链接。
+        // 当前邮箱池没有独立 code_url 字段，邮箱 API 链接仍按既有约定写入 password 字段；中间密码暂不污染 client_id。
+        const codeUrl = normalizePoolEmailApiUrlValue(urlMatch[1]);
+        return { email, password: codeUrl, clientId: '', refreshToken: '' };
+    }
+    return { email, password: rest, clientId: '', refreshToken: '' };
+}
+
+// 支持多种格式：
+//   1) Outlook/MS OAuth2:  email----password----client_id----refresh_token
+//   2) 邮箱 API:            email----https://example.com/query/email
+//   3) 回导格式:            email--password--https://example.com/query/email
+//   4) 简单密码:            email\tpassword   或   email password
+//   5) 主邮箱 IMAP 模式:    email
 function parseMailTxtImport(text) {
     const lines = String(text || '').split(/\r?\n/);
     const out = [];
@@ -4579,7 +4643,7 @@ function parseMailTxtImport(text) {
         let refreshToken = '';
 
         if (line.includes('----')) {
-            const segs = line.split('----').map((s) => s.trim());
+            const segs = line.split('----').map((seg) => seg.trim());
             if (segs.length >= 4 && segs[0].includes('@')) {
                 email = segs[0].toLowerCase();
                 password = segs[1] || '';
@@ -4593,16 +4657,24 @@ function parseMailTxtImport(text) {
                 continue;
             }
         } else {
-            let parts = line.split('\t').map((s) => s.trim()).filter(Boolean);
-            if (parts.length < 2) {
-                parts = line.split(/\s+/).filter(Boolean);
+            const doubleDashRow = parsePoolEmailDoubleDashLine(line);
+            if (doubleDashRow) {
+                email = doubleDashRow.email;
+                password = doubleDashRow.password;
+                clientId = doubleDashRow.clientId;
+                refreshToken = doubleDashRow.refreshToken;
+            } else {
+                let parts = line.split('\t').map((seg) => seg.trim()).filter(Boolean);
+                if (parts.length < 2) {
+                    parts = line.split(/\s+/).filter(Boolean);
+                }
+                if (parts.length < 1 || !parts[0].includes('@')) {
+                    skipped += 1;
+                    continue;
+                }
+                email = parts[0].toLowerCase();
+                password = parts.slice(1).join(' ').trim();
             }
-            if (parts.length < 1 || !parts[0].includes('@')) {
-                skipped += 1;
-                continue;
-            }
-            email = parts[0].toLowerCase();
-            password = parts.slice(1).join(' ').trim();
         }
 
         if (!email) {
@@ -4617,11 +4689,46 @@ function parseMailTxtImport(text) {
     return { rows: out, skipped };
 }
 
+async function resetPoolEmailFailureStateForImport(connection, id) {
+    const numericId = Number(id || 0);
+    if (!numericId) {
+        return { affectedRows: 0, locksReleased: 0 };
+    }
+    const [lockResult] = await connection.execute(
+        `DELETE FROM pool_email_code_resource_locks WHERE pool_email_id = ?`,
+        [numericId]
+    ).catch(() => [{ affectedRows: 0 }]);
+    const [updateResult] = await connection.execute(
+        `UPDATE pool_emails
+            SET is_active = 1,
+                no_promo = 0,
+                no_promo_at = NULL,
+                mother_register_fail_count = 0,
+                mother_register_last_error = '',
+                mother_register_failure_code = '',
+                mother_register_failure_en = '',
+                mother_register_failure_zh = '',
+                mother_register_failed_at = NULL,
+                mother_register_cooldown_until = NULL,
+                in_use = 0,
+                locked_at = NULL,
+                locked_by = NULL
+          WHERE id = ?
+            AND NOT ${poolEmailSuccessSql('pool_emails')}`,
+        [numericId]
+    );
+    return {
+        affectedRows: Number(updateResult?.affectedRows || 0),
+        locksReleased: Number(lockResult?.affectedRows || 0)
+    };
+}
+
 async function bulkImportPoolEmails(text) {
     const { rows, skipped } = parseMailTxtImport(text);
     let applied = 0;
     let oauthCount = 0;
     let apiCount = 0;
+    let resetFailedCount = 0;
 
     await withTransaction(async (connection) => {
         for (let i = 0; i < rows.length; i++) {
@@ -4633,6 +4740,16 @@ async function bulkImportPoolEmails(text) {
             if (/^https?:\/\//i.test(String(password || '').trim())) {
                 apiCount += 1;
             }
+            const [existingRows] = await connection.query(
+                `SELECT *
+                   FROM pool_emails
+                  WHERE LOWER(email) = LOWER(?)
+                  LIMIT 1
+                  FOR UPDATE`,
+                [email]
+            );
+            const existing = existingRows[0] || null;
+            const resetFailed = poolEmailRowIsDuplicateImportResettableFailure(existing);
             await connection.execute(
                 `INSERT INTO pool_emails (email, password, client_id, refresh_token, sort_order, is_active, split_mother, split_child, code_resource_key,
                                           pool_email_source, pool_email_requested_at, pool_email_expires_at)
@@ -4652,11 +4769,17 @@ async function bulkImportPoolEmails(text) {
                     is_active = 1`,
                 [email, password, clientId || '', refreshToken || null, i, codeResourceKey]
             );
+            if (resetFailed && existing?.id) {
+                const resetResult = await resetPoolEmailFailureStateForImport(connection, existing.id);
+                if (Number(resetResult?.affectedRows || 0) > 0) {
+                    resetFailedCount += 1;
+                }
+            }
             applied += 1;
         }
     });
 
-    return { applied, parsed: rows.length, skipped, oauthCount, apiCount };
+    return { applied, parsed: rows.length, skipped, oauthCount, apiCount, resetFailedCount };
 }
 
 async function lookupPoolEmailRowsByEmails(emails = []) {
@@ -6535,17 +6658,6 @@ function buildAccountPoolListWhere(alias, options = {}) {
     const hasSessionFetchColumns = options.hasSessionFetchColumns === true;
     const where = [`${a}.is_active = 1`];
     const params = [];
-    const sessionFetchedExistsSql = `EXISTS (
-                SELECT 1
-                  FROM sub_account_session_pool sess_marker
-                 WHERE sess_marker.is_active = 1
-                   AND (
-                        sess_marker.source_account_id = ${a}.id
-                        OR sess_marker.source_pool_email_id = ${a}.source_pool_email_id
-                        OR LOWER(sess_marker.email) = LOWER(${a}.email)
-                   )
-                 LIMIT 1
-            )`;
     if (normalized.keyword) {
         const like = `%${escapeSqlLike(normalized.keyword)}%`;
         const parts = [`${a}.email LIKE ?`, `CAST(${a}.id AS CHAR) = ?`, `CAST(${a}.source_pool_email_id AS CHAR) = ?`, `COALESCE(${a}.sub2api_account_id, '') LIKE ?`];
@@ -6571,11 +6683,11 @@ function buildAccountPoolListWhere(alias, options = {}) {
         case 'session_fetched':
         case 'session_fetch_success':
         case 'session_ready':
-            where.push(hasSessionFetchColumns ? `(COALESCE(${a}.session_fetched, 0) = 1 OR ${sessionFetchedExistsSql})` : '1 = 0');
+            where.push(hasSessionFetchColumns ? `COALESCE(${a}.session_fetched, 0) = 1` : '1 = 0');
             break;
         case 'session_unfetched':
         case 'session_not_fetched':
-            where.push(hasSessionFetchColumns ? `(COALESCE(${a}.session_fetched, 0) = 0 AND NOT ${sessionFetchedExistsSql})` : '1 = 0');
+            where.push(hasSessionFetchColumns ? `COALESCE(${a}.session_fetched, 0) = 0` : '1 = 0');
             break;
         case 'submit_failed':
         case 'failed':
@@ -6676,37 +6788,21 @@ async function listAccountPoolRows(tableName, alias, options = {}) {
     const hasVerifyColumns = tableName === 'unverified_account_pool';
     const hasSessionFetchColumns = tableName === 'sub_account_pool';
     const query = buildAccountPoolListWhere(alias, { ...options, hasSourceAccountId: false, hasSourcePoolType: false, hasSubmitColumns: true, hasVerifyColumns, hasSessionFetchColumns });
-    const excludeSub2 = `NOT EXISTS (
+    const excludeSub2 = `(NOT EXISTS (
                SELECT 1
-                 FROM sub2_account_pool sub2_filter
-                WHERE sub2_filter.is_active = 1
-                  AND (sub2_filter.source_pool_email_id = ${alias}.source_pool_email_id OR sub2_filter.email = ${alias}.email)
+                 FROM sub2_account_pool sub2_filter_by_source
+                WHERE sub2_filter_by_source.is_active = 1
+                  AND sub2_filter_by_source.source_pool_email_id = ${alias}.source_pool_email_id
                 LIMIT 1
-           )`;
-    const sessionFetchedExistsSelect = hasSessionFetchColumns ? `EXISTS (
-                    SELECT 1
-                      FROM sub_account_session_pool sess_marker
-                     WHERE sess_marker.is_active = 1
-                       AND (
-                            sess_marker.source_account_id = ${alias}.id
-                            OR sess_marker.source_pool_email_id = ${alias}.source_pool_email_id
-                            OR LOWER(sess_marker.email) = LOWER(${alias}.email)
-                       )
-                     LIMIT 1
-                )` : '0';
-    const sessionFetchedAtSelect = hasSessionFetchColumns ? `COALESCE(
-                    ${alias}.session_fetched_at,
-                    (
-                        SELECT MAX(sess_marker.fetched_at)
-                          FROM sub_account_session_pool sess_marker
-                         WHERE sess_marker.is_active = 1
-                           AND (
-                                sess_marker.source_account_id = ${alias}.id
-                                OR sess_marker.source_pool_email_id = ${alias}.source_pool_email_id
-                                OR LOWER(sess_marker.email) = LOWER(${alias}.email)
-                           )
-                    )
-                )` : 'NULL';
+           ) AND NOT EXISTS (
+               SELECT 1
+                 FROM sub2_account_pool sub2_filter_by_email
+                WHERE sub2_filter_by_email.is_active = 1
+                  AND sub2_filter_by_email.email = ${alias}.email
+                LIMIT 1
+           ))`;
+    const sessionFetchedSelect = hasSessionFetchColumns ? `COALESCE(${alias}.session_fetched, 0)` : '0';
+    const sessionFetchedAtSelect = hasSessionFetchColumns ? `${alias}.session_fetched_at` : 'NULL';
     const whereSql = `${query.whereSql}\n           AND ${excludeSub2}`;
     const rows = await runQuery(
         `SELECT ${alias}.id,
@@ -6729,7 +6825,7 @@ async function listAccountPoolRows(tableName, alias, options = {}) {
                 ${alias}.sub2api_last_attempt_at,
                 ${hasSessionFetchColumns ? `COALESCE(${alias}.session_fetch_last_error, '')` : `''`} AS session_fetch_last_error,
                 ${hasSessionFetchColumns ? `${alias}.session_fetch_last_attempt_at` : `NULL`} AS session_fetch_last_attempt_at,
-                ${hasSessionFetchColumns ? `CASE WHEN COALESCE(${alias}.session_fetched, 0) = 1 OR ${sessionFetchedExistsSelect} THEN 1 ELSE 0 END` : `0`} AS session_fetched,
+                ${sessionFetchedSelect} AS session_fetched,
                 ${sessionFetchedAtSelect} AS session_fetched_at,
                 ${hasVerifyColumns ? `COALESCE(${alias}.verify_status, 'pending')` : `'pending'`} AS verify_status,
                 ${hasVerifyColumns ? `COALESCE(${alias}.verify_last_error, '')` : `''`} AS verify_last_error,
@@ -6845,7 +6941,11 @@ async function migrateExistingSub2apiSubmittedAccountsToSub2Pool() {
 }
 
 async function listSubAccounts(options = {}) {
-    await syncMonthlyMotherAccountsToSubPool();
+    // 列表/切页是高频读操作，不能每次都扫描 pool_emails 做全量同步。
+    // 注册完成、补验登、启动初始化等写路径已经会同步；需要手动补同步时显式传 sync=true。
+    if (options.sync === true || String(options.sync || '').trim() === '1') {
+        await syncMonthlyMotherAccountsToSubPool();
+    }
     return listAccountPoolRows('sub_account_pool', 'sa', options);
 }
 
@@ -8449,6 +8549,7 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
         childrenCreated: 0,
         childrenExisting: 0,
         skippedHistorical: 0,
+        resetFailed: 0,
         splitCount,
         splitMode,
         splitSuffix,
@@ -8459,10 +8560,20 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
     }
 
     await withTransaction(async (connection) => {
-        const reusableExistingSql = `COALESCE(pool_emails.is_active, 0) = 1 AND ${poolEmailFreshRegistrationSql('pool_emails')}`;
+        const reusableExistingSql = poolEmailDuplicateImportReusableSql('pool_emails');
         for (let i = 0; i < rows.length; i += 1) {
             const row = rows[i];
             const codeResourceKey = normalizePoolEmailCodeResourceKey(row.codeUrl);
+            const [existingBaseRows] = await connection.query(
+                `SELECT *
+                   FROM pool_emails
+                  WHERE LOWER(email) = LOWER(?)
+                  LIMIT 1
+                  FOR UPDATE`,
+                [row.email]
+            );
+            const existingBase = existingBaseRows[0] || null;
+            const baseResetFailed = poolEmailRowIsDuplicateImportResettableFailure(existingBase);
             await connection.execute(
                 `INSERT INTO pool_emails (email, password, sort_order, is_active, split_mother, split_child,
                                            split_parent_id, split_parent_email, split_index, code_resource_key,
@@ -8479,6 +8590,12 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
                     is_active = CASE WHEN ${reusableExistingSql} THEN 1 ELSE pool_emails.is_active END`,
                 [row.email, row.codeUrl, i, codeResourceKey, poolEmailSource, requestedAt, expiresAt]
             );
+            if (baseResetFailed && existingBase?.id) {
+                const resetResult = await resetPoolEmailFailureStateForImport(connection, existingBase.id);
+                if (Number(resetResult?.affectedRows || 0) > 0) {
+                    result.resetFailed += 1;
+                }
+            }
             const [baseRows] = await connection.query(
                 `SELECT id, email, password, client_id, refresh_token, code_resource_key,
                         pool_email_source, pool_email_requested_at, pool_email_expires_at,
@@ -8519,8 +8636,10 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
             }
 
             const [existingRows] = await connection.query(
-                `SELECT LOWER(email) AS email,
-                        CASE WHEN ${reusableExistingSql} THEN 1 ELSE 0 END AS fresh_registration_candidate
+                `SELECT id,
+                        LOWER(email) AS email,
+                        CASE WHEN ${reusableExistingSql} THEN 1 ELSE 0 END AS fresh_registration_candidate,
+                        CASE WHEN ${poolEmailDuplicateImportResettableFailureSql('pool_emails')} THEN 1 ELSE 0 END AS resettable_failed_candidate
                    FROM pool_emails
                   WHERE LOWER(email) IN (${childEmails.map(() => '?').join(', ')})
                   FOR UPDATE`,
@@ -8528,6 +8647,7 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
             );
             const existingFreshSet = new Set();
             const existingHistoricalSet = new Set();
+            const existingResettableFailedIds = new Map();
             for (const item of existingRows) {
                 const existingEmail = String(item.email || '').toLowerCase();
                 if (!existingEmail) {
@@ -8535,6 +8655,9 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
                 }
                 if (Number(item.fresh_registration_candidate || 0) === 1) {
                     existingFreshSet.add(existingEmail);
+                    if (Number(item.resettable_failed_candidate || 0) === 1) {
+                        existingResettableFailedIds.set(existingEmail, Number(item.id || 0));
+                    }
                 } else {
                     existingHistoricalSet.add(existingEmail);
                 }
@@ -8588,6 +8711,14 @@ async function importSmsbowerPoolEmails(activations = [], splitCountInput = 5, s
                 );
                 if (existed) {
                     result.childrenExisting += 1;
+                    const resettableId = Number(existingResettableFailedIds.get(lowerChildEmail) || 0);
+                    if (resettableId > 0) {
+                        const resetResult = await resetPoolEmailFailureStateForImport(connection, resettableId);
+                        if (Number(resetResult?.affectedRows || 0) > 0) {
+                            result.resetFailed += 1;
+                        }
+                        existingResettableFailedIds.delete(lowerChildEmail);
+                    }
                 } else {
                     result.childrenCreated += 1;
                     existingFreshSet.add(lowerChildEmail);

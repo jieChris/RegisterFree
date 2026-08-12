@@ -3306,8 +3306,8 @@ http://USER-session-{session}:PASS@your-proxy.example.com:1000"></textarea>
                     </div>
                     <div id="pool_mail_import_panel" style="display:none; margin-top: 12px;">
                         <textarea id="pool_mail_import_text" class="asset-input" rows="8"
-                            placeholder="支持三种格式（每行一条）：&#10;1) 邮箱 API:       user@gmail.com----https://smsbower.page/api/mail/getCodeBySignature?...（母号批量注册使用此格式）&#10;2) Outlook OAuth2:  邮箱----账号密码----client_id----refresh_token&#10;3) 简单密码:        user@outlook.com  应用密码"></textarea>
-                        <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">以 # 开头的行会被忽略。重复邮箱会更新密码 / API URL / refresh_token，不会清除「已注册」和「Plus」状态。导入邮箱会标记为「母邮箱」，可在列表勾选后按自定义数量和后缀规则分裂子邮箱；子邮箱不可继续分裂。邮箱 API 模式只用于自动取验证码，不支持这里的邮件预览。</p>
+                            placeholder="支持四种格式（每行一条）：&#10;1) 邮箱 API:       user@gmail.com----https://smsbower.page/api/mail/getCodeBySignature?...（母号批量注册使用此格式）&#10;2) 回导格式:        user@icloud.com--邮箱密码--https://hidemail.example/m/xxx&#10;3) Outlook OAuth2:  邮箱----账号密码----client_id----refresh_token&#10;4) 简单密码:        user@outlook.com  应用密码"></textarea>
+                        <p style="font-size: 13px; color: var(--text-dim); margin-top: 10px;">以 # 开头的行会被忽略。重复邮箱会更新密码 / API URL / refresh_token；邮箱--密码--链接 会按取码链接导入，不会清除「已注册」和「Plus」状态。导入邮箱会标记为「母邮箱」，可在列表勾选后按自定义数量和后缀规则分裂子邮箱；子邮箱不可继续分裂。邮箱 API 模式只用于自动取验证码，不支持这里的邮件预览。</p>
                     </div>
                 </div>
                 <div class="batch-actions" style="margin-top: 16px;">

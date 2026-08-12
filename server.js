@@ -5994,7 +5994,88 @@ function shuffleSub2ApiOAuthItems(items = []) {
     return out;
 }
 
+const sub2ApiOAuthProxyCooldownUntil = new Map();
+
+function getSub2ApiOAuthProxyCooldownMs() {
+    return Math.max(0, Number(process.env.SUB2API_OAUTH_CF_PROXY_COOLDOWN_MS || 5 * 60 * 1000) || 5 * 60 * 1000);
+}
+
+function pruneSub2ApiOAuthProxyCooldown(now = Date.now()) {
+    for (const [key, until] of sub2ApiOAuthProxyCooldownUntil.entries()) {
+        if (Number(until || 0) <= now) {
+            sub2ApiOAuthProxyCooldownUntil.delete(key);
+        }
+    }
+}
+
+function isSub2ApiOAuthChallengeBlockedMessage(message = '') {
+    return /http_auth_challenge_blocked|cloudflare\s+challenge|cf\s+challenge|challenge[_\s-]*blocked/i.test(String(message || ''));
+}
+
+function isSub2ApiOAuthCloudflareMessage(message = '') {
+    const text = String(message || '');
+    return isSub2ApiOAuthChallengeBlockedMessage(text)
+        || /checking your browser|verify you are human|verifying you are human|just a moment|attention required|security check|human verification|cloudflare|cf[-_\s]?(?:challenge|verification)|security verification|verify you are not a bot|malicious bots|Invalid content type:\s*text\/html|text\/html;\s*charset=UTF-8|Route Error\s*\(400|status(?:=|:|\s*)403/i.test(text);
+}
+
+function getSub2ApiOAuthBrowserMaxAttempts() {
+    // 一个账号最多两个全新环境：首次尝试 + CF/短信失败后的唯一一次重试。
+    // 不再允许旧逻辑把同一个账号拖进 3 次以上的重复登录。
+    return 2;
+}
+
+function isSub2ApiOAuthBrowserRetryableMessage(message = '') {
+    const text = String(message || '');
+    return isSub2ApiOAuthChallengeBlockedMessage(text)
+        || /performing security verification|security verification|verify you are not a bot|malicious bots/i.test(text)
+        || /page(?:\s|_)?crash|browser.*closed|target.*closed|net::ERR_PROXY|net::ERR_TUNNEL|net::ERR_CONNECTION|timeout/i.test(text)
+        || /页面停滞超过|浏览器子进程超时|OpenAI 触发设备\/二维码验证/i.test(text);
+}
+
+function isSub2ApiOAuthSmsRetryableMessage(message = '') {
+    const text = String(message || '');
+    if (/Tiger SMS API Key 未配置|Tiger SMS 服务 code 未配置|BAD_KEY|BAD_ACTION|BAD_SERVICE|BAD_COUNTRY|BAD_VALUES|BAD_MAX_PRICE|WRONG_MAX_PRICE|NO_BALANCE/i.test(text)) {
+        return false;
+    }
+    return /Tiger SMS 等待短信验证码超时|手机号验证码页未找到验证码输入框|NO_NUMBERS|NO_PROVIDERS|NO_ACTIVATION|STATUS_WAIT_RETRY|短信验证码|手机验证/i.test(text);
+}
+
+function describeSub2ApiOAuthProxyPick(proxyPick = {}) {
+    if (!proxyPick || !proxyPick.proxy) {
+        return 'direct';
+    }
+    const rawLine = String(proxyPick.rawLine || proxyPick.proxy || '').trim();
+    const uniqueKey = String(proxyPick.uniqueKey || '').trim();
+    const keyHash = uniqueKey ? crypto.createHash('sha1').update(uniqueKey).digest('hex').slice(0, 8) : '';
+    const indexMatch = uniqueKey.match(/^[^:]+:(\d+):/);
+    const redacted = redactMotherBatchLog(rawLine)
+        .replace(/\s+/g, ' ')
+        .slice(0, 180);
+    const parts = [proxyPick.sourceKey || 'proxy'];
+    if (indexMatch) parts.push(`idx=${indexMatch[1]}`);
+    if (keyHash) parts.push(`key=${keyHash}`);
+    if (proxyPick.reused) parts.push('reused');
+    if (proxyPick.cooling) parts.push('cooling');
+    if (redacted) parts.push(redacted);
+    return parts.join(':');
+}
+
+function markSub2ApiOAuthProxyCooldown(proxyPick = {}, reason = '') {
+    const key = String(proxyPick.uniqueKey || '').trim();
+    if (!key || key === 'direct') return null;
+    const cooldownMs = getSub2ApiOAuthProxyCooldownMs();
+    if (cooldownMs <= 0) return null;
+    const now = Date.now();
+    const until = now + cooldownMs;
+    sub2ApiOAuthProxyCooldownUntil.set(key, until);
+    proxyPick.cooldownUntil = until;
+    proxyPick.cooldownReason = String(reason || '').slice(0, 180);
+    return { key, cooldownMs, cooldownUntil: until };
+}
+
 async function getSub2ApiOAuthSubmitProxy(usedProxyKeys = new Set()) {
+    const now = Date.now();
+    pruneSub2ApiOAuthProxyCooldown(now);
     for (const configKey of ['register_proxy', 'proxy']) {
         const rawConfig = String(await store.getAppConfigValue(configKey, '').catch(() => '') || '').trim();
         if (!rawConfig) {
@@ -6021,9 +6102,15 @@ async function getSub2ApiOAuthSubmitProxy(usedProxyKeys = new Set()) {
         if (!candidates.length) {
             continue;
         }
-        const shuffled = shuffleSub2ApiOAuthItems(candidates);
+        const annotated = candidates.map((item) => ({
+            ...item,
+            cooldownUntil: Number(sub2ApiOAuthProxyCooldownUntil.get(item.uniqueKey) || 0) || 0
+        }));
+        const available = annotated.filter((item) => Number(item.cooldownUntil || 0) <= now);
+        const shuffled = shuffleSub2ApiOAuthItems(available.length ? available : annotated);
         const picked = shuffled.find((item) => !usedProxyKeys.has(item.uniqueKey)) || shuffled[0];
         picked.reused = usedProxyKeys.has(picked.uniqueKey);
+        picked.cooling = Number(picked.cooldownUntil || 0) > now;
         usedProxyKeys.add(picked.uniqueKey);
         return picked;
     }
@@ -6133,12 +6220,27 @@ function runSub2ApiOAuthBrowserChild(flowConfig = {}) {
         };
         child.stdout?.on('data', appendOutput);
         child.stderr?.on('data', appendOutput);
+        let lastStatusLogAt = 0;
+        let lastStatusLogMessage = '';
         child.on('message', (msg) => {
             if (!msg || typeof msg !== 'object') return;
             if (msg.type === 'result') {
                 resultPayload = msg.result || {};
             } else if (msg.type === 'error') {
                 errorMessage = String(msg.message || '').trim();
+            } else if (msg.type === 'status') {
+                const statusMessage = redactSub2ApiSecret(redactTigerSmsSecret(String(msg.message || '').trim()));
+                if (statusMessage) {
+                    appendOutput(`${statusMessage}\n`);
+                    const taskJobKey = String(flowConfig.taskJobKey || flowConfig.jobKey || '').trim();
+                    const now = Date.now();
+                    if (taskJobKey && (statusMessage !== lastStatusLogMessage || now - lastStatusLogAt > 10000)) {
+                        lastStatusLogAt = now;
+                        lastStatusLogMessage = statusMessage;
+                        const prefix = String(flowConfig.taskLogPrefix || childLabel || '').trim();
+                        logTask(taskJobKey, prefix ? `${prefix}: ${statusMessage}` : statusMessage);
+                    }
+                }
             }
         });
         child.on('error', (error) => {
@@ -6451,6 +6553,9 @@ app.post('/api/admin/pool-emails/import', authenticateAdmin, async (req, res) =>
         if (result.apiCount) {
             parts.push(`邮箱 API ${result.apiCount} 条`);
         }
+        if (result.resetFailedCount) {
+            parts.push(`重复导入已重置失败状态 ${result.resetFailedCount} 条`);
+        }
         if (result.skipped) {
             parts.push(`跳过非法行 ${result.skipped} 行`);
         }
@@ -6461,6 +6566,7 @@ app.post('/api/admin/pool-emails/import', authenticateAdmin, async (req, res) =>
             parsed: result.parsed,
             oauthCount: result.oauthCount,
             apiCount: result.apiCount,
+            resetFailedCount: result.resetFailedCount || 0,
             skipped: result.skipped
         });
     } catch (error) {
@@ -10863,7 +10969,7 @@ async function loadSub2ApiSubmitRuntimeConfig(reqBody = {}) {
             adminToken: storedConfig.adminToken,
             authType: storedConfig.authType
         });
-    const oauthSubmitMode = normalizeSub2ApiOAuthSubmitMode(reqBody?.oauthMode ?? reqBody?.oauth_mode ?? process.env.SUB2API_OAUTH_MODE ?? 'auto');
+    const oauthSubmitMode = normalizeSub2ApiOAuthSubmitMode(reqBody?.oauthMode ?? reqBody?.oauth_mode ?? process.env.SUB2API_OAUTH_MODE ?? 'browser');
     const oauthTimeoutMs = Math.max(60000, Number(reqBody?.timeoutMs || reqBody?.timeout_ms || 8 * 60 * 1000) || 8 * 60 * 1000);
     const oauthHeadful = String(reqBody?.headful || '').trim() === '1' || reqBody?.headful === true;
     const resubmit = reqBody?.resubmit === true || String(reqBody?.resubmit || '').trim() === '1';
@@ -10888,40 +10994,42 @@ async function submitOneAccountCredentialRowToSub2Api(row, context = {}) {
             message: '已提交过，跳过；如需重提请勾选强制重提'
         };
     }
-    const oauthProxy = await getSub2ApiOAuthSubmitProxy(context.usedProxyKeys || new Set());
-    const oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
+
+    const usedProxyKeys = context.usedProxyKeys || new Set();
     const redirectUri = submitTarget === 'codex2api'
         ? storedConfig.codex2RedirectUri
         : storedConfig.redirectUri;
-    const auth = await client.generateOpenAIAuthUrl(
-        submitTarget === 'codex2api'
-            ? {
-                redirectUri,
-                proxyUrl: oauthProxy.proxy
-            }
-            : {
-                redirectUri,
-                proxyId: storedConfig.proxyId
-            }
-    );
-    const authUrl = String(auth.auth_url || auth.authUrl || '').trim();
-    const sessionId = String(auth.session_id || auth.sessionId || '').trim();
-    if (!authUrl || !sessionId) {
-        throw new Error(`${targetLabel} 未返回 auth_url/session_id`);
-    }
-    const oauthFlowConfig = {
+    const oauthAttempts = [];
+    const maxTotalAttempts = 2;
+    const maxSmsFailures = 2;
+    const maxCfFailures = 2;
+    let smsFailures = 0;
+    let cfFailures = 0;
+    let childResult = null;
+    let usedOAuthMode = '';
+    let finalOauthProxy = null;
+    let finalOauthFingerprint = null;
+    let finalSessionId = '';
+    let lastError = null;
+
+    const buildOAuthFlowConfig = (authUrl, proxyPick, fingerprint, extra = {}) => ({
         authUrl,
         redirectUri,
         email: row.email,
         password: row.password,
         mfaLink: row.mfaLink,
-        storageStatePath: getSub2ApiOAuthStorageStatePath(row.email),
-        stripPromptLogin: true,
-        proxy: oauthProxy.proxy,
-        proxySourceKey: oauthProxy.sourceKey,
-        proxyReusedInBatch: oauthProxy.reused,
-        fingerprint: oauthFingerprint,
-        fingerprintFlow: oauthFingerprint.flowName,
+        // OAuth 提交永远使用干净 context；成功后的 session/AT 由独立取 session 流程处理。
+        storageStatePath: '',
+        storage_state_path: '',
+        stripPromptLogin: false,
+        proxy: proxyPick.proxy,
+        proxySourceKey: proxyPick.sourceKey,
+        proxyReusedInBatch: proxyPick.reused,
+        proxyLabel: describeSub2ApiOAuthProxyPick(proxyPick),
+        retryReason: extra.retryReason || '',
+        isolationDir: extra.isolationDir || '',
+        fingerprint,
+        fingerprintFlow: fingerprint.flowName,
         tiger: {
             apiKey: tigerConfig.apiKey,
             baseUrl: tigerConfig.baseUrl,
@@ -10930,64 +11038,203 @@ async function submitOneAccountCredentialRowToSub2Api(row, context = {}) {
             maxPrice: tigerConfig.maxPrice
         },
         timeoutMs: context.oauthTimeoutMs,
-        headful: context.oauthHeadful
+        headful: context.oauthHeadful,
+        taskJobKey: context.taskJobKey || '',
+        taskLogPrefix: context.taskLogPrefix || `${targetLabel} OAuth 浏览器`
+    });
+
+    const newIsolationDir = () => path.join(
+        __dirname,
+        'logs',
+        'sub2api_oauth_browser_isolation',
+        `${sanitizeSessionArtifactFileName(row.email)}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+    );
+
+    const generateFreshAuth = async (proxyPick) => {
+        const auth = await client.generateOpenAIAuthUrl(
+            submitTarget === 'codex2api'
+                ? {
+                    redirectUri,
+                    proxyUrl: proxyPick.proxy
+                }
+                : {
+                    redirectUri,
+                    proxyId: storedConfig.proxyId
+                }
+        );
+        const authUrl = String(auth.auth_url || auth.authUrl || '').trim();
+        const sessionId = String(auth.session_id || auth.sessionId || '').trim();
+        if (!authUrl || !sessionId) {
+            throw new Error(`${targetLabel} 未返回 auth_url/session_id`);
+        }
+        return { authUrl, sessionId };
     };
-    const item = {
-        id: row.id,
-        email: row.email,
-        success: false,
-        message: '',
-        proxySource: oauthProxy.proxy ? (oauthProxy.sourceKey || 'proxy') : 'direct',
-        proxyReused: Boolean(oauthProxy.reused),
-        proxyReusedInBatch: Boolean(oauthProxy.reused),
-        fingerprintId: oauthFingerprint.profileId
-    };
-    const oauthAttempts = [];
-    let childResult = null;
-    let usedOAuthMode = '';
-    if (context.oauthSubmitMode !== 'browser') {
+
+    const runHttpOnce = async () => {
+        const proxyPick = await getSub2ApiOAuthSubmitProxy(usedProxyKeys);
+        const fingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
+        const auth = await generateFreshAuth(proxyPick);
+        const flowConfig = buildOAuthFlowConfig(auth.authUrl, proxyPick, fingerprint, {
+            retryReason: 'explicit_http_mode'
+        });
         try {
-            childResult = await runSub2ApiOAuthHttpChild(oauthFlowConfig);
-            usedOAuthMode = 'http';
+            const result = await runSub2ApiOAuthHttpChild(flowConfig);
+            return {
+                result,
+                proxyPick,
+                fingerprint,
+                sessionId: auth.sessionId,
+                mode: 'http'
+            };
         } catch (error) {
-            const httpMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
-            oauthAttempts.push({ mode: 'http', success: false, message: httpMessage });
-            if (context.oauthSubmitMode === 'http') {
-                throw new Error(`${targetLabel} HTTP OAuth 失败: ${httpMessage}`);
+            const message = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+            oauthAttempts.push({
+                mode: 'http',
+                attempt: 1,
+                success: false,
+                message,
+                proxy: describeSub2ApiOAuthProxyPick(proxyPick),
+                fingerprintId: fingerprint.profileId,
+                freshAuth: true,
+                cleanStorageState: true
+            });
+            throw error;
+        }
+    };
+
+    // 只有显式配置 http 时才走 HTTP；默认/auto 已收敛到浏览器线性流程。
+    if (context.oauthSubmitMode === 'http') {
+        const httpResult = await runHttpOnce();
+        childResult = httpResult.result;
+        finalOauthProxy = httpResult.proxyPick;
+        finalOauthFingerprint = httpResult.fingerprint;
+        finalSessionId = httpResult.sessionId;
+        usedOAuthMode = httpResult.mode;
+    } else {
+        // 短信收不到通常不是 IP/指纹问题：下一轮只重新拉授权链接并换手机号，复用同一代理/指纹/持久化 profile。
+        // Cloudflare 才判定为环境问题：下一轮重新选择代理、指纹和隔离 profile。
+        let smsRetryEnvironment = null;
+        for (let attemptIndex = 1; attemptIndex <= maxTotalAttempts; attemptIndex += 1) {
+            let oauthProxy = null;
+            let oauthFingerprint = null;
+            let auth = null;
+            let flowConfig = null;
+            let isolationDir = '';
+            let reuseSmsEnvironment = false;
+            try {
+                reuseSmsEnvironment = Boolean(smsRetryEnvironment?.proxyPick && smsRetryEnvironment?.fingerprint);
+                if (reuseSmsEnvironment) {
+                    oauthProxy = smsRetryEnvironment.proxyPick;
+                    oauthFingerprint = smsRetryEnvironment.fingerprint;
+                    isolationDir = smsRetryEnvironment.isolationDir || newIsolationDir();
+                    smsRetryEnvironment = null;
+                } else {
+                    oauthProxy = await getSub2ApiOAuthSubmitProxy(usedProxyKeys);
+                    oauthFingerprint = createSub2ApiOAuthFingerprint({ email: row.email, id: row.id });
+                    isolationDir = newIsolationDir();
+                }
+                auth = await generateFreshAuth(oauthProxy);
+                flowConfig = buildOAuthFlowConfig(auth.authUrl, oauthProxy, oauthFingerprint, {
+                    retryReason: attemptIndex === 1 ? 'initial' : (reuseSmsEnvironment ? `sms_retry_same_environment_${smsFailures}` : `fresh_retry_${attemptIndex}`),
+                    isolationDir
+                });
+                if (context.taskJobKey) {
+                    logTask(
+                        context.taskJobKey,
+                        reuseSmsEnvironment
+                            ? `${context.taskLogPrefix || `[${targetLabel}] ${row.email}`}: 🔐 OAuth 第 ${attemptIndex}/${maxTotalAttempts} 次：短信超时后重新拉授权链接 + 换手机号，复用原代理/指纹，proxy=${describeSub2ApiOAuthProxyPick(oauthProxy)}，fingerprint=${oauthFingerprint.profileId}`
+                            : `${context.taskLogPrefix || `[${targetLabel}] ${row.email}`}: 🔐 OAuth 第 ${attemptIndex}/${maxTotalAttempts} 次：新授权链接 + 新代理 + 新指纹，proxy=${describeSub2ApiOAuthProxyPick(oauthProxy)}，fingerprint=${oauthFingerprint.profileId}`
+                    );
+                }
+                const result = await runSub2ApiOAuthBrowserChild(flowConfig);
+                childResult = result;
+                finalOauthProxy = oauthProxy;
+                finalOauthFingerprint = oauthFingerprint;
+                finalSessionId = auth.sessionId;
+                usedOAuthMode = attemptIndex > 1 ? (reuseSmsEnvironment ? `browser_sms_retry_${attemptIndex}` : `browser_retry_${attemptIndex}`) : 'browser';
+                break;
+            } catch (error) {
+                lastError = error;
+                const message = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
+                const isCf = isSub2ApiOAuthCloudflareMessage(message);
+                const isSms = isSub2ApiOAuthSmsRetryableMessage(message);
+                const attemptRecord = {
+                    mode: 'browser',
+                    attempt: attemptIndex,
+                    success: false,
+                    message,
+                    proxy: describeSub2ApiOAuthProxyPick(oauthProxy),
+                    fingerprintId: oauthFingerprint?.profileId || '',
+                    freshAuth: Boolean(auth?.authUrl),
+                    cleanStorageState: true,
+                    environmentReused: reuseSmsEnvironment,
+                    classification: isCf ? 'cloudflare' : (isSms ? 'sms' : 'fatal')
+                };
+                if (isCf) {
+                    cfFailures += 1;
+                    smsRetryEnvironment = null;
+                    const cooldown = markSub2ApiOAuthProxyCooldown(oauthProxy, message);
+                    if (cooldown) attemptRecord.proxyCooldownMs = cooldown.cooldownMs;
+                } else if (isSms) {
+                    smsFailures += 1;
+                    smsRetryEnvironment = {
+                        proxyPick: oauthProxy,
+                        fingerprint: oauthFingerprint,
+                        isolationDir: flowConfig?.isolationDir || isolationDir || ''
+                    };
+                    attemptRecord.nextRetryKeepsEnvironment = true;
+                } else {
+                    smsRetryEnvironment = null;
+                }
+                oauthAttempts.push(attemptRecord);
+                const buildWrappedAttemptError = (prefix, sourceError = error) => {
+                    const wrapped = new Error(`${prefix}：${oauthAttempts.map((item) => item.message).join('；')}`);
+                    wrapped.oauthAttempts = oauthAttempts;
+                    wrapped.proxyLabel = describeSub2ApiOAuthProxyPick(oauthProxy);
+                    wrapped.fingerprintId = oauthFingerprint?.profileId || '';
+                    wrapped.cause = sourceError;
+                    return wrapped;
+                };
+                if (isCf && cfFailures >= maxCfFailures) {
+                    throw buildWrappedAttemptError('Cloudflare 连续两次命中，判定失败');
+                }
+                if (isSms && smsFailures >= maxSmsFailures) {
+                    throw buildWrappedAttemptError('TigerSMS 连续两次未取得验证码，判定失败');
+                }
+                if ((!isCf && !isSms) || attemptIndex >= maxTotalAttempts) {
+                    throw buildWrappedAttemptError('OAuth 提交流程失败');
+                }
+                if (context.taskJobKey) {
+                    logTask(
+                        context.taskJobKey,
+                        isSms
+                            ? `${context.taskLogPrefix || `[${targetLabel}] ${row.email}`}: 🔁 短信未取到，废弃当前授权和手机号；下一次只重新拉授权并换手机号，保留原代理/指纹环境`
+                            : `${context.taskLogPrefix || `[${targetLabel}] ${row.email}`}: 🔁 遇到 CF，废弃当前授权和环境；下一次重新拉授权并更换代理/指纹`
+                    );
+                }
             }
         }
-    }
-    if (!childResult) {
-        try {
-            childResult = await runSub2ApiOAuthBrowserChild(oauthFlowConfig);
-            usedOAuthMode = 'browser';
-        } catch (error) {
-            const browserMessage = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
-            oauthAttempts.push({ mode: 'browser', success: false, message: browserMessage });
-            if (oauthAttempts.length > 1) {
-                throw new Error(oauthAttempts.map((attempt) => `${attempt.mode}: ${attempt.message}`).join('；'));
-            }
-            throw new Error(browserMessage);
+        if (!childResult) {
+            throw lastError || new Error(`${targetLabel} OAuth 未完成`);
         }
     }
+
     const callback = childResult.result || {};
     if (!String(callback.code || '').trim()) {
         throw new Error(`${targetLabel} OAuth ${usedOAuthMode || context.oauthSubmitMode} 模式未返回 code`);
     }
-    const oauthMode = usedOAuthMode || context.oauthSubmitMode || 'oauth';
+    const oauthMode = usedOAuthMode || context.oauthSubmitMode || 'browser';
     const namePrefix = submitTarget === 'codex2api' ? storedConfig.codex2NamePrefix : storedConfig.namePrefix;
     const accountName = `${namePrefix || ''}${row.email}`;
     const createPayload = {
-        sessionId,
+        sessionId: finalSessionId,
         code: callback.code,
         state: callback.state,
         redirectUri,
         name: accountName
     };
     if (submitTarget === 'codex2api') {
-        if (oauthProxy.proxy) {
-            createPayload.proxyUrl = oauthProxy.proxy;
-        }
+        if (finalOauthProxy?.proxy) createPayload.proxyUrl = finalOauthProxy.proxy;
     } else {
         createPayload.proxyId = storedConfig.proxyId;
         createPayload.groupIds = parseSub2ApiGroupIds(storedConfig.groupIdsText);
@@ -10997,14 +11244,21 @@ async function submitOneAccountCredentialRowToSub2Api(row, context = {}) {
     const created = await client.createOpenAIAccountFromOAuth(createPayload);
     const accountId = String(created.id || created.account_id || created.accountId || created?.account?.id || '').trim();
     const phone = callback.phone || callback.phone_number || null;
-    item.success = true;
-    item.accountId = accountId;
-    item.oauthMode = oauthMode;
-    item.phone = phone;
-    item.message = accountId ? `已通过 ${oauthMode} 提交到 ${targetLabel}，account_id=${accountId}` : `已通过 ${oauthMode} 提交到 ${targetLabel}`;
-    if (oauthAttempts.length) {
-        item.oauthAttempts = oauthAttempts;
-    }
+    const item = {
+        id: row.id,
+        email: row.email,
+        success: true,
+        accountId,
+        oauthMode,
+        phone,
+        proxySource: finalOauthProxy?.proxy ? (finalOauthProxy.sourceKey || 'proxy') : 'direct',
+        proxyReused: Boolean(finalOauthProxy?.reused),
+        proxyReusedInBatch: Boolean(finalOauthProxy?.reused),
+        proxyLabel: describeSub2ApiOAuthProxyPick(finalOauthProxy),
+        fingerprintId: finalOauthFingerprint?.profileId || '',
+        message: accountId ? `已通过 ${oauthMode} 提交到 ${targetLabel}，account_id=${accountId}` : `已通过 ${oauthMode} 提交到 ${targetLabel}`,
+        oauthAttempts
+    };
     item.metadata = {
         success: true,
         accountId,
@@ -11019,11 +11273,12 @@ async function submitOneAccountCredentialRowToSub2Api(row, context = {}) {
         proxySource: item.proxySource,
         proxyReused: item.proxyReused,
         proxyReusedInBatch: item.proxyReusedInBatch,
-        fingerprintId: item.fingerprintId
+        proxyLabel: item.proxyLabel,
+        fingerprintId: item.fingerprintId,
+        oauthAttempts
     };
     return item;
 }
-
 async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [], reqBody = {} } = {}) {
     const normalizedSourceType = normalizeSub2ApiSubmitSourceType(sourceType);
     const accountLabel = getSub2ApiSubmitSourceLabel(normalizedSourceType);
@@ -11129,7 +11384,9 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
                 try {
                     const item = await submitOneAccountCredentialRowToSub2Api(row, {
                         ...runtime,
-                        usedProxyKeys
+                        usedProxyKeys,
+                        taskJobKey: task.jobKey,
+                        taskLogPrefix: `[${accountLabel}] ${row.email}`
                     });
                     if (item.skipped) {
                         skipped += 1;
@@ -11167,6 +11424,12 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
                 } catch (error) {
                     const message = redactSub2ApiSecret(redactTigerSmsSecret(error.message || String(error || '')));
                     lastError = message;
+                    const failedItem = { ...itemBase, success: false, message };
+                    if (Array.isArray(error.oauthAttempts) && error.oauthAttempts.length) {
+                        failedItem.oauthAttempts = error.oauthAttempts;
+                    }
+                    if (error.proxyLabel) failedItem.proxyLabel = error.proxyLabel;
+                    if (error.fingerprintId) failedItem.fingerprintId = error.fingerprintId;
                     if (normalizedSourceType === 'unverified') {
                         await store.markUnverifiedAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
                     } else if (normalizedSourceType === 'unknown') {
@@ -11177,8 +11440,11 @@ async function startSub2ApiSubmitTask({ sourceType = 'sub', ids = [], rows = [],
                         await store.markSubAccountSub2apiResult(row.id, { success: false, error: message }).catch(() => { });
                     }
                     failedCount += 1;
-                    results.push({ ...itemBase, success: false, message });
-                    logTask(task.jobKey, `[${accountLabel}] ${row.email} 提交失败：${message}`, 'warn');
+                    results.push(failedItem);
+                    const attemptBrief = Array.isArray(failedItem.oauthAttempts) && failedItem.oauthAttempts.length
+                        ? `；attempts=${failedItem.oauthAttempts.map((attempt) => `${attempt.mode}/${attempt.proxy || 'direct'}/${attempt.fingerprintId || '-'}/${attempt.cleanStorageState ? 'clean' : (attempt.usedStorageState ? 'state' : '-')}`).join(' | ')}`
+                        : '';
+                    logTask(task.jobKey, `[${accountLabel}] ${row.email} 提交失败：${message}${attemptBrief}`, 'warn');
                 } finally {
                     activeCount = 0;
                 }

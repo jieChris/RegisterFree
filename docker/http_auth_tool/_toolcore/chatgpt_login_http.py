@@ -3626,6 +3626,41 @@ async def run_chatgpt_http_login(
             if resolved_final_otp_continue_url:
                 final_continue_url = resolved_final_otp_continue_url
 
+        if passwordless_only:
+            final_page_type = _extract_auth_page_type(final_payload)
+            final_url_text = str(final_continue_url or "").strip().lower()
+            register_flow_after_otp = (
+                final_page_type in {"about_you", "signup", "sign_up", "register", "create_account", "create_account_profile"}
+                or "/about-you" in final_url_text
+                or "/create-account" in final_url_text
+                or "sign-up" in final_url_text
+                or "signup" in final_url_text
+            )
+            if register_flow_after_otp:
+                trace.write(
+                    {
+                        "ts": _iso_now(),
+                        "stage": "http_login_passwordless_reached_register_flow",
+                        "continueUrl": _sanitize_url_for_log(final_continue_url),
+                        "pageType": final_page_type,
+                        "hints": _collect_auth_step_hints(final_payload),
+                    }
+                )
+                return _build_result(
+                    success=False,
+                    stage="passwordless_after_otp_register_flow",
+                    error_code="passwordless_login_reached_register_flow",
+                    message="HTTP 登录诊断：验证码登录后进入注册资料/创建账号流程，未直接登录成功。",
+                    trace_path=trace.path,
+                    extra={
+                        "storageStatePath": output_path,
+                        "passwordlessEmailOtpSeen": bool(passwordless_email_otp_seen),
+                        "passwordlessAfterOtpRegisterFlow": True,
+                        "continueUrl": final_continue_url,
+                        "pageType": final_page_type,
+                    },
+                )
+
         direct_session_snapshot: dict[str, Any] | None = None
         direct_access_token_from_payload = str(extract_access_token_from_session_payload(final_payload) or "").strip()
         if direct_access_token_from_payload:
